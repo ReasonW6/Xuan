@@ -9,15 +9,12 @@ use super::icons::Icon;
 use super::list::{describe_time, file_name, local_time};
 use super::look::{Look, is_code};
 use super::motion::SMOOTH;
-use super::widgets::{Button, HEADER};
-use super::{HEIGHT, WIDTH};
+use super::widgets::Button;
 use crate::clipboard::exists;
 use crate::image;
 use crate::store::{Entry, Format, Kind, Store};
 use crate::win::{Result, now_ms};
 
-/// The sheet that the content lies on.
-pub const SHEET: Rect = rect(12.0, 66.0, WIDTH - 24.0, HEIGHT - 66.0 - 62.0);
 const RADIUS: f32 = 12.0;
 const PADDING: f32 = 18.0;
 const FILE_ROW: f32 = 52.0;
@@ -28,7 +25,7 @@ enum Body {
     Text(Document, Option<Layout>),
     Code(String, Option<Layout>),
     Color(Color),
-    /// The picture as a file until the canvas is there to decode it for.
+    /// The picture as a file, and decoded for the size of the panel.
     Image(Vec<u8>, Option<Bitmap>),
     Files(Vec<(PathBuf, bool)>),
 }
@@ -129,18 +126,26 @@ impl App {
             return;
         };
 
-        let limit = (preview.height - SHEET.height).max(0.0);
+        let limit = (preview.height - self.frame.sheet().height).max(0.0);
         preview.scroll = preview.scroll.clamp(0.0, limit);
         let scroll = self
             .motion
             .approach(("preview", entry.id), 0.0, preview.scroll, SMOOTH);
         let clip = self.clip;
-        self.clip = clip.intersect(&SHEET);
-        canvas.fill(SHEET, RADIUS, theme.sheet);
+        self.clip = clip.intersect(&self.frame.sheet());
+        canvas.fill(self.frame.sheet(), RADIUS, theme.sheet);
         // Clips have square corners, so the content stays clear of the round ones of the sheet.
-        let visible = rect(SHEET.x, SHEET.y + 6.0, SHEET.width, SHEET.height - 12.0);
-        let width = SHEET.width - 2.0 * PADDING;
-        let (x, y) = (SHEET.x + PADDING, SHEET.y + PADDING - 2.0 - scroll);
+        let visible = rect(
+            self.frame.sheet().x,
+            self.frame.sheet().y + 6.0,
+            self.frame.sheet().width,
+            self.frame.sheet().height - 12.0,
+        );
+        let width = self.frame.sheet().width - 2.0 * PADDING;
+        let (x, y) = (
+            self.frame.sheet().x + PADDING,
+            self.frame.sheet().y + PADDING - 2.0 - scroll,
+        );
         match &mut preview.body {
             Body::Text(document, layout) => {
                 let layout = layout.get_or_insert_with(|| {
@@ -150,6 +155,7 @@ impl App {
                     canvas.format(&layout, &document.runs);
                     layout
                 });
+                layout.fit(width);
                 preview.height = layout.height + 2.0 * PADDING;
                 let color = if entry.kind == Kind::Link {
                     theme.accent
@@ -160,6 +166,7 @@ impl App {
             }
             Body::Code(code, layout) => {
                 let layout = layout.get_or_insert_with(|| canvas.code_document(code, width));
+                layout.fit(width);
                 preview.height = layout.height + 2.0 * PADDING;
                 canvas.clip(visible, |canvas| {
                     canvas.draw_layout(layout, x, y, theme.text)
@@ -171,24 +178,36 @@ impl App {
             }
             Body::Image(file, picture) => {
                 let (size, height) = self.picture_size(&entry);
-                if picture.is_none() && !file.is_empty() {
-                    let file = std::mem::take(file);
-                    let pixels = size.map(|length| (length * self.scale).round() as u32);
+                let pixels = size.map(|length| (length * self.scale).round() as u32);
+                // Decoding takes too long for every step while the panel changes its size.
+                let fits = picture.as_ref().is_some_and(|picture| {
+                    let size = unsafe { picture.GetPixelSize() };
+                    [size.width, size.height] == pixels || self.drag.is_some()
+                });
+                if !fits && !file.is_empty() {
                     let all = (0, 0, pixels[0], pixels[1]);
-                    let bitmap = image::resize(&file, (pixels[0], pixels[1]), all)
+                    let bitmap = image::resize(file, (pixels[0], pixels[1]), all)
                         .and_then(|pixels| canvas.create_bitmap(&pixels));
                     *picture = bitmap.ok();
+                    if picture.is_none() {
+                        // It would fail again with every frame.
+                        file.clear();
+                    }
                 }
                 preview.height = height;
                 let snap = |value: f32| (value * self.scale).round() / self.scale;
                 let area = rect(
-                    snap(SHEET.x + (SHEET.width - size[0]) / 2.0),
-                    snap(SHEET.y + ((SHEET.height - size[1]) / 2.0).max(14.0) - scroll),
+                    snap(self.frame.sheet().x + (self.frame.sheet().width - size[0]) / 2.0),
+                    snap(
+                        self.frame.sheet().y
+                            + ((self.frame.sheet().height - size[1]) / 2.0).max(14.0)
+                            - scroll,
+                    ),
                     size[0],
                     size[1],
                 );
                 let Some(bitmap) = picture else {
-                    canvas.icon(Icon::Image, 40.0, SHEET, theme.icon);
+                    canvas.icon(Icon::Image, 40.0, self.frame.sheet(), theme.icon);
                     self.finish_preview(canvas, &entry, preview, scroll, clip);
                     return;
                 };
@@ -198,8 +217,8 @@ impl App {
                 preview.height = FILE_ROW * files.len() as f32 + 16.0;
                 canvas.clip(visible, |canvas| {
                     for (index, (path, exists)) in files.iter().enumerate() {
-                        let y = SHEET.y + 8.0 + FILE_ROW * index as f32 - scroll;
-                        if y > SHEET.y - FILE_ROW && y < SHEET.bottom() {
+                        let y = self.frame.sheet().y + 8.0 + FILE_ROW * index as f32 - scroll;
+                        if y > self.frame.sheet().y - FILE_ROW && y < self.frame.sheet().bottom() {
                             self.draw_file(canvas, path, *exists, y);
                         }
                     }
@@ -211,7 +230,10 @@ impl App {
 
     /// Size of a picture on the sheet and height of the content.
     fn picture_size(&self, entry: &Entry) -> ([f32; 2], f32) {
-        let space = (SHEET.width - 28.0, SHEET.height - 28.0);
+        let space = (
+            self.frame.sheet().width - 28.0,
+            self.frame.sheet().height - 28.0,
+        );
         let (width, height) = (
             entry.width.max(1) as f32 / self.scale,
             entry.height.max(1) as f32 / self.scale,
@@ -237,21 +259,36 @@ impl App {
         clip: Rect,
     ) {
         let theme = self.theme;
-        canvas.stroke(SHEET, RADIUS, theme.outline.fade(0.7), 1.0);
+        canvas.stroke(self.frame.sheet(), RADIUS, theme.outline.fade(0.7), 1.0);
         let track = rect(
-            SHEET.x,
-            SHEET.y + 8.0,
-            SHEET.width - 1.0,
-            SHEET.height - 14.0,
+            self.frame.sheet().x,
+            self.frame.sheet().y + 8.0,
+            self.frame.sheet().width - 1.0,
+            self.frame.sheet().height - 14.0,
         );
-        let height = preview.height * track.height / SHEET.height;
-        self.draw_scrollbar(canvas, track, scroll * track.height / SHEET.height, height);
+        let height = preview.height * track.height / self.frame.sheet().height;
+        self.draw_scrollbar(
+            canvas,
+            track,
+            scroll * track.height / self.frame.sheet().height,
+            height,
+        );
         self.clip = clip;
 
-        let back = rect(HEADER.x - 6.0, HEADER.y, 40.0, 40.0);
+        let back = rect(
+            self.frame.header().x - 6.0,
+            self.frame.header().y,
+            40.0,
+            40.0,
+        );
         self.draw_header_button(canvas, back, Icon::Back, "返回", Action::Back);
         // In the same order and place as in the list.
-        let star = rect(HEADER.right() - 34.0, HEADER.y + 4.0, 32.0, 32.0);
+        let star = rect(
+            self.frame.header().right() - 34.0,
+            self.frame.header().y + 4.0,
+            32.0,
+            32.0,
+        );
         self.draw_star(canvas, star, entry.id, entry.favorite);
         let more = star.offset(-34.0, 0.0);
         let menu = Action::EntryMenu(entry.id);
@@ -260,14 +297,14 @@ impl App {
         let title = source.map_or_else(|| "预览".to_owned(), |source| source.name.clone());
         let mut x = back.right() + 6.0;
         if let Some(icon) = entry.source.and_then(|id| self.source_icon(canvas, id)) {
-            canvas.bitmap(&icon, rect(x, HEADER.y + 8.0, 24.0, 24.0), 0.0);
+            canvas.bitmap(&icon, rect(x, self.frame.header().y + 8.0, 24.0, 24.0), 0.0);
             x += 34.0;
         }
         let space = more.x - 6.0 - x;
         canvas.text(
             &title,
             Style::Medium,
-            rect(x, HEADER.y + 1.0, space, 21.0),
+            rect(x, self.frame.header().y + 1.0, space, 21.0),
             Align::Start,
             theme.text,
         );
@@ -279,12 +316,17 @@ impl App {
         canvas.text(
             &time,
             Style::Caption,
-            rect(x, HEADER.y + 22.0, space, 16.0),
+            rect(x, self.frame.header().y + 22.0, space, 16.0),
             Align::Start,
             theme.tertiary,
         );
 
-        let paste = rect(WIDTH - 14.0 - 92.0, HEIGHT - 50.0, 92.0, 38.0);
+        let paste = rect(
+            self.frame.width - 14.0 - 92.0,
+            self.frame.height - 50.0,
+            92.0,
+            38.0,
+        );
         let action = Action::Paste(entry.id);
         self.draw_button(canvas, paste, "粘贴", Button::Primary, action);
         let other = match entry.kind {
@@ -313,7 +355,14 @@ impl App {
 
     fn draw_color(&mut self, canvas: &mut Canvas, color: Color) {
         let theme = self.theme;
-        let swatch = rect(SHEET.x + 14.0, SHEET.y + 14.0, SHEET.width - 28.0, 220.0);
+        // The values below it always have the same height.
+        let height = self.frame.sheet().height - 206.0;
+        let swatch = rect(
+            self.frame.sheet().x + 14.0,
+            self.frame.sheet().y + 14.0,
+            self.frame.sheet().width - 28.0,
+            height,
+        );
         canvas.fill(swatch, 7.0, color);
         canvas.stroke(swatch, 7.0, theme.outline, 1.0);
         let [r, g, b] = [color.r, color.g, color.b].map(|value| (value * 255.0).round() as u8);
@@ -344,7 +393,7 @@ impl App {
 
     fn draw_file(&mut self, canvas: &mut Canvas, path: &Path, exists: bool, y: f32) {
         let theme = self.theme;
-        let icon = rect(SHEET.x + 14.0, y + 8.0, 36.0, 36.0);
+        let icon = rect(self.frame.sheet().x + 14.0, y + 8.0, 36.0, 36.0);
         let opacity = canvas.opacity;
         canvas.opacity *= if exists { 1.0 } else { 0.45 };
         self.draw_file_icon(canvas, path, icon);
@@ -353,7 +402,7 @@ impl App {
             .parent()
             .map_or(String::new(), |folder| folder.display().to_string());
         let mut x = icon.right() + 12.0;
-        let right = SHEET.right() - 18.0;
+        let right = self.frame.sheet().right() - 18.0;
         let color = if exists { theme.text } else { theme.tertiary };
         let name = rect(x, y + 6.0, right - x, 21.0);
         canvas.text(&file_name(path), Style::Body, name, Align::Start, color);

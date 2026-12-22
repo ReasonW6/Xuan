@@ -10,17 +10,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, KillTimer, SW_HIDE, SetTimer, ShowWindow,
 };
 
-use super::canvas::{Bitmap, Canvas, Rect, rect};
+use super::canvas::{Bitmap, Canvas, Rect};
 use super::field::{Edit, Field, Key};
-use super::list::{AREA, Row};
+use super::frame::{Frame, WindowDrag};
+use super::list::Row;
 use super::loader::{Done, Loaded, Loader, Request};
 use super::motion::{FAST, Motion, SMOOTH};
 use super::options::{Choice, Options};
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
-use super::preview::{Preview, SHEET};
+use super::preview::Preview;
 use super::theme::Theme;
-use super::widgets::{TABS, Tip};
-use super::{Event, HEIGHT, KeyPress, TIMER_TIP, WIDTH, apply_material};
+use super::widgets::Tip;
+use super::{Event, KeyPress, TIMER_TIP, apply_material};
 use crate::arguments::Arguments;
 use crate::clipboard::{self, Content};
 use crate::hint::Hint;
@@ -84,6 +85,8 @@ pub enum Action {
     Edit(Focus),
     Scrollbar,
     Option(Choice),
+    /// Moves the panel.
+    Move,
     /// Swallows clicks, so they do not reach what is below.
     Nothing,
 }
@@ -93,6 +96,7 @@ pub enum Drag {
     /// Mouse and scroll position when the drag began.
     Scrollbar(f32, f32),
     Tint,
+    Window(WindowDrag),
 }
 
 pub struct Toast {
@@ -105,6 +109,11 @@ pub struct App {
     pub arguments: Arguments,
     pub window: HWND,
     pub scale: f32,
+    /// Of the window, in device pixels.
+    pub size: (u32, u32),
+    pub frame: Frame,
+    /// The size changed since the last frame.
+    pub resized: bool,
     pub store: Store,
     pub settings: Settings,
     pub theme: Theme,
@@ -127,6 +136,8 @@ pub struct App {
     pub scroll: f32,
     /// Places of the shown entries, measured as far as needed.
     pub rows: Vec<Row>,
+    /// Entry that keeps its distance to the top once the rows are measured again.
+    pub anchor: Option<(usize, f32)>,
     /// Counts list changes that should appear with an animation.
     pub entrance: u32,
     /// Counts lists that have nothing to do with the one before. Within one, entries glide to
@@ -185,6 +196,7 @@ impl App {
     pub fn new(
         arguments: Arguments,
         window: HWND,
+        size: (u32, u32),
         scale: f32,
         store: Store,
         settings: Settings,
@@ -194,10 +206,14 @@ impl App {
             (true, true) => View::Settings,
             (true, false) => View::List,
         };
+        let frame = Frame::new(size, scale);
         let mut app = Self {
             arguments,
             window,
             scale,
+            size,
+            frame,
+            resized: false,
             theme: Theme::new(&settings),
             motion: Motion::new(),
             loader: Loader::start(window),
@@ -213,6 +229,7 @@ impl App {
             selected: 0,
             scroll: 0.0,
             rows: Vec::new(),
+            anchor: None,
             entrance: 0,
             arrangement: 0,
             full_text: HashMap::new(),
@@ -242,7 +259,7 @@ impl App {
             text_layouts: Vec::new(),
             caret: None,
             caret_visible: true,
-            clip: rect(0.0, 0.0, WIDTH, HEIGHT),
+            clip: frame.full(),
             interactive: true,
             busy: false,
             dirty: true,
@@ -395,10 +412,6 @@ impl App {
         self.finished
     }
 
-    pub fn is_movable(&self) -> bool {
-        self.view == View::Settings && self.menu.is_none() && self.dialog.is_none()
-    }
-
     pub fn caret_area(&self) -> Option<Rect> {
         self.caret
     }
@@ -418,12 +431,14 @@ impl App {
 
     pub fn draw(&mut self, canvas: &mut Canvas) -> win::Result<()> {
         self.dirty = false;
+        canvas.resize(self.size, self.scale)?;
         self.motion.begin();
+        self.motion.rigid = std::mem::take(&mut self.resized);
         self.hits.clear();
         self.text_areas.clear();
         self.text_layouts.clear();
         self.caret = None;
-        self.clip = rect(0.0, 0.0, WIDTH, HEIGHT);
+        self.clip = self.frame.full();
         let tip = self.tip.take();
         canvas.set_inks(&self.theme);
         canvas.frame(self.theme.backdrop, |canvas| self.draw_content(canvas))?;
@@ -458,6 +473,9 @@ impl App {
         }
         let rise = (1.0 - open) * if self.closing { 6.0 } else { 14.0 };
         let covered = self.menu.is_some() || self.dialog.is_some();
+        canvas.opacity = open;
+        self.interactive = !covered;
+        self.draw_grip(canvas);
 
         // The list makes room to the left while another page comes in from the right.
         if self.view != View::List {
@@ -521,15 +539,17 @@ impl App {
                 self.mouse = Some((x, y));
                 self.drag_to(x, y);
                 // Most movements change nothing that can be seen.
-                self.dirty = was_dirty || self.drag.is_some() || self.touched() != before;
+                let drags = match self.drag {
+                    Some(Drag::Window(_)) => self.resized,
+                    _ => self.drag.is_some(),
+                };
+                self.dirty = was_dirty || drags || self.touched() != before;
             }
             Event::MouseLeave => self.mouse = None,
             Event::MouseDown(x, y) => self.mouse_down(x, y),
             Event::MouseUp(x, y) => {
                 self.mouse = Some((x, y));
-                if matches!(self.drag.take(), Some(Drag::Tint)) {
-                    self.save_settings();
-                }
+                self.finish_drag();
                 let pressed = self.pressed.take();
                 if let Some(action) =
                     pressed.filter(|action| self.action_at(x, y).as_ref() == Some(action))
@@ -537,6 +557,8 @@ impl App {
                     self.perform(action);
                 }
             }
+            Event::CaptureLost => self.finish_drag(),
+            Event::Rescaled(scale, area) => self.rescale(scale, area),
             Event::RightClick(x, y) => self.right_click(x, y),
             Event::Wheel(notches) => self.wheel(notches),
             Event::Key(press) => self.key(press),
@@ -588,6 +610,7 @@ impl App {
     }
 
     pub fn close(&mut self) {
+        self.finish_drag();
         self.closing = true;
     }
 
@@ -637,6 +660,10 @@ impl App {
         {
             self.stop_recording();
         }
+        self.drag = self.window_drag_at((x, y), action.as_ref());
+        if self.drag.is_some() {
+            return;
+        }
         match action {
             Some(Action::Edit(focus)) => {
                 self.set_focus(Some(focus));
@@ -668,6 +695,7 @@ impl App {
                 let tint = self.options.tint_at(x);
                 self.change_tint(tint);
             }
+            Some(Drag::Window(_)) => self.drag_window(),
             None => {}
         }
     }
@@ -727,9 +755,9 @@ impl App {
     /// Content pixels per pixel the scrollbar moves.
     fn scroll_ratio(&self) -> f32 {
         let (content, visible) = match (self.view, &self.preview) {
-            (View::Preview, Some(preview)) => (preview.height, SHEET.height),
-            (View::Settings, _) => (self.options.height, AREA.height),
-            _ => (self.estimated_height(), AREA.height),
+            (View::Preview, Some(preview)) => (preview.height, self.frame.sheet().height),
+            (View::Settings, _) => (self.options.height, self.frame.list().height),
+            _ => (self.estimated_height(), self.frame.list().height),
         };
         (content / visible.max(1.0)).max(1.0)
     }
@@ -831,11 +859,12 @@ impl App {
                 true
             }
             (View::Preview, VK_DOWN | VK_UP | VK_NEXT | VK_PRIOR | VK_HOME | VK_END) => {
+                let page = self.frame.sheet().height - 14.0;
                 let scroll = match key {
                     VK_DOWN => self.current_scroll() + 60.0,
                     VK_UP => self.current_scroll() - 60.0,
-                    VK_NEXT => self.current_scroll() + 420.0,
-                    VK_PRIOR => self.current_scroll() - 420.0,
+                    VK_NEXT => self.current_scroll() + page,
+                    VK_PRIOR => self.current_scroll() - page,
                     VK_END => f32::MAX,
                     _ => 0.0,
                 };
@@ -984,7 +1013,11 @@ impl App {
             self.menu = None;
         }
         match action {
-            Action::Nothing | Action::CloseMenu | Action::Edit(_) | Action::Scrollbar => {}
+            Action::Nothing
+            | Action::Move
+            | Action::CloseMenu
+            | Action::Edit(_)
+            | Action::Scrollbar => {}
             Action::Paste(id) => self.paste(id, false),
             Action::PastePlain(id) => self.paste(id, true),
             Action::OpenPreview(id) => {
@@ -1005,7 +1038,9 @@ impl App {
                 self.report(result);
             }
             Action::EntryMenu(id) => {
-                let at = self.mouse.unwrap_or((WIDTH - 40.0, AREA.y));
+                let at = self
+                    .mouse
+                    .unwrap_or((self.frame.width - 40.0, self.frame.list().y));
                 self.open_entry_menu(id, at);
             }
             Action::Delete(id) => {
@@ -1164,7 +1199,9 @@ impl App {
         let y = self
             .rows
             .get(self.selected)
-            .map_or(AREA.y, |row| AREA.y + row.top - self.scroll + 30.0);
+            .map_or(self.frame.list().y, |row| {
+                self.frame.list().y + row.top - self.scroll + 30.0
+            });
         self.open_entry_menu(id, (120.0, y));
     }
 
@@ -1244,7 +1281,7 @@ impl App {
             let delete = Action::DeleteGroup(group);
             items.push(MenuItem::new("删除当前分组…", delete).danger());
         }
-        let at = (WIDTH, TABS.bottom() + 6.0);
+        let at = (self.frame.width, self.frame.tabs().bottom() + 6.0);
         self.menu = Some(Menu::new(at, None, items));
     }
 

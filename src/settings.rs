@@ -26,6 +26,29 @@ pub struct Shortcut {
     pub key: u32,
 }
 
+/// Size of the panel at a scale of 100 %.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelSize {
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Default for PanelSize {
+    fn default() -> Self {
+        Self {
+            width: 380,
+            height: 560,
+        }
+    }
+}
+
+impl PanelSize {
+    pub fn pixels(self, scale: f32) -> (i32, i32) {
+        let pixels = |length| (length as f32 * scale).round() as i32;
+        (pixels(self.width), pixels(self.height))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub max_count: i64,
@@ -41,6 +64,7 @@ pub struct Settings {
     pub mica_tint: f32,
     pub acrylic_tint: f32,
     pub theme: Theme,
+    pub panel_size: PanelSize,
     pub autostart: bool,
     pub run_as_admin: bool,
     /// The first-run question about Win+V has been answered.
@@ -68,6 +92,7 @@ impl Default for Settings {
             mica_tint: 0.0,
             acrylic_tint: 0.55,
             theme: Theme::System,
+            panel_size: PanelSize::default(),
             autostart: true,
             run_as_admin: false,
             welcomed: false,
@@ -131,6 +156,7 @@ impl Settings {
         visit("mica_tint", &mut self.mica_tint)?;
         visit("acrylic_tint", &mut self.acrylic_tint)?;
         visit("theme", &mut self.theme)?;
+        visit("panel_size", &mut self.panel_size)?;
         visit("autostart", &mut self.autostart)?;
         visit("run_as_admin", &mut self.run_as_admin)?;
         visit("welcomed", &mut self.welcomed)
@@ -182,6 +208,19 @@ impl Field for Shortcut {
     }
     fn format(&self) -> String {
         format!("{} {}", self.modifiers, self.key)
+    }
+}
+
+impl Field for PanelSize {
+    fn parse(&mut self, text: &str) {
+        if let Some((width, height)) = text.split_once(' ')
+            && let (Ok(width), Ok(height)) = (width.parse(), height.parse())
+        {
+            *self = Self { width, height };
+        }
+    }
+    fn format(&self) -> String {
+        format!("{} {}", self.width, self.height)
     }
 }
 
@@ -313,6 +352,10 @@ mod tests {
             excluded: vec!["C:\\a b\\one.exe".into(), "D:\\two.exe".into()],
             material: Material::Acrylic,
             theme: Theme::Dark,
+            panel_size: PanelSize {
+                width: 520,
+                height: 700,
+            },
             acrylic_tint: 0.25,
             sequence_shortcut: Shortcut {
                 modifiers: 6,

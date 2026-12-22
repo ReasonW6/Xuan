@@ -1,0 +1,319 @@
+//! Size of the panel, where its parts are, and how the mouse changes it.
+
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
+
+use super::app::{Action, App, Drag, View};
+use super::canvas::{Canvas, Rect, rect};
+use super::widgets::MARGIN;
+use super::work_area;
+use crate::settings::PanelSize;
+
+/// Everything still fits at this size.
+pub const MINIMUM: PanelSize = PanelSize {
+    width: 340,
+    height: 400,
+};
+/// How close to an edge the mouse has to be to drag it.
+const BORDER: f32 = 5.0;
+/// The same along the edges near a corner, which moves both.
+const CORNER: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Frame {
+    pub fn new((width, height): (u32, u32), scale: f32) -> Self {
+        Self {
+            width: width as f32 / scale,
+            height: height as f32 / scale,
+        }
+    }
+
+    pub fn full(&self) -> Rect {
+        rect(0.0, 0.0, self.width, self.height)
+    }
+
+    /// Strip above everything else by which the panel can be moved.
+    fn grip(&self) -> Rect {
+        rect(0.0, 0.0, self.width, self.header().y)
+    }
+
+    /// The row at the top of every page.
+    pub fn header(&self) -> Rect {
+        rect(MARGIN, 20.0, self.width - 2.0 * MARGIN, 40.0)
+    }
+
+    /// The row of tabs below it.
+    pub fn tabs(&self) -> Rect {
+        rect(12.0, 68.0, self.width - 24.0, 29.0)
+    }
+
+    /// What scrolls below the tabs.
+    pub fn list(&self) -> Rect {
+        rect(0.0, 103.0, self.width, self.height - 103.0)
+    }
+
+    /// The sheet that the content of the preview lies on.
+    pub fn sheet(&self) -> Rect {
+        rect(12.0, 72.0, self.width - 24.0, self.height - 72.0 - 62.0)
+    }
+
+    /// Space to the left and right of the text of a tab. Narrow panels have less of it.
+    pub fn tab_padding(&self) -> f32 {
+        ((self.tabs().width - 201.0) / 14.0).clamp(6.0, 10.0)
+    }
+
+    /// The edges at a point: -1 for left or top, 1 for right or bottom.
+    fn edges_at(&self, (x, y): (f32, f32)) -> (i32, i32) {
+        let side = |at: f32, length: f32, reach: f32| {
+            i32::from(at >= length - reach) - i32::from(at < reach)
+        };
+        let near = |reach| (side(x, self.width, reach), side(y, self.height, reach));
+        match near(BORDER) {
+            (0, 0) => (0, 0),
+            _ => near(CORNER),
+        }
+    }
+}
+
+/// The panel follows the mouse, or some of its edges do.
+pub struct WindowDrag {
+    /// As in [`Frame::edges_at`]; without any, the whole panel moves.
+    edges: (i32, i32),
+    /// Mouse and window on the screen when the drag began.
+    from: POINT,
+    area: RECT,
+}
+
+fn dragged(area: RECT, edges: (i32, i32), (dx, dy): (i32, i32), minimum: (i32, i32)) -> RECT {
+    let RECT {
+        mut left,
+        mut top,
+        mut right,
+        mut bottom,
+    } = area;
+    if edges == (0, 0) {
+        return RECT {
+            left: left + dx,
+            top: top + dy,
+            right: right + dx,
+            bottom: bottom + dy,
+        };
+    }
+    match edges.0 {
+        -1 => left = (left + dx).min(right - minimum.0),
+        1 => right = (right + dx).max(left + minimum.0),
+        _ => {}
+    }
+    match edges.1 {
+        -1 => top = (top + dy).min(bottom - minimum.1),
+        1 => bottom = (bottom + dy).max(top + minimum.1),
+        _ => {}
+    }
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn mouse_on_screen() -> POINT {
+    let mut mouse = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut mouse);
+    }
+    mouse
+}
+
+impl App {
+    /// A short line that shows where the panel can be grabbed.
+    pub fn draw_grip(&mut self, canvas: &mut Canvas) {
+        let grip = self.frame.grip();
+        let hover = self.hover(canvas, "grip", grip);
+        let moving = matches!(&self.drag, Some(Drag::Window(drag)) if drag.edges == (0, 0));
+        let strength = hover.max(f32::from(u8::from(moving)));
+        let line = rect((self.frame.width - 32.0) / 2.0, 8.0, 32.0, 4.0);
+        canvas.fill(line, 2.0, self.theme.text.alpha(0.13 + 0.2 * strength));
+        self.on_click(canvas, grip, Action::Move);
+    }
+
+    /// The introduction is laid out for one size only.
+    fn edges(&self, mouse: (f32, f32)) -> (i32, i32) {
+        if self.view == View::Welcome {
+            (0, 0)
+        } else {
+            self.frame.edges_at(mouse)
+        }
+    }
+
+    /// Whether pressing the mouse here drags the panel and not something in it.
+    pub fn window_drag_at(&self, mouse: (f32, f32), action: Option<&Action>) -> Option<Drag> {
+        let edges = self.edges(mouse);
+        // Between the controls at the top, there is nothing else to press.
+        let moves = match action {
+            Some(Action::Move) => true,
+            None => mouse.1 < self.frame.list().y,
+            _ => false,
+        };
+        if edges == (0, 0) && !moves {
+            return None;
+        }
+        Some(Drag::Window(WindowDrag {
+            edges,
+            from: mouse_on_screen(),
+            area: self.window_area(),
+        }))
+    }
+
+    pub fn drag_window(&mut self) {
+        let Some(Drag::Window(drag)) = &self.drag else {
+            return;
+        };
+        let mouse = mouse_on_screen();
+        let distance = (mouse.x - drag.from.x, mouse.y - drag.from.y);
+        let area = dragged(drag.area, drag.edges, distance, self.pixels(MINIMUM));
+        self.place_window(area);
+    }
+
+    pub fn finish_drag(&mut self) {
+        match self.drag.take() {
+            Some(Drag::Tint) => self.save_settings(),
+            Some(Drag::Window(drag)) if drag.edges != (0, 0) => self.keep_size(),
+            _ => {}
+        }
+    }
+
+    /// The next panel gets the size of this one.
+    fn keep_size(&mut self) {
+        // Pictures were stretched until now.
+        self.pictures.clear();
+        let size = PanelSize {
+            width: self.frame.width.round() as i32,
+            height: self.frame.height.round() as i32,
+        };
+        if size != self.settings.panel_size {
+            self.settings.panel_size = size;
+            self.save_settings();
+        }
+    }
+
+    pub fn reset_size(&mut self) {
+        let RECT { left, top, .. } = self.window_area();
+        let (width, height) = self.pixels(PanelSize::default());
+        let work = work_area(unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) });
+        let left = left.min(work.right - width).max(work.left);
+        let top = top.min(work.bottom - height).max(work.top);
+        self.place_window(RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        });
+        self.keep_size();
+    }
+
+    /// The panel is on a screen with another scale now, for which Windows suggests `area`.
+    pub fn rescale(&mut self, scale: f32, area: RECT) {
+        self.scale = scale;
+        self.pictures.clear();
+        self.place_window(area);
+        if let Some(Drag::Window(drag)) = &mut self.drag {
+            (drag.from, drag.area) = (mouse_on_screen(), area);
+        }
+    }
+
+    fn pixels(&self, size: PanelSize) -> (i32, i32) {
+        size.pixels(self.scale)
+    }
+
+    fn window_area(&self) -> RECT {
+        let mut area = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.window, &mut area);
+        }
+        area
+    }
+
+    fn place_window(&mut self, area: RECT) {
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        let flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+        unsafe {
+            let _ = SetWindowPos(self.window, None, area.left, area.top, width, height, flags);
+        }
+        self.size = (width as u32, height as u32);
+        let frame = Frame::new(self.size, self.scale);
+        if frame == self.frame {
+            return;
+        }
+        if frame.width != self.frame.width {
+            self.anchor_scroll();
+        }
+        self.frame = frame;
+        self.resized = true;
+    }
+
+    pub fn cursor(&self) -> PCWSTR {
+        let edges = match (&self.drag, self.mouse) {
+            (Some(Drag::Window(drag)), _) => drag.edges,
+            (None, Some(mouse)) => self.edges(mouse),
+            _ => (0, 0),
+        };
+        match edges {
+            (0, 0) if self.over_text() => IDC_IBEAM,
+            (0, 0) => IDC_ARROW,
+            (0, _) => IDC_SIZENS,
+            (_, 0) => IDC_SIZEWE,
+            (x, y) if x == y => IDC_SIZENWSE,
+            _ => IDC_SIZENESW,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: Frame = Frame {
+        width: 380.0,
+        height: 560.0,
+    };
+    const AREA: RECT = RECT {
+        left: 100,
+        top: 100,
+        right: 480,
+        bottom: 660,
+    };
+
+    fn drag(edges: (i32, i32), distance: (i32, i32)) -> [i32; 4] {
+        let area = dragged(AREA, edges, distance, (340, 400));
+        [area.left, area.top, area.right, area.bottom]
+    }
+
+    #[test]
+    fn edges_and_corners_are_found() {
+        assert_eq!(FRAME.edges_at((2.0, 300.0)), (-1, 0));
+        assert_eq!(FRAME.edges_at((379.0, 300.0)), (1, 0));
+        assert_eq!(FRAME.edges_at((200.0, 1.0)), (0, -1));
+        assert_eq!(FRAME.edges_at((370.0, 558.0)), (1, 1));
+        assert_eq!(FRAME.edges_at((2.0, 550.0)), (-1, 1));
+        // Buttons near a corner are not part of it.
+        assert_eq!(FRAME.edges_at((10.0, 10.0)), (0, 0));
+        assert_eq!(FRAME.edges_at((190.0, 280.0)), (0, 0));
+    }
+
+    #[test]
+    fn the_opposite_edge_stays_while_dragging() {
+        assert_eq!(drag((0, 0), (30, -20)), [130, 80, 510, 640]);
+        assert_eq!(drag((1, 0), (50, 99)), [100, 100, 530, 660]);
+        assert_eq!(drag((-1, -1), (-10, -20)), [90, 80, 480, 660]);
+        assert_eq!(drag((-1, 1), (500, -500)), [140, 100, 480, 500]);
+        assert_eq!(drag((1, -1), (-500, 500)), [100, 260, 440, 660]);
+    }
+}

@@ -242,6 +242,8 @@ struct Shadow {
 pub struct Canvas {
     context: ID2D1DeviceContext,
     swap_chain: IDXGISwapChain1,
+    /// In device pixels.
+    size: (u32, u32),
     write: IDWriteFactory,
     formats: HashMap<Style, IDWriteTextFormat>,
     brush: ID2D1SolidColorBrush,
@@ -301,17 +303,12 @@ impl Canvas {
     }
 
     /// Creates a surface that covers `window`; where nothing is drawn its backdrop shows.
-    pub fn new(
-        device: IDXGIDevice,
-        window: HWND,
-        (width, height): (u32, u32),
-        scale: f32,
-    ) -> Result<Self> {
+    pub fn new(device: IDXGIDevice, window: HWND, size: (u32, u32), scale: f32) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let description = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
+                Width: size.0,
+                Height: size.1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
@@ -360,6 +357,7 @@ impl Canvas {
             Ok(Self {
                 context,
                 swap_chain,
+                size,
                 write,
                 formats,
                 brush,
@@ -376,6 +374,30 @@ impl Canvas {
                 _composition: composition,
                 _target: target,
             })
+        }
+    }
+
+    /// Adapts to the size of the window in device pixels and to its scale.
+    pub fn resize(&mut self, size: (u32, u32), scale: f32) -> Result<()> {
+        unsafe {
+            if scale != self.scale {
+                self.scale = scale;
+                self.context.SetDpi(96.0 * scale, 96.0 * scale);
+                self.shadows.clear();
+                self.fades = None;
+                self.backdrop = None;
+            }
+            if size != self.size {
+                self.swap_chain.ResizeBuffers(
+                    0,
+                    size.0,
+                    size.1,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+                self.size = size;
+            }
+            Ok(())
         }
     }
 
@@ -411,13 +433,13 @@ impl Canvas {
     }
 
     fn draw_backdrop(&mut self, backdrop: Color) -> Result<()> {
-        if self
-            .backdrop
-            .as_ref()
-            .is_none_or(|(_, known)| *known != backdrop)
-        {
-            let size = unsafe { self.swap_chain.GetDesc1()? };
-            let pixels = paint_backdrop(backdrop, size.Width, size.Height);
+        let (width, height) = self.size;
+        let fits = |(bitmap, color): &(Bitmap, Color)| {
+            let size = unsafe { bitmap.GetPixelSize() };
+            *color == backdrop && size.width >= width && size.height >= height
+        };
+        if !self.backdrop.as_ref().is_some_and(fits) {
+            let pixels = paint_backdrop(backdrop, roomy(width), roomy(height));
             self.backdrop = Some((self.create_bitmap(&pixels)?, backdrop));
         }
         if let Some((bitmap, _)) = &self.backdrop {
@@ -443,8 +465,10 @@ impl Canvas {
         if strength <= 0.0 {
             return;
         }
-        if self.fades.is_none() {
-            let make = |edge| self.create_bitmap(&paint_fade(edge, area.width, self.scale));
+        let width = (area.width * self.scale).ceil() as u32;
+        let fits = |[top, _]: &[Bitmap; 2]| unsafe { top.GetPixelSize() }.width >= width;
+        if !self.fades.as_ref().is_some_and(fits) {
+            let make = |edge| self.create_bitmap(&paint_fade(edge, roomy(width), self.scale));
             let (Ok(top), Ok(bottom)) = (make(Edge::Top), make(Edge::Bottom)) else {
                 return;
             };
@@ -906,6 +930,11 @@ impl Canvas {
     }
 }
 
+/// Surfaces are a little larger than necessary, so that few are made while the panel grows.
+fn roomy(length: u32) -> u32 {
+    length.next_multiple_of(256)
+}
+
 fn paint_backdrop(color: Color, width: u32, height: u32) -> Pixels {
     let channel = |value: f32| (value * color.a * 255.0).round() as u8;
     let pixel = [color.b, color.g, color.r, 1.0].map(channel);
@@ -916,8 +945,8 @@ fn paint_backdrop(color: Color, width: u32, height: u32) -> Pixels {
     }
 }
 
-fn paint_fade(edge: Edge, width: f32, scale: f32) -> Pixels {
-    let (width, height) = ((width * scale).ceil() as u32, (FADE * scale).round() as u32);
+fn paint_fade(edge: Edge, width: u32, scale: f32) -> Pixels {
+    let height = (FADE * scale).round() as u32;
     let mut data = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
         let inside = (y as f32 + 0.5) / height as f32;
@@ -1017,8 +1046,21 @@ fn text_format(write: &IDWriteFactory, family: PCWSTR, style: Style) -> Result<I
     }
 }
 
-/// Position of text boundaries, in UTF-16 units and pixels.
 impl Layout {
+    /// Wraps the lines of a document anew if `width` has changed.
+    pub fn fit(&mut self, width: f32) {
+        unsafe {
+            if self.inner.GetMaxWidth() == width.max(1.0) {
+                return;
+            }
+            let _ = self.inner.SetMaxWidth(width.max(1.0));
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let _ = self.inner.GetMetrics(&mut metrics);
+            (self.width, self.height) = (metrics.width.min(width), metrics.height);
+        }
+    }
+
+    /// Position of a text boundary, in UTF-16 units and pixels.
     pub fn position(&self, unit: usize) -> (f32, f32) {
         let (mut x, mut y) = (0.0, 0.0);
         let mut metrics = DWRITE_HIT_TEST_METRICS::default();

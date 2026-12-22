@@ -6,16 +6,9 @@ use super::app::{Action, App, Drag, Focus};
 use super::canvas::{Align, Canvas, Color, Rect, Style, rect};
 use super::icons::Icon;
 use super::motion::{FAST, SMOOTH};
-use super::{HEIGHT, WIDTH};
 
 /// Distance of everything from the left and right edge of the panel.
 pub const MARGIN: f32 = 14.0;
-/// The row at the top of every page.
-pub const HEADER: Rect = rect(MARGIN, 14.0, WIDTH - 2.0 * MARGIN, 40.0);
-/// The row of tabs below it.
-pub const TABS: Rect = rect(12.0, 62.0, WIDTH - 24.0, 29.0);
-/// Space to the left and right of the text of a tab.
-pub const TAB_PADDING: f32 = 10.0;
 /// How round fields and buttons are.
 const ROUND: f32 = 9.0;
 
@@ -188,9 +181,11 @@ impl App {
     pub fn draw_star(&mut self, canvas: &mut Canvas, area: Rect, id: i64, favorite: bool) {
         let theme = self.theme;
         let hover = self.hover(canvas, ("star", id), area);
-        let filled = self
-            .motion
-            .toggle(("filled", id, area.y < HEADER.bottom()), favorite, SMOOTH);
+        let filled = self.motion.toggle(
+            ("filled", id, area.y < self.frame.header().bottom()),
+            favorite,
+            SMOOTH,
+        );
         self.explain(canvas, area, if favorite { "取消收藏" } else { "收藏" });
         canvas.fill(area, 7.0, theme.control_hover.fade(hover));
         let line = theme.icon.mix(theme.accent, hover).mix(theme.star, filled);
@@ -210,13 +205,14 @@ impl App {
         chosen: usize,
     ) {
         let theme = self.theme;
+        let padding = self.frame.tab_padding();
         let target = tabs[chosen].area;
         let x = self.motion.follow((name, "x"), target.x, SMOOTH);
         let width = self.motion.follow((name, "width"), target.width, SMOOTH);
         let line = rect(
-            x + TAB_PADDING,
+            x + padding,
             target.bottom() - 2.5,
-            width - 2.0 * TAB_PADDING,
+            width - 2.0 * padding,
             2.5,
         );
         canvas.fill(line, 1.25, theme.icon);
@@ -233,7 +229,7 @@ impl App {
             let mut text = area;
             if tab.opens {
                 text.width -= 15.0;
-                let arrow = rect(area.right() - 22.0, area.y, 12.0, area.height);
+                let arrow = rect(area.right() - 12.0 - padding, area.y, 12.0, area.height);
                 canvas.icon(Icon::Down, 12.0, arrow, color);
             }
             text.height -= 2.0;
@@ -279,7 +275,7 @@ impl App {
         let track = rect(area.x, area.y + area.height / 2.0 - 2.0, area.width, 4.0);
         let around = area
             .inset(-8.0)
-            .intersect(&rect(0.0, area.y, WIDTH, area.height));
+            .intersect(&rect(0.0, area.y, self.frame.width, area.height));
         let hover = self.hover(canvas, "slider", around);
         canvas.fill(track, 2.0, theme.text.alpha(0.14));
         let filled = rect(track.x, track.y, track.width * value, track.height);
@@ -372,7 +368,8 @@ impl App {
         if height <= area.height + 1.0 {
             return;
         }
-        let track = rect(area.right() - 10.0, area.y + 6.0, 10.0, area.height - 14.0);
+        // The edge of the panel itself is for changing its size.
+        let track = rect(area.right() - 15.0, area.y + 6.0, 10.0, area.height - 14.0);
         let length = (track.height * area.height / height).max(32.0);
         let progress = (scroll / (height - area.height)).clamp(0.0, 1.0);
         let y = track.y + (track.height - length) * progress;
@@ -382,7 +379,7 @@ impl App {
             .motion
             .toggle(("scrollbar", self.view as u8), near, FAST);
         let width = 2.5 + 3.0 * grow;
-        let thumb = rect(track.right() - 2.0 - width, y, width, length);
+        let thumb = rect(area.right() - 2.0 - width, y, width, length);
         canvas.fill(
             thumb,
             width / 2.0,
@@ -414,9 +411,10 @@ impl App {
         };
         let appear = self.motion.approach("tip", 0.0, 1.0, FAST);
         let width = canvas.layout(tip.text, Style::Caption, 200.0, 1).width + 18.0;
-        let x = (tip.area.x + (tip.area.width - width) / 2.0).clamp(8.0, WIDTH - width - 8.0);
+        let x = (tip.area.x + (tip.area.width - width) / 2.0)
+            .clamp(8.0, self.frame.width - width - 8.0);
         let below = tip.area.bottom() + 6.0;
-        let y = if below + 34.0 > HEIGHT {
+        let y = if below + 34.0 > self.frame.height {
             tip.area.y - 32.0
         } else {
             below

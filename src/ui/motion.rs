@@ -26,6 +26,8 @@ pub struct Motion {
     step: f32,
     frame: u64,
     moving: bool,
+    /// Everything takes its place at once, for frames in which the panel changes its size.
+    pub rigid: bool,
 }
 
 impl Motion {
@@ -46,6 +48,7 @@ impl Motion {
             step: 0.0,
             frame: 0,
             moving: false,
+            rigid: false,
         }
     }
 
@@ -91,7 +94,7 @@ impl Motion {
         } else {
             0.002
         };
-        if !self.enabled || remaining.abs() <= close {
+        if !self.enabled || self.rigid || remaining.abs() <= close {
             value.current = target;
         } else {
             value.current += remaining * (1.0 - (-speed * self.step).exp());

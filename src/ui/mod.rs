@@ -3,6 +3,7 @@
 mod app;
 mod canvas;
 mod field;
+mod frame;
 mod html;
 mod icons;
 mod list;
@@ -21,7 +22,7 @@ use std::collections::VecDeque;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     ValidateRect,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -32,19 +33,17 @@ use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::TextServices::{CLSID_TF_ThreadMgr, ITfThreadMgr};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::arguments::Arguments;
-use crate::settings::{Material, Settings};
+use crate::settings::{Material, PanelSize, Settings};
 use crate::store::Store;
 use crate::system::{PANEL_CLASS, REFRESH};
 use crate::win::{Lock, Result, initialize_com};
 use crate::{paste, recorder};
 use app::App;
 use canvas::Canvas;
-
-pub const WIDTH: f32 = 380.0;
-pub const HEIGHT: f32 = 560.0;
+use frame::MINIMUM;
 
 /// Posted by the loader when something it was asked for is ready.
 pub const LOADED: u32 = WM_APP + 2;
@@ -70,6 +69,10 @@ pub enum Event {
     MouseLeave,
     MouseDown(f32, f32),
     MouseUp(f32, f32),
+    /// The mouse button may be released without a message from now on.
+    CaptureLost,
+    /// The panel is on a screen with this scale now and should cover this area.
+    Rescaled(f32, RECT),
     RightClick(f32, f32),
     Wheel(f32),
     Key(KeyPress),
@@ -94,9 +97,7 @@ thread_local! {
     /// one can safely cause others.
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
-    static TEXT_CURSOR: Cell<bool> = const { Cell::new(false) };
-    /// Lets the user move the window by its title, for the settings.
-    static MOVABLE: Cell<bool> = const { Cell::new(false) };
+    static CURSOR: Cell<PCWSTR> = const { Cell::new(IDC_ARROW) };
 }
 
 pub fn run(arguments: Arguments) -> Result<()> {
@@ -116,7 +117,12 @@ pub fn run(arguments: Arguments) -> Result<()> {
     arguments.trace("history open");
 
     let centered = arguments.settings || !settings.welcomed;
-    let (area, scale) = placement(&arguments, centered);
+    let size = if settings.welcomed {
+        settings.panel_size
+    } else {
+        PanelSize::default()
+    };
+    let (area, scale) = placement(&arguments, size, centered);
     SCALE.set(scale);
     let window = create_window(area)?;
     apply_material(window, &settings, theme::Theme::new(&settings).dark);
@@ -126,7 +132,7 @@ pub fn run(arguments: Arguments) -> Result<()> {
     );
     let mut canvas = Canvas::new(device, window, size, scale)?;
     arguments.trace("canvas ready");
-    let mut app = App::new(arguments, window, scale, store, settings)?;
+    let mut app = App::new(arguments, window, size, scale, store, settings)?;
     app.draw(&mut canvas)?;
     app.arguments.trace("first frame drawn");
 
@@ -159,11 +165,12 @@ pub fn run(arguments: Arguments) -> Result<()> {
                 app.finish();
                 return Ok(());
             }
+            if CURSOR.replace(app.cursor()) != CURSOR.get() && app.mouse.is_some() {
+                show_cursor();
+            }
             if app.needs_frame() {
                 app.draw(&mut canvas)?;
-                TEXT_CURSOR.set(app.over_text());
-                MOVABLE.set(app.is_movable());
-                place_input_method(window, app.caret_area(), scale);
+                place_input_method(window, app.caret_area(), app.scale);
                 let _ = DwmFlush();
             } else {
                 let _ = WaitMessage();
@@ -221,6 +228,14 @@ fn create_window(area: RECT) -> Result<HWND> {
     }
 }
 
+fn show_cursor() {
+    unsafe {
+        if let Ok(cursor) = LoadCursorW(None, CURSOR.get()) {
+            SetCursor(Some(cursor));
+        }
+    }
+}
+
 pub fn apply_material(window: HWND, settings: &Settings, dark: bool) {
     let dark = i32::from(dark);
     let backdrop = match settings.material {
@@ -247,7 +262,7 @@ pub fn apply_material(window: HWND, settings: &Settings, dark: bool) {
 }
 
 /// Screen area for the panel: at the caret, at the mouse, or in the middle of the screen.
-fn placement(arguments: &Arguments, centered: bool) -> (RECT, f32) {
+fn placement(arguments: &Arguments, size: PanelSize, centered: bool) -> (RECT, f32) {
     unsafe {
         let mut mouse = POINT::default();
         let _ = GetCursorPos(&mut mouse);
@@ -270,23 +285,31 @@ fn placement(arguments: &Arguments, centered: bool) -> (RECT, f32) {
         let (mut dpi, mut dpi_y) = (96, 96);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         let scale = dpi as f32 / 96.0;
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (work, gap) = (work_area(monitor), (8.0 * scale) as i32);
+        // The size may come from a larger screen.
+        let (width, height) = size.pixels(scale);
+        let minimum = MINIMUM.pixels(scale);
         let size = (
-            (WIDTH * scale).round() as i32,
-            (HEIGHT * scale).round() as i32,
+            width.min(work.right - work.left - 2 * gap).max(minimum.0),
+            height.min(work.bottom - work.top - 2 * gap).max(minimum.1),
         );
-        (
-            place(anchor, info.rcWork, size, (8.0 * scale) as i32, centered),
-            scale,
-        )
+        (place(anchor, work, size, gap, centered), scale)
     }
 }
 
-/// Below the anchor if there is room, otherwise above it, and always inside the work area.
+/// The part of a screen that the taskbar leaves free.
+fn work_area(monitor: HMONITOR) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcWork
+}
+
+/// Below the anchor if there is room, otherwise above or beside it, and always inside the work area.
 fn place(anchor: RECT, work: RECT, (width, height): (i32, i32), gap: i32, centered: bool) -> RECT {
     let (left, top) = if centered {
         (
@@ -296,15 +319,16 @@ fn place(anchor: RECT, work: RECT, (width, height): (i32, i32), gap: i32, center
     } else {
         let below = anchor.bottom + gap;
         let above = anchor.top - gap - height;
-        let fits_below = below + height + gap <= work.bottom;
-        (
-            anchor.left,
-            if fits_below || above < work.top + gap {
-                below
-            } else {
-                above
-            },
-        )
+        let (after, before) = (anchor.right + gap, anchor.left - gap - width);
+        if below + height + gap <= work.bottom {
+            (anchor.left, below)
+        } else if above >= work.top + gap {
+            (anchor.left, above)
+        } else if after + width + gap <= work.right || before < work.left + gap {
+            (after, below)
+        } else {
+            (before, below)
+        }
     };
     let left = left.min(work.right - width - gap).max(work.left + gap);
     let top = top.min(work.bottom - height - gap).max(work.top + gap);
@@ -389,29 +413,19 @@ extern "system" fn window_proc(
         match message {
             // Keep the native frame for shadow and corners, but let the content cover it.
             WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
-            WM_NCHITTEST => {
-                let mut point = POINT {
-                    x: (lparam.0 & 0xffff) as i16 as i32,
-                    y: (lparam.0 >> 16) as i16 as i32,
-                };
-                let _ = ScreenToClient(window, &mut point);
-                let (x, y) = (point.x as f32 / SCALE.get(), point.y as f32 / SCALE.get());
-                let title = MOVABLE.get() && y < 58.0 && (58.0..WIDTH - 58.0).contains(&x);
-                LRESULT(if title { HTCAPTION } else { HTCLIENT } as isize)
+            // Windows would stop the frame loop while it moves the window, so the panel does that.
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_DPICHANGED => {
+                let scale = (wparam.0 & 0xffff) as f32 / 96.0;
+                SCALE.set(scale);
+                push(Event::Rescaled(scale, *(lparam.0 as *const RECT)))
             }
             WM_PAINT => {
                 let _ = ValidateRect(Some(window), None);
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let cursor = if TEXT_CURSOR.get() {
-                    IDC_IBEAM
-                } else {
-                    IDC_ARROW
-                };
-                if let Ok(cursor) = LoadCursorW(None, cursor) {
-                    SetCursor(Some(cursor));
-                }
+                show_cursor();
                 LRESULT(1)
             }
             WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => push(Event::Deactivated),
@@ -434,6 +448,7 @@ extern "system" fn window_proc(
                 let _ = ReleaseCapture();
                 push(Event::MouseUp(x, y))
             }
+            WM_CAPTURECHANGED => push(Event::CaptureLost),
             WM_RBUTTONUP => push(Event::RightClick(x, y)),
             WM_MOUSEWHEEL => push(Event::Wheel(
                 (wparam.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32,
@@ -507,6 +522,14 @@ mod tests {
         assert_eq!((below.left, below.top), (100, 228));
         let above = place(anchor(100, 900, 920), WORK, (380, 560), 8, false);
         assert_eq!(above.bottom, 892);
+    }
+
+    #[test]
+    fn high_panel_goes_beside_the_caret() {
+        let after = place(anchor(100, 500, 520), WORK, (380, 900), 8, false);
+        assert_eq!((after.left, after.bottom), (108, 1032));
+        let before = place(anchor(1700, 500, 520), WORK, (380, 900), 8, false);
+        assert_eq!(before.right, 1692);
     }
 
     #[test]

@@ -11,17 +11,14 @@ use super::canvas::{Align, Bitmap, Canvas, Color, Edge, Rect, Style, rect};
 use super::icons::Icon;
 use super::look::{CODE_LINES, Look};
 use super::motion::{FAST, GENTLE, SMOOTH};
-use super::widgets::{HEADER, TAB_PADDING, TABS, Tab};
-use super::{HEIGHT, WIDTH};
+use super::widgets::Tab;
 use crate::store::Entry;
 use crate::win::now_ms;
 
-pub const AREA: Rect = rect(0.0, 97.0, WIDTH, HEIGHT - 97.0);
 /// Space between the panel and the surface of the selected entry.
 const EDGE: f32 = 8.0;
 const PADDING: f32 = 11.0;
 const LEFT: f32 = 22.0;
-const TEXT_WIDTH: f32 = WIDTH - 2.0 * LEFT;
 const RADIUS: f32 = 11.0;
 /// How round pictures, tiles and code are.
 const INNER: f32 = 7.0;
@@ -30,7 +27,9 @@ const GAP: f32 = 2.0;
 const DETAILS: f32 = 16.0;
 const TILE: f32 = 38.0;
 const HEADING: f32 = 30.0;
-const PICTURE: f32 = 132.0;
+/// Height of pictures compared to the width of the list, and how high they get at most.
+const PICTURE: f32 = 132.0 / 336.0;
+const MAX_PICTURE: f32 = 320.0;
 /// Room for the buttons to the right of the details.
 const BUTTONS: f32 = 88.0;
 
@@ -53,19 +52,21 @@ struct Framing {
 }
 
 impl Framing {
-    fn new(entry: &Entry, scale: f32) -> Self {
+    /// `space` is the width of the list.
+    fn new(entry: &Entry, space: f32, scale: f32) -> Self {
+        let highest = (space * PICTURE).min(MAX_PICTURE);
         let (width, height) = (
             entry.width.max(1) as f32 / scale,
             entry.height.max(1) as f32 / scale,
         );
         let ratio = width / height;
         let is_long = ratio < 0.45;
-        let fills = width >= TEXT_WIDTH * 0.8 && (is_long || ratio > 1.45) && ratio < 6.0;
+        let fills = width >= space * 0.8 && (is_long || ratio > 1.45) && ratio < 6.0;
         let (frame, factor, visible) = if fills {
-            let frame = (TEXT_WIDTH / ratio).min(PICTURE);
-            (frame, TEXT_WIDTH / width, (TEXT_WIDTH, frame))
+            let frame = (space / ratio).min(highest);
+            (frame, space / width, (space, frame))
         } else {
-            let space = (TEXT_WIDTH - 20.0, PICTURE - 20.0);
+            let space = (space - 20.0, highest - 20.0);
             let factor = if is_long {
                 (space.0 / width).min(1.0)
             } else {
@@ -89,19 +90,49 @@ impl Framing {
 }
 
 impl App {
+    fn text_width(&self) -> f32 {
+        self.frame.width - 2.0 * LEFT
+    }
+
     fn content_height(&self, canvas: &mut Canvas, entry: &Entry) -> f32 {
         match Look::of(entry) {
             Look::Text(text) => {
-                let lines = canvas.layout(&text, Style::Body, TEXT_WIDTH, 2);
+                let lines = canvas.layout(&text, Style::Body, self.text_width(), 2);
                 lines.height + 5.0 + DETAILS
             }
             Look::Code(code) => {
                 let lines = code.lines().count().min(CODE_LINES) as f32;
                 lines * Style::Code.line_height() + 18.0 + 8.0 + DETAILS
             }
-            Look::Image => Framing::new(entry, self.scale).height + 8.0 + DETAILS,
+            Look::Image => {
+                Framing::new(entry, self.text_width(), self.scale).height + 8.0 + DETAILS
+            }
             Look::Color(..) | Look::Link(..) | Look::File | Look::Files => TILE,
         }
+    }
+
+    fn measured_end(&self) -> f32 {
+        self.rows.last().map_or(4.0 - GAP, |row| row.bottom)
+    }
+
+    /// Measures entries from the top up to the one with this index.
+    fn measure_up_to(&mut self, canvas: &mut Canvas, index: usize) {
+        while self.rows.len() <= index.min(self.shown.len().saturating_sub(1))
+            && !self.shown.is_empty()
+        {
+            self.measure(canvas, self.measured_end() + 1.0);
+        }
+    }
+
+    /// Entries get other heights when the width changes; the first visible one stays in place.
+    pub fn anchor_scroll(&mut self) {
+        let first = self.rows.partition_point(|row| row.bottom <= self.scroll);
+        if self.anchor.is_none()
+            && let Some(row) = self.rows.get(first)
+        {
+            self.anchor = Some((first, self.scroll - row.top));
+        }
+        self.rows.clear();
     }
 
     /// Measures entries from the top until `end` is reached.
@@ -109,7 +140,7 @@ impl App {
         let today = day(&local_time(now_ms()));
         loop {
             let index = self.rows.len();
-            let bottom = self.rows.last().map_or(4.0 - GAP, |row| row.bottom);
+            let bottom = self.measured_end();
             if index >= self.shown.len() || bottom >= end {
                 return;
             }
@@ -147,10 +178,11 @@ impl App {
     }
 
     pub fn draw_list(&mut self, canvas: &mut Canvas) {
+        let header = self.frame.header();
         self.draw_entries(canvas);
         let theme = self.theme;
-        let settings = rect(HEADER.right() - 40.0, HEADER.y, 40.0, 40.0);
-        let search = rect(HEADER.x, HEADER.y, HEADER.width - 46.0, HEADER.height);
+        let settings = rect(header.right() - 40.0, header.y, 40.0, 40.0);
+        let search = rect(header.x, header.y, header.width - 46.0, header.height);
         let has_text = !self.search.display().is_empty();
         let right = if has_text { 38.0 } else { 14.0 };
         self.draw_field(canvas, Focus::Search, search, "搜索", (38.0, right));
@@ -172,8 +204,10 @@ impl App {
     }
 
     fn draw_filters(&mut self, canvas: &mut Canvas) {
+        let row = self.frame.tabs();
+        let padding = self.frame.tab_padding();
         let mut tabs = Vec::new();
-        let mut x = TABS.x;
+        let mut x = row.x;
         for (label, filter) in [
             ("全部", Filter::All),
             ("文本", Filter::Text),
@@ -182,10 +216,10 @@ impl App {
             ("文件", Filter::Files),
             ("收藏", Filter::Favorites),
         ] {
-            let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * TAB_PADDING;
+            let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * padding;
             tabs.push(Tab {
                 label: label.to_owned(),
-                area: rect(x, TABS.y, width, TABS.height),
+                area: rect(x, row.y, width, row.height),
                 action: Action::Show(filter),
                 opens: false,
             });
@@ -199,11 +233,12 @@ impl App {
             Filter::Group(group) => self.group_name(group),
             _ => "分组".to_owned(),
         };
-        let space = TABS.right() - x - 4.0;
-        let width = canvas.layout(&label, Style::Label, space - 35.0, 1).width + 35.0;
+        let space = row.right() - x - 4.0;
+        let around = 2.0 * padding + 15.0;
+        let width = canvas.layout(&label, Style::Label, space - around, 1).width + around;
         tabs.push(Tab {
             label,
-            area: rect(TABS.right() - width, TABS.y, width, TABS.height),
+            area: rect(row.right() - width, row.y, width, row.height),
             action: Action::GroupsMenu,
             opens: true,
         });
@@ -212,12 +247,16 @@ impl App {
     }
 
     fn draw_entries(&mut self, canvas: &mut Canvas) {
-        self.measure(canvas, self.scroll + AREA.height + 300.0);
-        if std::mem::take(&mut self.reveal_selection) && !self.shown.is_empty() {
-            while self.rows.len() <= self.selected {
-                let end = self.rows.last().map_or(0.0, |row| row.bottom) + 1.0;
-                self.measure(canvas, end);
+        let area = self.frame.list();
+        if let Some((index, distance)) = self.anchor.take() {
+            self.measure_up_to(canvas, index);
+            if let Some(row) = self.rows.get(index) {
+                self.scroll = row.top + distance.min(row.bottom - row.top);
             }
+        }
+        self.measure(canvas, self.scroll + area.height + 300.0);
+        if std::mem::take(&mut self.reveal_selection) && !self.shown.is_empty() {
+            self.measure_up_to(canvas, self.selected);
             let row = &self.rows[self.selected];
             // Headings and the fading edges need some room.
             let space = if row.heading.is_some() { HEADING } else { 0.0 } + 16.0;
@@ -225,10 +264,10 @@ impl App {
             self.scroll = self
                 .scroll
                 .min(row.top - space)
-                .max(row.bottom + 16.0 - AREA.height);
+                .max(row.bottom + 16.0 - area.height);
         }
         if self.rows.len() == self.shown.len() {
-            self.scroll = self.scroll.min(self.estimated_height() - AREA.height);
+            self.scroll = self.scroll.min(self.estimated_height() - area.height);
         }
         self.scroll = self.scroll.max(0.0);
         let scroll = self
@@ -237,10 +276,10 @@ impl App {
         let height = self.estimated_height();
 
         let clip = self.clip;
-        self.clip = clip.intersect(&AREA);
+        self.clip = clip.intersect(&area);
         // At rest, the shadow of the first entry may reach a little out of the list.
         let above = (12.0 - scroll).max(0.0);
-        let visible = rect(AREA.x, AREA.y - above, AREA.width, AREA.height + above);
+        let visible = rect(area.x, area.y - above, area.width, area.height + above);
         canvas.clip(visible, |canvas| {
             if self.shown.is_empty() {
                 self.draw_empty(canvas);
@@ -249,15 +288,16 @@ impl App {
             }
         });
         if !self.shown.is_empty() {
-            canvas.fade_edge(AREA, Edge::Top, scroll / 12.0);
-            let below = height - AREA.height - scroll;
-            canvas.fade_edge(AREA, Edge::Bottom, below / 12.0);
+            canvas.fade_edge(area, Edge::Top, scroll / 12.0);
+            let below = height - area.height - scroll;
+            canvas.fade_edge(area, Edge::Bottom, below / 12.0);
         }
-        self.draw_scrollbar(canvas, AREA, scroll, height);
+        self.draw_scrollbar(canvas, area, scroll, height);
         self.clip = clip;
     }
 
     fn draw_empty(&mut self, canvas: &mut Canvas) {
+        let area = self.frame.list();
         let theme = self.theme;
         let (title, text) = if !self.search.is_empty() {
             ("没有找到", "换个词，或者切换到“全部”再试试")
@@ -279,24 +319,31 @@ impl App {
             .approach(("empty", self.entrance), 0.0, 1.0, GENTLE);
         let opacity = canvas.opacity;
         canvas.opacity *= appear;
-        let y = AREA.y + 136.0 + 8.0 * (1.0 - appear);
+        let y = area.y + area.height * 0.3 + 8.0 * (1.0 - appear);
         if is_new {
             let keys = ["Ctrl", "C"];
             // Drawn once outside of the panel to find out how wide the keys are.
-            let width = 2.0 * WIDTH - self.draw_keys(canvas, &keys, 2.0 * WIDTH, y, 34.0);
-            self.draw_keys(canvas, &keys, (WIDTH + width) / 2.0, y - 34.0, 34.0);
+            let width = 2.0 * self.frame.width
+                - self.draw_keys(canvas, &keys, 2.0 * self.frame.width, y, 34.0);
+            self.draw_keys(
+                canvas,
+                &keys,
+                (self.frame.width + width) / 2.0,
+                y - 34.0,
+                34.0,
+            );
         }
         canvas.text(
             title,
             Style::Heading,
-            rect(0.0, y, WIDTH, 24.0),
+            rect(0.0, y, self.frame.width, 24.0),
             Align::Center,
             theme.text,
         );
         canvas.text(
             text,
             Style::Label,
-            rect(0.0, y + 28.0, WIDTH, 20.0),
+            rect(0.0, y + 28.0, self.frame.width, 20.0),
             Align::Center,
             theme.tertiary,
         );
@@ -320,8 +367,8 @@ impl App {
                 .motion
                 .follow(("selection height", self.arrangement), height, SMOOTH);
             canvas.opacity = opacity * settled;
-            let y = AREA.y + top - scroll + 10.0 * (1.0 - settled);
-            let surface = rect(EDGE, y, WIDTH - 2.0 * EDGE, height);
+            let y = self.frame.list().y + top - scroll + 10.0 * (1.0 - settled);
+            let surface = rect(EDGE, y, self.frame.width - 2.0 * EDGE, height);
             canvas.fill(surface, RADIUS, self.theme.tinted);
         }
 
@@ -336,7 +383,7 @@ impl App {
             if bottom < scroll - 40.0 {
                 continue;
             }
-            if top > scroll + AREA.height + 40.0 {
+            if top > scroll + self.frame.list().height + 40.0 {
                 break;
             }
             let entry = self.entries[self.shown[index]].clone();
@@ -349,8 +396,8 @@ impl App {
             canvas.opacity = opacity * settled;
             let area = rect(
                 EDGE,
-                AREA.y + y - scroll + distance,
-                WIDTH - 2.0 * EDGE,
+                self.frame.list().y + y - scroll + distance,
+                self.frame.width - 2.0 * EDGE,
                 bottom - top,
             );
             if let Some(heading) = heading {
@@ -389,21 +436,21 @@ impl App {
         let content = rect(
             LEFT,
             area.y + PADDING,
-            TEXT_WIDTH,
+            self.text_width(),
             area.height - 2.0 * PADDING,
         );
         let missing = self.files_missing(entry);
         let details = rect(
             content.x,
             content.bottom() - DETAILS,
-            TEXT_WIDTH - BUTTONS,
+            self.text_width() - BUTTONS,
             DETAILS,
         );
         // Beside a tile, name and details share its height.
         let name = rect(
             content.x + TILE + 12.0,
             content.y,
-            TEXT_WIDTH - TILE - 12.0,
+            self.text_width() - TILE - 12.0,
             21.0,
         );
         let tile = rect(content.x, content.y, TILE, TILE);
@@ -411,7 +458,7 @@ impl App {
         let mut extra = "";
         match Look::of(entry) {
             Look::Text(text) => {
-                let layout = canvas.layout(&text, Style::Body, TEXT_WIDTH, 2);
+                let layout = canvas.layout(&text, Style::Body, self.text_width(), 2);
                 canvas.draw_layout(&layout, content.x, content.y, theme.text);
                 if entry.rich {
                     extra = "富文本";
@@ -420,9 +467,9 @@ impl App {
             Look::Code(code) => {
                 let lines = code.lines().count().min(CODE_LINES);
                 let height = lines as f32 * Style::Code.line_height();
-                let well = rect(content.x, content.y, TEXT_WIDTH, height + 18.0);
+                let well = rect(content.x, content.y, self.text_width(), height + 18.0);
                 canvas.fill(well, INNER, theme.well);
-                let layout = canvas.code(&code, TEXT_WIDTH - 24.0, lines as u32);
+                let layout = canvas.code(&code, self.text_width() - 24.0, lines as u32);
                 canvas.draw_layout(&layout, well.x + 12.0, well.y + 9.0, theme.text);
                 if entry.rich {
                     extra = "富文本";
@@ -449,7 +496,7 @@ impl App {
                 let frame = rect(
                     content.x,
                     content.y,
-                    TEXT_WIDTH,
+                    self.text_width(),
                     details.y - content.y - 8.0,
                 );
                 self.draw_picture(canvas, entry, frame);
@@ -466,7 +513,7 @@ impl App {
 
     fn draw_picture(&mut self, canvas: &mut Canvas, entry: &Entry, frame: Rect) {
         let theme = self.theme;
-        let framing = Framing::new(entry, self.scale);
+        let framing = Framing::new(entry, self.text_width(), self.scale);
         canvas.fill(frame, INNER, theme.well);
         let Some(picture) = self.picture(canvas, entry, &framing) else {
             canvas.icon(Icon::Image, 24.0, frame, theme.icon);
@@ -885,7 +932,7 @@ mod tests {
         assert_eq!(site_letter("localhost:8080"), "L");
     }
 
-    fn framing(width: u32, height: u32, scale: f32) -> Framing {
+    fn framing(width: u32, height: u32, space: f32, scale: f32) -> Framing {
         let entry = Entry {
             id: 1,
             kind: Kind::Image,
@@ -899,12 +946,12 @@ mod tests {
             preview: String::new(),
             groups: Vec::new(),
         };
-        Framing::new(&entry, scale)
+        Framing::new(&entry, space, scale)
     }
 
     #[test]
     fn pictures_fit_their_frame() {
-        for scale in [1.0, 1.25, 2.0] {
+        for (space, scale) in [(336.0, 1.0), (336.0, 1.25), (296.0, 2.0), (1200.0, 1.0)] {
             for (width, height) in [
                 (1920, 1080),
                 (720, 5200),
@@ -919,15 +966,15 @@ mod tests {
                     size,
                     area: (x, y, w, h),
                     ..
-                } = framing(width, height, scale);
-                assert!((60.0..=PICTURE).contains(&frame), "{width}x{height}");
+                } = framing(width, height, space, scale);
+                assert!((60.0..=MAX_PICTURE).contains(&frame), "{width}x{height}");
                 assert!(x + w <= size.0 && y + h <= size.1, "{width}x{height}");
-                assert!(w as f32 <= TEXT_WIDTH * scale + 1.0);
+                assert!(w as f32 <= space * scale + 1.0);
                 assert!(h as f32 <= frame * scale + 1.0);
             }
         }
-        assert!(!framing(1920, 1080, 1.0).floating);
-        assert!(!framing(720, 5200, 1.0).floating);
-        assert!(framing(900, 900, 1.0).floating);
+        assert!(!framing(1920, 1080, 336.0, 1.0).floating);
+        assert!(!framing(720, 5200, 336.0, 1.0).floating);
+        assert!(framing(900, 900, 336.0, 1.0).floating);
     }
 }

@@ -9,7 +9,6 @@ use super::icons::Icon;
 use super::motion::{FAST, GENTLE, SMOOTH};
 use super::options::{Choice, shortcut_keys};
 use super::widgets::Button;
-use super::{HEIGHT, WIDTH};
 
 const ITEM: f32 = 32.0;
 const TITLE: f32 = 26.0;
@@ -166,13 +165,13 @@ impl App {
         let Some((text, undo)) = self.last_toast.clone().filter(|_| shown > 0.01) else {
             return;
         };
-        let layout = canvas.layout(&text, Style::Label, WIDTH - 96.0, 3);
+        let layout = canvas.layout(&text, Style::Label, self.frame.width - 96.0, 3);
         let button = if undo { 66.0 } else { 0.0 };
         let width = layout.width + 32.0 + button;
         let height = layout.height + 20.0;
         let area = rect(
-            (WIDTH - width) / 2.0,
-            HEIGHT - 18.0 - height + 24.0 * (1.0 - shown),
+            (self.frame.width - width) / 2.0,
+            self.frame.height - 18.0 - height + 24.0 * (1.0 - shown),
             width,
             height,
         );
@@ -198,7 +197,7 @@ impl App {
         let theme = self.theme;
         let Some(menu) = &mut self.menu else { return };
         let content = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
-        let height = content.min(HEIGHT - 24.0);
+        let height = content.min(self.frame.height - 24.0);
         menu.scroll = menu.scroll.clamp(0.0, content - height);
         let (at, scroll, selected, owner) = (menu.at, menu.scroll, menu.selected, menu.owner);
         let items = menu.items.clone();
@@ -209,11 +208,11 @@ impl App {
             1.0,
             FAST,
         );
-        let x = at.0.clamp(10.0, WIDTH - MENU_WIDTH - 10.0);
-        let y = at.1.clamp(12.0, HEIGHT - height - 12.0);
+        let x = at.0.clamp(10.0, self.frame.width - MENU_WIDTH - 10.0);
+        let y = at.1.clamp(12.0, self.frame.height - height - 12.0);
         let area = rect(x, y, MENU_WIDTH, height);
         // A click anywhere else closes the menu.
-        self.on_click(canvas, rect(0.0, 0.0, WIDTH, HEIGHT), Action::CloseMenu);
+        self.on_click(canvas, self.frame.full(), Action::CloseMenu);
         self.on_click(canvas, area, Action::Nothing);
 
         let opacity = canvas.opacity;
@@ -315,7 +314,7 @@ impl App {
             menu.scroll = menu
                 .scroll
                 .min(top)
-                .max(top + ITEM + 2.0 * MENU_PADDING - (HEIGHT - 24.0));
+                .max(top + ITEM + 2.0 * MENU_PADDING - (self.frame.height - 24.0));
         }
     }
 
@@ -327,7 +326,7 @@ impl App {
         let (has_field, danger) = (dialog.field.is_some(), dialog.danger);
 
         let open = self.motion.approach(("dialog", &title), 0.0, 1.0, FAST);
-        let page = rect(0.0, 0.0, WIDTH, HEIGHT);
+        let page = self.frame.full();
         let veil = Color::hex(0x0e1217).alpha(if theme.dark { 0.5 } else { 0.24 });
         canvas.fill(page, 0.0, veil.fade(open));
         self.on_click(canvas, page, Action::Nothing);
@@ -340,15 +339,15 @@ impl App {
         let body = if has_field { 40.0 } else { text.height };
         let height = PADDING + heading.height + 10.0 + body + 22.0 + 38.0 + PADDING - 2.0;
         let area = rect(
-            (WIDTH - width) / 2.0,
-            (HEIGHT - height) / 2.0 - 14.0,
+            (self.frame.width - width) / 2.0,
+            (self.frame.height - height) / 2.0 - 14.0,
             width,
             height,
         );
 
         let opacity = canvas.opacity;
         canvas.opacity *= open;
-        let center = (WIDTH / 2.0, area.y + height / 2.0);
+        let center = (self.frame.width / 2.0, area.y + height / 2.0);
         canvas.zoom(0.96 + 0.04 * open, center, |canvas| {
             canvas.shadow(area.offset(0.0, 8.0), 14.0, 28.0, theme.shade * 1.3);
             canvas.fill(area, 14.0, theme.surface);
@@ -388,7 +387,7 @@ impl App {
         };
 
         const LEFT: f32 = 28.0;
-        const SPACE: f32 = WIDTH - 2.0 * LEFT;
+        let space = self.frame.width - 2.0 * LEFT;
         let shift = line(self, canvas, 0);
         let program = std::env::current_exe().unwrap_or_default();
         if let Some(icon) = self.file_icon(canvas, &program) {
@@ -407,7 +406,7 @@ impl App {
             ),
             ("用哪个快捷键打开？", Style::Medium, 218.0, 21.0, theme.text),
         ] {
-            let row = rect(LEFT, y + shift, SPACE, height);
+            let row = rect(LEFT, y + shift, space, height);
             canvas.text(text, style, row, Align::Start, color);
         }
 
@@ -425,7 +424,7 @@ impl App {
             ),
             (false, &own, "不改动系统设置，立即可用。", 92.0),
         ] {
-            let card = rect(LEFT, y, SPACE, height);
+            let card = rect(LEFT, y, space, height);
             y += height + 10.0;
             let hover = if self.busy {
                 0.0
@@ -438,7 +437,8 @@ impl App {
             let inner = rect(card.x + 18.0, card.y, card.width - 36.0, card.height);
             let middle = card.y + 34.0;
             // Drawn once outside of the panel to find out how wide the keys are.
-            let width = 2.0 * WIDTH - self.draw_keys(canvas, keys, 2.0 * WIDTH, middle, 32.0);
+            let width = 2.0 * self.frame.width
+                - self.draw_keys(canvas, keys, 2.0 * self.frame.width, middle, 32.0);
             self.draw_keys(canvas, keys, inner.x + width, middle, 32.0);
             if take {
                 let mark = rect(inner.x, middle - 10.0, inner.width, 20.0);
@@ -460,7 +460,7 @@ impl App {
         } else {
             ("选好之后，随时可以在设置里更改。", theme.tertiary)
         };
-        let row = rect(LEFT, 474.0 + shift, SPACE, 18.0);
+        let row = rect(LEFT, 474.0 + shift, space, 18.0);
         canvas.text(text, Style::Caption, row, Align::Start, color);
         canvas.opacity = full_opacity;
     }

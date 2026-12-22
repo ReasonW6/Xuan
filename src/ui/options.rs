@@ -8,18 +8,17 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::core::w;
 
+use super::KeyPress;
 use super::app::{Action, App, Focus, View};
 use super::canvas::{Align, Canvas, Color, Edge, Rect, Style, rect};
 use super::field::Field;
 use super::icons::Icon;
-use super::list::AREA;
 use super::loader::{Done, Request};
 use super::motion::SMOOTH;
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
 use super::preview::format_size;
-use super::widgets::{Button, HEADER, MARGIN, TAB_PADDING, TABS, Tab};
-use super::{KeyPress, WIDTH};
-use crate::settings::{Material, Settings, Shortcut, Theme};
+use super::widgets::{Button, MARGIN, Tab};
+use crate::settings::{Material, PanelSize, Settings, Shortcut, Theme};
 use crate::store::{self, Store};
 use crate::win::{self, Lock, Result};
 use crate::{recorder, system};
@@ -71,6 +70,7 @@ pub enum Choice {
     Material(Material),
     Tint,
     Theme(Theme),
+    ResetSize,
     Autostart,
     Admin,
     MoveData,
@@ -160,7 +160,7 @@ pub fn shortcut_keys(shortcut: Shortcut) -> Vec<String> {
 impl App {
     pub fn draw_options(&mut self, canvas: &mut Canvas) {
         let theme = self.theme;
-        let limit = (self.options.height - AREA.height).max(0.0);
+        let limit = (self.options.height - self.frame.list().height).max(0.0);
         self.options.scroll = self.options.scroll.clamp(0.0, limit);
         let page = self.options.page;
         let scroll = self
@@ -171,11 +171,11 @@ impl App {
             .approach(("options page", page), 0.0, 1.0, SMOOTH);
 
         let clip = self.clip;
-        self.clip = clip.intersect(&AREA);
+        self.clip = clip.intersect(&self.frame.list());
         let opacity = canvas.opacity;
         canvas.opacity *= appear;
-        canvas.clip(AREA, |canvas| {
-            let y = AREA.y + 6.0 - scroll + 10.0 * (1.0 - appear);
+        canvas.clip(self.frame.list(), |canvas| {
+            let y = self.frame.list().y + 6.0 - scroll + 10.0 * (1.0 - appear);
             let end = match page {
                 Page::Appearance => self.draw_appearance(canvas, y),
                 Page::Shortcuts => self.draw_shortcuts(canvas, y),
@@ -186,31 +186,47 @@ impl App {
         });
         canvas.opacity = opacity;
         let height = self.options.height;
-        canvas.fade_edge(AREA, Edge::Top, scroll / 12.0);
-        let below = height - AREA.height - scroll;
-        canvas.fade_edge(AREA, Edge::Bottom, below / 12.0);
-        self.draw_scrollbar(canvas, AREA, scroll, height);
+        canvas.fade_edge(self.frame.list(), Edge::Top, scroll / 12.0);
+        let below = height - self.frame.list().height - scroll;
+        canvas.fade_edge(self.frame.list(), Edge::Bottom, below / 12.0);
+        self.draw_scrollbar(canvas, self.frame.list(), scroll, height);
         self.clip = clip;
 
         // Opened from the tray, there is no list to go back to, so the button closes the window.
-        let mut title = rect(HEADER.x + 8.0, HEADER.y, 200.0, HEADER.height);
+        let mut title = rect(
+            self.frame.header().x + 8.0,
+            self.frame.header().y,
+            200.0,
+            self.frame.header().height,
+        );
         if self.arguments.settings {
-            let close = rect(HEADER.right() - 40.0, HEADER.y, 40.0, 40.0);
+            let close = rect(
+                self.frame.header().right() - 40.0,
+                self.frame.header().y,
+                40.0,
+                40.0,
+            );
             self.draw_header_button(canvas, close, Icon::Close, "关闭", Action::Close);
         } else {
-            let back = rect(HEADER.x - 6.0, HEADER.y, 40.0, 40.0);
+            let back = rect(
+                self.frame.header().x - 6.0,
+                self.frame.header().y,
+                40.0,
+                40.0,
+            );
             self.draw_header_button(canvas, back, Icon::Back, "返回", Action::Back);
             title.x = back.right() + 4.0;
         }
         canvas.text("设置", Style::Heading, title, Align::Start, theme.text);
 
+        let padding = self.frame.tab_padding();
         let mut tabs = Vec::new();
-        let mut x = TABS.x;
+        let mut x = self.frame.tabs().x;
         for (label, page) in PAGES {
-            let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * TAB_PADDING;
+            let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * padding;
             tabs.push(Tab {
                 label: label.to_owned(),
-                area: rect(x, TABS.y, width, TABS.height),
+                area: rect(x, self.frame.tabs().y, width, self.frame.tabs().height),
                 action: Action::Option(Choice::Page(page)),
                 opens: false,
             });
@@ -237,7 +253,7 @@ impl App {
     }
 
     fn sheet(&self, canvas: &mut Canvas, y: f32, height: f32) -> Rect {
-        let area = rect(MARGIN, y, WIDTH - 2.0 * MARGIN, height);
+        let area = rect(MARGIN, y, self.frame.width - 2.0 * MARGIN, height);
         canvas.fill(area, 11.0, self.theme.sheet);
         canvas.stroke(area, 11.0, self.theme.outline.fade(0.6), 1.0);
         area
@@ -343,6 +359,16 @@ impl App {
         for (text, align) in [("更通透", Align::Start), ("更接近纯色", Align::End)] {
             canvas.text(text, Style::Caption, line, align, theme.tertiary);
         }
+
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW);
+        let row = self.row(canvas, sheet, 0, "窗口大小", "拖动窗口的边或角来调整");
+        let area = rect(inner.right() - 88.0, row.y + 12.0, 88.0, 30.0);
+        if self.settings.panel_size == PanelSize::default() {
+            canvas.text("默认", Style::Label, area, Align::End, theme.secondary);
+        } else {
+            let action = Action::Option(Choice::ResetSize);
+            self.draw_button(canvas, area, "恢复默认", Button::Plain, action);
+        }
         sheet.bottom()
     }
 
@@ -423,9 +449,10 @@ impl App {
         let count = usage.count.to_string();
         let width = canvas.text(&count, Style::Title, number, Align::Start, theme.text);
         let unit = format!("条历史，占用 {}", format_size(usage.bytes));
-        let line = rect(inner.x + width + 7.0, sheet.y + 16.0, 180.0, 26.0);
-        canvas.text(&unit, Style::Label, line, Align::Start, theme.secondary);
+        let line = rect(inner.x + width + 7.0, sheet.y + 16.0, 0.0, 26.0);
         let clear = rect(inner.right() - 64.0, sheet.y + 13.0, 64.0, 30.0);
+        let line = rect(line.x, line.y, clear.x - 8.0 - line.x, line.height);
+        canvas.text(&unit, Style::Label, line, Align::Start, theme.secondary);
         let action = Action::Option(Choice::ClearHistory);
         self.draw_button(canvas, clear, "清空", Button::Plain, action);
 
@@ -530,7 +557,7 @@ impl App {
         let line = rect(
             MARGIN + PADDING,
             sheet.bottom() + 12.0,
-            WIDTH - 2.0 * (MARGIN + PADDING),
+            self.frame.width - 2.0 * (MARGIN + PADDING),
             16.0,
         );
         canvas.text(&text, Style::Caption, line, Align::Start, theme.tertiary);
@@ -659,6 +686,7 @@ impl App {
                 self.apply_appearance();
                 self.save_settings();
             }
+            Choice::ResetSize => self.reset_size(),
             Choice::Autostart => self.switch_autostart(),
             Choice::Admin => self.switch_admin_mode(),
             Choice::OpenData => system::open(&self.arguments.home().data().to_string_lossy()),
