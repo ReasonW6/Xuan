@@ -12,10 +12,12 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{BOOL, IUnknown, Interface, w};
+use windows::core::{BOOL, IUnknown, Interface, PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use super::html::Emphasis;
+use super::icons::{self, Icon};
+use super::theme::Theme;
 use crate::image::Pixels;
 use crate::win::Result;
 
@@ -135,48 +137,83 @@ impl Color {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Style {
     Body,
-    Strong,
+    /// Short texts that have a page for themselves.
+    Large,
+    /// Names of things, a little stronger than [`Body`](Self::Body).
+    Medium,
+    /// Text of controls.
+    Label,
+    LabelMedium,
     Caption,
+    Heading,
     Title,
-    Icon,
-    SmallIcon,
-    LargeIcon,
+    Code,
 }
 
-const STYLES: [Style; 7] = [
+const STYLES: [Style; 9] = [
     Style::Body,
-    Style::Strong,
+    Style::Large,
+    Style::Medium,
+    Style::Label,
+    Style::LabelMedium,
     Style::Caption,
+    Style::Heading,
     Style::Title,
-    Style::Icon,
-    Style::SmallIcon,
-    Style::LargeIcon,
+    Style::Code,
 ];
 
 impl Style {
     fn size(self) -> f32 {
         match self {
-            Self::Body | Self::Strong => 14.0,
-            Self::Caption | Self::SmallIcon => 12.0,
-            Self::Title => 20.0,
-            Self::Icon => 16.0,
-            Self::LargeIcon => 40.0,
+            Self::Body | Self::Medium => 14.0,
+            Self::Large => 17.0,
+            Self::Label | Self::LabelMedium => 13.0,
+            Self::Caption | Self::Code => 12.0,
+            Self::Heading => 16.0,
+            Self::Title => 23.0,
         }
     }
 
     pub fn line_height(self) -> f32 {
         match self {
-            Self::Body | Self::Strong => 20.0,
+            Self::Body | Self::Medium => 21.0,
+            Self::Large => 29.0,
+            Self::Label | Self::LabelMedium => 20.0,
             Self::Caption => 16.0,
-            Self::Title => 28.0,
-            Self::Icon | Self::SmallIcon | Self::LargeIcon => self.size(),
+            Self::Code => 18.0,
+            Self::Heading => 24.0,
+            Self::Title => 34.0,
         }
     }
 
-    fn is_icon(self) -> bool {
-        matches!(self, Self::Icon | Self::SmallIcon | Self::LargeIcon)
+    fn weight(self) -> DWRITE_FONT_WEIGHT {
+        match self {
+            Self::Medium | Self::LabelMedium | Self::Heading => DWRITE_FONT_WEIGHT_MEDIUM,
+            Self::Title => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            _ => DWRITE_FONT_WEIGHT_NORMAL,
+        }
     }
 }
+
+/// Colors of single words within a text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ink {
+    Link,
+    Keyword,
+    String,
+    Number,
+    Comment,
+}
+
+/// Which side of a list fades out.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Edge {
+    Top,
+    Bottom,
+}
+
+/// Height of the zone in which lists fade out.
+const FADE: f32 = 22.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align {
@@ -195,14 +232,30 @@ pub struct Layout {
 
 pub type Bitmap = ID2D1Bitmap1;
 
+/// One blurred corner of a rounded rectangle; the other parts of a shadow are made from it.
+struct Shadow {
+    corner: Bitmap,
+    margin: f32,
+    size: f32,
+}
+
 pub struct Canvas {
     context: ID2D1DeviceContext,
     swap_chain: IDXGISwapChain1,
     write: IDWriteFactory,
     formats: HashMap<Style, IDWriteTextFormat>,
     brush: ID2D1SolidColorBrush,
+    /// Brushes for each [`Ink`], in its order.
+    inks: Vec<ID2D1SolidColorBrush>,
+    /// Icons have clean cut ends and sharp corners.
+    pen: ID2D1StrokeStyle,
+    icons: HashMap<Icon, ID2D1PathGeometry>,
+    shadows: HashMap<(u32, u32), Shadow>,
+    fades: Option<[Bitmap; 2]>,
+    /// What is behind everything else, and its color.
+    backdrop: Option<(Bitmap, Color)>,
     layouts: HashMap<u64, Layout>,
-    scale: f32,
+    pub scale: f32,
     /// Multiplies the opacity of everything drawn.
     pub opacity: f32,
     offset: (f32, f32),
@@ -235,13 +288,10 @@ impl Canvas {
     pub fn load_fonts() -> Result<()> {
         unsafe {
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            for (style, text) in [
-                (Style::Body, "字a"),
-                (Style::Strong, "字a"),
-                (Style::Icon, "\u{e713}"),
-            ] {
-                let text: Vec<u16> = text.encode_utf16().collect();
-                let format = text_format(&write, style)?;
+            let family = text_family(&write);
+            for style in [Style::Body, Style::Medium, Style::Code] {
+                let text: Vec<u16> = "字a".encode_utf16().collect();
+                let format = text_format(&write, family, style)?;
                 let layout = write.CreateTextLayout(&text, &format, 100.0, 100.0)?;
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 layout.GetMetrics(&mut metrics)?;
@@ -283,6 +333,16 @@ impl Canvas {
             // Colored edges would show on a translucent background.
             context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = context.CreateSolidColorBrush(&Color::hex(0).d2d(1.0), None)?;
+            let inks = (0..5)
+                .map(|_| context.CreateSolidColorBrush(&Color::hex(0).d2d(1.0), None))
+                .collect::<windows::core::Result<_>>()?;
+            let stroke = D2D1_STROKE_STYLE_PROPERTIES {
+                lineJoin: D2D1_LINE_JOIN_MITER,
+                miterLimit: 4.0,
+                ..Default::default()
+            };
+            let factory: &ID2D1Factory = &d2d;
+            let pen = factory.CreateStrokeStyle(&stroke, None)?;
 
             let composition: IDCompositionDevice = DCompositionCreateDevice(&device)?;
             let target = composition.CreateTargetForHwnd(window, true)?;
@@ -293,8 +353,9 @@ impl Canvas {
 
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut formats = HashMap::new();
+            let family = text_family(&write);
             for style in STYLES {
-                formats.insert(style, text_format(&write, style)?);
+                formats.insert(style, text_format(&write, family, style)?);
             }
             Ok(Self {
                 context,
@@ -302,6 +363,12 @@ impl Canvas {
                 write,
                 formats,
                 brush,
+                inks,
+                pen,
+                icons: HashMap::new(),
+                shadows: HashMap::new(),
+                fades: None,
+                backdrop: None,
                 layouts: HashMap::new(),
                 scale,
                 opacity: 1.0,
@@ -312,8 +379,8 @@ impl Canvas {
         }
     }
 
-    /// Draws one frame on top of `background`.
-    pub fn frame(&mut self, background: Color, draw: impl FnOnce(&mut Self)) -> Result<()> {
+    /// Draws one frame with `backdrop` below it.
+    pub fn frame(&mut self, backdrop: Color, draw: impl FnOnce(&mut Self)) -> Result<()> {
         unsafe {
             let surface: IDXGISurface = self.swap_chain.GetBuffer(0)?;
             let properties = D2D1_BITMAP_PROPERTIES1 {
@@ -325,10 +392,13 @@ impl Canvas {
                 .CreateBitmapFromDxgiSurface(&surface, Some(&properties))?;
             self.context.SetTarget(&target);
             self.context.BeginDraw();
-            self.context.Clear(Some(&background.d2d(1.0)));
+            self.context.Clear(None);
             self.opacity = 1.0;
             self.set_offset(0.0, 0.0);
             draw(self);
+            // Last and below everything: lists have faded out by being erased until now.
+            self.set_offset(0.0, 0.0);
+            self.draw_backdrop(backdrop)?;
             let result = self.context.EndDraw(None, None);
             self.context.SetTarget(None);
             result?;
@@ -338,6 +408,60 @@ impl Canvas {
             }
             Ok(())
         }
+    }
+
+    fn draw_backdrop(&mut self, backdrop: Color) -> Result<()> {
+        if self
+            .backdrop
+            .as_ref()
+            .is_none_or(|(_, known)| *known != backdrop)
+        {
+            let size = unsafe { self.swap_chain.GetDesc1()? };
+            let pixels = paint_backdrop(backdrop, size.Width, size.Height);
+            self.backdrop = Some((self.create_bitmap(&pixels)?, backdrop));
+        }
+        if let Some((bitmap, _)) = &self.backdrop {
+            self.compose(bitmap, (0.0, 0.0), D2D1_COMPOSITE_MODE_DESTINATION_OVER);
+        }
+        Ok(())
+    }
+
+    fn compose(&self, bitmap: &Bitmap, (x, y): (f32, f32), mode: D2D1_COMPOSITE_MODE) {
+        unsafe {
+            self.context.DrawImage(
+                bitmap,
+                Some(&Vector2 { x, y }),
+                None,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                mode,
+            );
+        }
+    }
+
+    /// Lets what was drawn so far fade out towards `edge` of `area`. `strength` is 0 to 1.
+    pub fn fade_edge(&mut self, area: Rect, edge: Edge, strength: f32) {
+        if strength <= 0.0 {
+            return;
+        }
+        if self.fades.is_none() {
+            let make = |edge| self.create_bitmap(&paint_fade(edge, area.width, self.scale));
+            let (Ok(top), Ok(bottom)) = (make(Edge::Top), make(Edge::Bottom)) else {
+                return;
+            };
+            self.fades = Some([top, bottom]);
+        }
+        let Some([top, bottom]) = &self.fades else {
+            return;
+        };
+        // A weaker fade is one that has moved partly out of the area.
+        let hidden = FADE * (1.0 - strength.min(1.0));
+        let (bitmap, y) = match edge {
+            Edge::Top => (top, area.y - hidden),
+            Edge::Bottom => (bottom, area.bottom() - FADE + hidden),
+        };
+        // Lists begin within a pixel at some scales, and that one has to fade as well.
+        let y = (y * self.scale).floor() / self.scale;
+        self.compose(bitmap, (area.x, y), D2D1_COMPOSITE_MODE_DESTINATION_OUT);
     }
 
     fn bitmap_properties(&self) -> D2D1_BITMAP_PROPERTIES1 {
@@ -367,6 +491,30 @@ impl Canvas {
 
     pub fn offset(&self) -> (f32, f32) {
         self.offset
+    }
+
+    /// Draws enlarged or shrunk around `center`, for things that pop up.
+    pub fn zoom(&mut self, factor: f32, center: (f32, f32), draw: impl FnOnce(&mut Self)) {
+        let (x, y) = self.offset;
+        if factor != 1.0 {
+            let transform = Matrix3x2 {
+                m11: factor,
+                m12: 0.0,
+                m21: 0.0,
+                m22: factor,
+                m31: x + center.0 * (1.0 - factor),
+                m32: y + center.1 * (1.0 - factor),
+            };
+            unsafe { self.context.SetTransform(&transform) };
+        }
+        draw(self);
+        self.set_offset(x, y);
+    }
+
+    pub fn set_inks(&self, theme: &Theme) {
+        for (brush, color) in self.inks.iter().zip(theme.inks) {
+            unsafe { brush.SetColor(&color.d2d(1.0)) };
+        }
     }
 
     fn with_color(&self, color: Color) -> &ID2D1SolidColorBrush {
@@ -416,12 +564,57 @@ impl Canvas {
         if let Some(layout) = self.layouts.get(&key) {
             return layout.clone();
         }
-        let layout = self.create_layout(text, style, width, lines);
+        let layout = self.create_layout(text, style, width, lines, lines > 1);
         self.layouts.insert(key, layout.clone());
         layout
     }
 
-    fn create_layout(&self, text: &str, style: Style, width: f32, lines: u32) -> Layout {
+    /// Source code with colored words. Its lines are cut off instead of wrapped.
+    pub fn code(&mut self, text: &str, width: f32, lines: u32) -> Layout {
+        let mut hasher = DefaultHasher::new();
+        ("code", text, width.to_bits(), lines).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(layout) = self.layouts.get(&key) {
+            return layout.clone();
+        }
+        let layout = self.create_layout(text, Style::Code, width, lines, false);
+        self.colorize(&layout, text);
+        self.layouts.insert(key, layout.clone());
+        layout
+    }
+
+    /// Source code of any length, wrapped, for the preview.
+    pub fn code_document(&self, text: &str, width: f32) -> Layout {
+        let layout = self.create_layout(text, Style::Code, width, u32::MAX, true);
+        self.colorize(&layout, text);
+        layout
+    }
+
+    fn colorize(&self, layout: &Layout, text: &str) {
+        for (start, length, ink) in super::look::highlight(text) {
+            self.color_range(layout, start, length, ink);
+        }
+    }
+
+    fn color_range(&self, layout: &Layout, start: usize, length: usize, ink: Ink) {
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: start as u32,
+            length: length as u32,
+        };
+        let brush: Option<IUnknown> = self.inks[ink as usize].cast().ok();
+        unsafe {
+            let _ = layout.inner.SetDrawingEffect(brush.as_ref(), range);
+        }
+    }
+
+    fn create_layout(
+        &self,
+        text: &str,
+        style: Style,
+        width: f32,
+        lines: u32,
+        wrap: bool,
+    ) -> Layout {
         let units: Vec<u16> = text.encode_utf16().collect();
         let format = &self.formats[&style];
         unsafe {
@@ -431,14 +624,14 @@ impl Canvas {
                 .write
                 .CreateTextLayout(&units, format, width.max(1.0), f32::MAX)
                 .expect("text layout");
-            if lines == 1 {
-                let _ = inner.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = inner.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
             } else {
-                let _ = inner.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
-            }
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            });
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let _ = inner.GetMetrics(&mut metrics);
-            let cut = metrics.lineCount > lines || (lines == 1 && metrics.width > width);
+            let cut = metrics.lineCount > lines || (!wrap && metrics.width > width);
             if cut && let Ok(sign) = self.write.CreateEllipsisTrimmingSign(format) {
                 let trimming = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -456,15 +649,13 @@ impl Canvas {
     }
 
     /// Text without trimming that can still be formatted, for the preview.
-    pub fn document(&self, text: &str, width: f32) -> Layout {
-        self.create_layout(text, Style::Body, width, u32::MAX)
+    pub fn document(&self, text: &str, style: Style, width: f32) -> Layout {
+        self.create_layout(text, style, width, u32::MAX, true)
     }
 
     /// Applies emphasis to a [`document`](Self::document).
-    pub fn format(&self, layout: &Layout, runs: &[(usize, usize, Emphasis)], accent: Color) {
+    pub fn format(&self, layout: &Layout, runs: &[(usize, usize, Emphasis)]) {
         unsafe {
-            let link = self.context.CreateSolidColorBrush(&accent.d2d(1.0), None);
-            let link: Option<IUnknown> = link.and_then(|brush| brush.cast()).ok();
             for (start, length, emphasis) in runs {
                 let range = DWRITE_TEXT_RANGE {
                     startPosition: *start as u32,
@@ -479,10 +670,10 @@ impl Canvas {
                     let _ = layout.inner.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
                 }
                 if emphasis.link {
-                    let _ = layout.inner.SetDrawingEffect(link.as_ref(), range);
+                    self.color_range(layout, *start, *length, Ink::Link);
                 }
                 if emphasis.heading {
-                    let _ = layout.inner.SetFontSize(15.5, range);
+                    let _ = layout.inner.SetFontSize(16.0, range);
                 }
             }
         }
@@ -490,6 +681,9 @@ impl Canvas {
 
     pub fn draw_layout(&self, layout: &Layout, x: f32, y: f32, color: Color) {
         unsafe {
+            for ink in &self.inks {
+                ink.SetOpacity(self.opacity);
+            }
             self.context.DrawTextLayout(
                 Vector2 { x, y },
                 &layout.inner,
@@ -523,15 +717,56 @@ impl Canvas {
         layout.width
     }
 
-    pub fn icon(&mut self, icon: char, style: Style, area: Rect, color: Color) {
-        debug_assert!(style.is_icon());
-        self.text(
-            icon.encode_utf8(&mut [0; 4]),
-            style,
-            area,
-            Align::Center,
-            color,
-        );
+    /// Draws an icon centered in `area`, `size` pixels large.
+    pub fn icon(&mut self, icon: Icon, size: f32, area: Rect, color: Color) {
+        self.draw_icon(icon, size, area, color, false);
+    }
+
+    /// The same icon with its inside filled.
+    pub fn filled_icon(&mut self, icon: Icon, size: f32, area: Rect, color: Color) {
+        self.draw_icon(icon, size, area, color, true);
+    }
+
+    fn draw_icon(&mut self, icon: Icon, size: f32, area: Rect, color: Color, filled: bool) {
+        if !self.icons.contains_key(&icon) {
+            let geometry = unsafe {
+                self.context
+                    .GetFactory()
+                    .and_then(|factory| icons::geometry(&factory, icon.path()))
+            };
+            let Ok(geometry) = geometry else { return };
+            self.icons.insert(icon, geometry);
+        }
+        let geometry = &self.icons[&icon];
+        let factor = size / icons::GRID;
+        let snap = |value: f32| (value * self.scale).round() / self.scale;
+        let mut before = Matrix3x2::default();
+        unsafe {
+            self.context.GetTransform(&mut before);
+            let (x, y) = (
+                snap(area.x + (area.width - size) / 2.0),
+                snap(area.y + (area.height - size) / 2.0),
+            );
+            let transform = Matrix3x2 {
+                m11: before.m11 * factor,
+                m12: 0.0,
+                m21: 0.0,
+                m22: before.m22 * factor,
+                m31: before.m11 * x + before.m31,
+                m32: before.m22 * y + before.m32,
+            };
+            self.context.SetTransform(&transform);
+            let brush = self.with_color(color);
+            if filled || icon.is_solid() {
+                self.context.FillGeometry(geometry, brush, None);
+            }
+            if !icon.is_solid() {
+                // Lines get thicker more slowly than icons get larger.
+                let width = (1.1 + size * 0.03) / factor;
+                self.context.DrawGeometry(geometry, brush, width, &self.pen);
+            }
+            self.context.SetTransform(&before);
+        }
     }
 
     pub fn create_bitmap(&self, pixels: &Pixels) -> Result<Bitmap> {
@@ -547,7 +782,7 @@ impl Canvas {
         })
     }
 
-    /// Draws a picture that fills `area`, with rounded corners.
+    /// Draws a picture that fills `area` and may be distorted, with rounded corners.
     pub fn bitmap(&self, bitmap: &Bitmap, area: Rect, radius: f32) {
         unsafe {
             let size = bitmap.GetSize();
@@ -584,41 +819,200 @@ impl Canvas {
         }
     }
 
-    /// Soft shadow around a floating surface, built from nested outlines.
-    pub fn shadow(&self, area: Rect, radius: f32, strength: f32) {
-        for step in (1..=10).rev() {
-            let spread = step as f32 * 1.6;
-            let grown = area.inset(-spread).offset(0.0, 3.0);
-            self.fill(grown, radius + spread, Color::hex(0).alpha(strength / 10.0));
+    /// Soft shadow of a floating surface. `blur` is how far it spreads.
+    pub fn shadow(&mut self, area: Rect, radius: f32, blur: f32, strength: f32) {
+        let key = (radius.to_bits(), blur.to_bits());
+        if !self.shadows.contains_key(&key) {
+            let (pixels, margin, size) = paint_shadow(radius, blur, self.scale);
+            let Ok(corner) = self.create_bitmap(&pixels) else {
+                return;
+            };
+            let shadow = Shadow {
+                corner,
+                margin,
+                size,
+            };
+            self.shadows.insert(key, shadow);
         }
+        let Shadow {
+            corner,
+            margin,
+            size,
+        } = &self.shadows[&key];
+        let snap = |value: f32| (value * self.scale).round() / self.scale;
+        let area = rect(
+            snap(area.x),
+            snap(area.y),
+            snap(area.width),
+            snap(area.height),
+        )
+        .inset(-margin);
+        // Small surfaces use less of the corner.
+        let (w, h) = (
+            size.min(snap(area.width / 2.0)),
+            size.min(snap(area.height / 2.0)),
+        );
+        let pixel = 1.0 / self.scale;
+        let columns = [
+            (area.x, w, false),
+            (area.x + w, area.width - 2.0 * w, true),
+            (area.right() - w, w, false),
+        ];
+        let rows = [
+            (area.y, h, false),
+            (area.y + h, area.height - 2.0 * h, true),
+            (area.bottom() - h, h, false),
+        ];
+        let mut before = Matrix3x2::default();
+        unsafe { self.context.GetTransform(&mut before) };
+        for (row, (y, height, stretch_y)) in rows.into_iter().enumerate() {
+            for (column, (x, width, stretch_x)) in columns.into_iter().enumerate() {
+                if width <= 0.0 || height <= 0.0 {
+                    continue;
+                }
+                let source = D2D_RECT_F {
+                    left: if stretch_x { w - pixel } else { 0.0 },
+                    top: if stretch_y { h - pixel } else { 0.0 },
+                    right: w,
+                    bottom: h,
+                };
+                // The other corners are mirrored.
+                let (sx, sy) = (
+                    if column == 2 { -1.0 } else { 1.0 },
+                    if row == 2 { -1.0 } else { 1.0 },
+                );
+                let transform = Matrix3x2 {
+                    m11: before.m11 * sx,
+                    m12: 0.0,
+                    m21: 0.0,
+                    m22: before.m22 * sy,
+                    m31: before.m31 + before.m11 * if sx < 0.0 { 2.0 * x + width } else { 0.0 },
+                    m32: before.m32 + before.m22 * if sy < 0.0 { 2.0 * y + height } else { 0.0 },
+                };
+                unsafe {
+                    self.context.SetTransform(&transform);
+                    self.context.DrawBitmap(
+                        corner,
+                        Some(&rect(x, y, width, height).d2d()),
+                        strength * self.opacity,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        Some(&source),
+                        None,
+                    );
+                }
+            }
+        }
+        unsafe { self.context.SetTransform(&before) };
     }
 }
 
-fn text_format(write: &IDWriteFactory, style: Style) -> Result<IDWriteTextFormat> {
+fn paint_backdrop(color: Color, width: u32, height: u32) -> Pixels {
+    let channel = |value: f32| (value * color.a * 255.0).round() as u8;
+    let pixel = [color.b, color.g, color.r, 1.0].map(channel);
+    Pixels {
+        width,
+        height,
+        data: pixel.repeat(width as usize * height as usize),
+    }
+}
+
+fn paint_fade(edge: Edge, width: f32, scale: f32) -> Pixels {
+    let (width, height) = ((width * scale).ceil() as u32, (FADE * scale).round() as u32);
+    let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        let inside = (y as f32 + 0.5) / height as f32;
+        let inside = match edge {
+            Edge::Top => inside,
+            Edge::Bottom => 1.0 - inside,
+        };
+        let erased = 1.0 - inside * inside * (3.0 - 2.0 * inside);
+        for _ in 0..width {
+            data.extend([0, 0, 0, (erased * 255.0) as u8]);
+        }
+    }
+    Pixels {
+        width,
+        height,
+        data,
+    }
+}
+
+/// The top left corner of a blurred rounded rectangle, how far it reaches outside, and its size.
+fn paint_shadow(radius: f32, blur: f32, scale: f32) -> (Pixels, f32, f32) {
+    let sigma = blur / 2.0 * scale;
+    let radius = radius * scale;
+    let margin = (blur * 1.4 * scale).ceil();
+    let length = margin + (radius + blur * scale).ceil();
+    // Logistic curve close to the integral of the bell curve.
+    let covered = |x: f32| 1.0 / (1.0 + (-1.7 * x / sigma).exp());
+    const SAMPLES: i32 = 12;
+    let mut data = Vec::with_capacity((length * length) as usize * 4);
+    for row in 0..length as u32 {
+        for column in 0..length as u32 {
+            let (x, y) = (column as f32 + 0.5 - margin, row as f32 + 0.5 - margin);
+            let (mut sum, mut total) = (0.0, 0.0);
+            for sample in -SAMPLES..=SAMPLES {
+                let shift = sample as f32 / SAMPLES as f32 * 2.6 * sigma;
+                let weight = (-shift * shift / (2.0 * sigma * sigma)).exp();
+                total += weight;
+                let line = y + shift;
+                if line < 0.0 {
+                    continue;
+                }
+                let rounding = (radius - line).max(0.0);
+                let start = radius - (radius * radius - rounding * rounding).max(0.0).sqrt();
+                sum += weight * covered(x - start);
+            }
+            let alpha = sum / total;
+            // Slightly blue, which looks lighter than black.
+            let tint = |value: f32| (value * alpha * 255.0) as u8;
+            data.extend([tint(0.17), tint(0.11), tint(0.07), (alpha * 255.0) as u8]);
+        }
+    }
+    let pixels = Pixels {
+        width: length as u32,
+        height: length as u32,
+        data,
+    };
+    (pixels, margin / scale, length / scale)
+}
+
+/// Newer versions of Windows come with a softer Chinese font.
+fn text_family(write: &IDWriteFactory) -> PCWSTR {
+    let family = w!("Noto Sans SC");
+    let (mut fonts, mut index, mut found) = (None, 0, BOOL(0));
     unsafe {
-        let family = if style.is_icon() {
-            w!("Segoe Fluent Icons")
-        } else {
-            w!("Segoe UI Variable")
-        };
-        let weight = match style {
-            Style::Strong | Style::Title => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            _ => DWRITE_FONT_WEIGHT_NORMAL,
-        };
+        let _ = write.GetSystemFontCollection(&mut fonts, false);
+        if let Some(fonts) = &fonts {
+            let _ = fonts.FindFamilyName(family, &mut index, &mut found);
+        }
+    }
+    if found.as_bool() {
+        family
+    } else {
+        w!("Microsoft YaHei UI")
+    }
+}
+
+fn text_format(write: &IDWriteFactory, family: PCWSTR, style: Style) -> Result<IDWriteTextFormat> {
+    unsafe {
         let format = write.CreateTextFormat(
-            family,
+            if style == Style::Code {
+                w!("Cascadia Mono")
+            } else {
+                family
+            },
             None,
-            weight,
+            style.weight(),
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             style.size(),
             w!("zh-cn"),
         )?;
-        if !style.is_icon() {
-            // Lines stay equally high when Chinese and Latin fonts are mixed.
-            let height = style.line_height();
-            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, height, height * 0.77)?;
-        }
+        // Lines stay equally high when fonts are mixed, with the characters in their middle.
+        let height = style.line_height();
+        let baseline = height / 2.0 + style.size() * 0.37;
+        format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, height, baseline)?;
         Ok(format)
     }
 }

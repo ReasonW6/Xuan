@@ -23,6 +23,8 @@ pub enum Request {
     SourceIcon(i64, PathBuf),
     /// Icon or thumbnail of a file.
     FileIcon(PathBuf),
+    /// Part of the picture of an entry: its file, the size to scale it to and the area to keep.
+    Picture(i64, Vec<u8>, (u32, u32), (u32, u32, u32, u32)),
     /// Which files of an entry no longer exist.
     MissingFiles(i64, Vec<PathBuf>),
     /// Anything else that takes long; the result is passed on.
@@ -38,6 +40,7 @@ pub enum Loaded {
     /// The icon as pixels to draw and as a file to keep.
     SourceIcon(i64, Option<(Pixels, Vec<u8>)>),
     FileIcon(PathBuf, Option<Pixels>),
+    Picture(i64, Option<Pixels>),
     MissingFiles(i64, bool),
     Task(Done),
 }
@@ -60,6 +63,9 @@ impl Loader {
                     Request::FileIcon(path) => {
                         let pixels = icon(&path, false).ok().map(|(pixels, _)| pixels);
                         Loaded::FileIcon(path, pixels)
+                    }
+                    Request::Picture(id, file, size, area) => {
+                        Loaded::Picture(id, image::resize(&file, size, area).ok())
                     }
                     Request::MissingFiles(id, files) => {
                         Loaded::MissingFiles(id, !files.iter().all(|file| exists(file)))

@@ -4,8 +4,10 @@ mod app;
 mod canvas;
 mod field;
 mod html;
+mod icons;
 mod list;
 mod loader;
+mod look;
 mod motion;
 mod options;
 mod overlay;
@@ -47,6 +49,7 @@ pub const HEIGHT: f32 = 560.0;
 /// Posted by the loader when something it was asked for is ready.
 pub const LOADED: u32 = WM_APP + 2;
 const TIMER_CARET: usize = 1;
+pub const TIMER_TIP: usize = 2;
 const CARET_BLINK: u32 = 530;
 
 /// A pressed key with the state of the others at that moment. By the time the event is handled,
@@ -81,6 +84,8 @@ pub enum Event {
     Loaded,
     ThemeChanged,
     CaretBlink,
+    /// The mouse rested on a button for a while.
+    TipDue,
     Close,
 }
 
@@ -391,7 +396,7 @@ extern "system" fn window_proc(
                 };
                 let _ = ScreenToClient(window, &mut point);
                 let (x, y) = (point.x as f32 / SCALE.get(), point.y as f32 / SCALE.get());
-                let title = MOVABLE.get() && y < 48.0 && x > 52.0;
+                let title = MOVABLE.get() && y < 58.0 && (58.0..WIDTH - 58.0).contains(&x);
                 LRESULT(if title { HTCAPTION } else { HTCLIENT } as isize)
             }
             WM_PAINT => {
@@ -462,6 +467,7 @@ extern "system" fn window_proc(
             }
             WM_IME_ENDCOMPOSITION => push(Event::Composition(String::new())),
             WM_SETTINGCHANGE => push(Event::ThemeChanged),
+            WM_TIMER if wparam.0 == TIMER_TIP => push(Event::TipDue),
             WM_TIMER => push(Event::CaretBlink),
             WM_CLOSE => push(Event::Close),
             WM_DESTROY => {

@@ -44,8 +44,8 @@ impl Hint {
 
     fn text(self) -> String {
         match self {
-            Self::Progress(position, length) => format!("{position}/{length}"),
-            Self::PasteManually => "已放进剪贴板，请按 Ctrl+V 粘贴".to_owned(),
+            Self::Progress(position, length) => format!("{position} / {length}"),
+            Self::PasteManually => "已复制好，按 Ctrl+V 粘贴".to_owned(),
             Self::FilesMissing => "原文件已移动或删除".to_owned(),
         }
     }
@@ -61,10 +61,10 @@ thread_local! {
 }
 
 pub fn show(hint: Hint) {
-    let _ = unsafe { create(&hint.text()) };
+    let _ = unsafe { create(hint) };
 }
 
-unsafe fn create(text: &str) -> Result<()> {
+unsafe fn create(hint: Hint) -> Result<()> {
     unsafe {
         if let Some(previous) = SHOWN.take() {
             let _ = DestroyWindow(previous.window);
@@ -95,14 +95,15 @@ unsafe fn create(text: &str) -> Result<()> {
         let (mut dpi, mut dpi_y) = (96, 96);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
         let scale = dpi as f32 / 96.0;
-        let picture = Picture::new(text, scale)?;
+        let picture = Picture::new(hint, scale)?;
 
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         let _ = GetMonitorInfoW(monitor, &mut info);
-        let gap = (6.0 * scale) as i32;
+        // The picture includes the space for its shadow.
+        let gap = ((6.0 - MARGIN) * scale) as i32;
         let work = info.rcWork;
         let position = POINT {
             x: (anchor.x + gap)
@@ -209,6 +210,12 @@ extern "system" fn window_proc(
     LRESULT(0)
 }
 
+/// Space around the label for its shadow.
+const MARGIN: f32 = 14.0;
+const HEIGHT: f32 = 32.0;
+/// Where the text begins, to the right of the mark.
+const TEXT: f32 = 34.0;
+
 /// The finished label in a memory device context.
 struct Picture {
     context: HDC,
@@ -217,7 +224,7 @@ struct Picture {
 }
 
 impl Picture {
-    unsafe fn new(text: &str, scale: f32) -> Result<Self> {
+    unsafe fn new(hint: Hint, scale: f32) -> Result<Self> {
         unsafe {
             let context = CreateCompatibleDC(None);
             let font = CreateFontW(
@@ -225,7 +232,7 @@ impl Picture {
                 0,
                 0,
                 0,
-                FW_SEMIBOLD.0 as i32,
+                FW_NORMAL.0 as i32,
                 0,
                 0,
                 0,
@@ -237,13 +244,16 @@ impl Picture {
                 w!("Microsoft YaHei UI"),
             );
             SelectObject(context, font.into());
-            let mut text: Vec<u16> = text.encode_utf16().collect();
+            let mut text: Vec<u16> = hint.text().encode_utf16().collect();
             let mut measured = SIZE::default();
             let _ = GetTextExtentPoint32W(context, &text, &mut measured);
-            let padding = (10.0 * scale) as i32;
+            let margin = (MARGIN * scale) as i32;
+            let height = (HEIGHT * scale) as i32;
+            let start = margin + (TEXT * scale) as i32;
+            let end = start + measured.cx;
             let size = SIZE {
-                cx: (measured.cx + 2 * padding).max((26.0 * scale) as i32),
-                cy: (26.0 * scale) as i32,
+                cx: end + (14.0 * scale) as i32 + margin,
+                cy: height + 2 * margin,
             };
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -264,16 +274,16 @@ impl Picture {
             SetBkMode(context, TRANSPARENT);
             SetTextColor(context, COLORREF(0x00ff_ffff));
             let mut area = RECT {
-                left: 0,
-                top: 0,
-                right: size.cx,
-                bottom: size.cy,
+                left: start,
+                top: margin,
+                right: end,
+                bottom: margin + height,
             };
             DrawTextW(
                 context,
                 &mut text,
                 &mut area,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
             );
             let _ = GdiFlush();
             let _ = DeleteObject(font.into());
@@ -285,7 +295,9 @@ impl Picture {
             for (index, pixel) in pixels.iter_mut().enumerate() {
                 let x = (index % size.cx as usize) as f32 + 0.5;
                 let y = (index / size.cx as usize) as f32 + 0.5;
-                *pixel = shade(pixel[1] as f32 / 255.0, x, y, size, scale);
+                let size = (size.cx as f32 / scale, size.cy as f32 / scale);
+                let text = pixel[1] as f32 / 255.0;
+                *pixel = shade(hint, text, (x / scale, y / scale), size, scale);
             }
             Ok(Self {
                 context,
@@ -296,21 +308,84 @@ impl Picture {
     }
 }
 
-/// One pixel of the pill: dark, slightly transparent, with a faint light edge.
-fn shade(text: f32, x: f32, y: f32, size: SIZE, scale: f32) -> [u8; 4] {
-    let (width, height) = (size.cx as f32, size.cy as f32);
-    let radius = height / 2.0;
-    let dx = (x - width / 2.0).abs() - (width / 2.0 - radius);
-    let distance = dx.max(0.0).hypot(y - height / 2.0) - radius;
-    let inside = (0.5 - distance).clamp(0.0, 1.0);
-    let edge = (1.0 - (distance + scale / 2.0).abs() / scale).clamp(0.0, 1.0) * 0.16;
-    let light = text.max(edge);
-    let alpha = inside * (0.88 + 0.12 * text);
-    let color = |base: f32| ((base + (1.0 - base) * light) * alpha * 255.0) as u8;
+/// Color in the order blue, green, red.
+type Color = [f32; 3];
+
+const INK: Color = [0.263, 0.22, 0.184];
+const WHITE: Color = [1.0; 3];
+const ACCENT: Color = [0.953, 0.796, 0.663];
+const WARNING: Color = [0.561, 0.576, 0.941];
+
+/// Distance to the line between two points.
+fn line((x, y): (f32, f32), from: (f32, f32), to: (f32, f32)) -> f32 {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let along = ((x - from.0) * dx + (y - from.1) * dy) / (dx * dx + dy * dy).max(1e-6);
+    let along = along.clamp(0.0, 1.0);
+    (x - from.0 - along * dx).hypot(y - from.1 - along * dy)
+}
+
+/// One pixel of the label: a dark slip with a soft shadow, a mark at the left, and the text.
+/// Lengths are independent of the scale, which only decides how sharp edges are.
+fn shade(
+    hint: Hint,
+    text: f32,
+    (x, y): (f32, f32),
+    (width, height): (f32, f32),
+    scale: f32,
+) -> [u8; 4] {
+    // How much of the pixel is inside of something, given the distance to its outline.
+    let covered = |distance: f32| (0.5 - distance * scale).clamp(0.0, 1.0);
+    let radius = 9.0;
+    let outline = |y: f32| {
+        let dx = (x - width / 2.0).abs() - (width / 2.0 - MARGIN - radius);
+        let dy = (y - height / 2.0).abs() - (HEIGHT / 2.0 - radius);
+        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
+    };
+    let inside = covered(outline(y));
+    let shadow = (1.0 - (outline(y - 3.0) + 3.0) / (MARGIN - 1.0)).clamp(0.0, 1.0);
+    let shadow = shadow * shadow * 0.3;
+
+    let mut color = INK;
+    let mut paint = |paint: Color, amount: f32| {
+        for (channel, paint) in color.iter_mut().zip(paint) {
+            *channel += (paint - *channel) * amount;
+        }
+    };
+    let edge = (1.0 - (outline(y) + 0.5).abs() * scale).clamp(0.0, 1.0);
+    paint(WHITE, edge * 0.14);
+
+    let (x, y) = (x - MARGIN - 19.0, y - height / 2.0);
+    let ring = covered((x.hypot(y) - 6.5).abs() - 1.1);
+    match hint {
+        Hint::Progress(position, length) => {
+            // The ring fills clockwise from its top.
+            let angle = x.atan2(-y).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+            let done = position as f32 / length.max(1) as f32;
+            paint(WHITE, ring * 0.22);
+            if angle <= done {
+                paint(ACCENT, ring);
+            }
+        }
+        Hint::PasteManually => {
+            let mark =
+                line((x, y), (-3.0, 0.2), (-0.8, 2.4)).min(line((x, y), (-0.8, 2.4), (3.2, -2.2)));
+            paint(ACCENT, covered(x.hypot(y) - 7.5));
+            paint(INK, covered(mark - 0.85));
+        }
+        Hint::FilesMissing => {
+            let mark = line((x, y), (0.0, -3.4), (0.0, 0.6)).min(x.hypot(y - 3.4) - 0.1);
+            paint(WARNING, covered(x.hypot(y) - 7.5));
+            paint(INK, covered(mark - 0.9));
+        }
+    }
+    paint(WHITE, text);
+
+    let alpha = inside * 0.96 + (1.0 - inside * 0.96) * shadow;
+    let channel = |color: f32| (color * inside * 0.96 * 255.0) as u8;
     [
-        color(0.14),
-        color(0.125),
-        color(0.125),
+        channel(color[0]),
+        channel(color[1]),
+        channel(color[2]),
         (alpha * 255.0) as u8,
     ]
 }

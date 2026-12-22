@@ -63,6 +63,28 @@ pub fn decode_premultiplied(file: &[u8]) -> Result<Pixels> {
     read(&open(&factory()?, file)?, &GUID_WICPixelFormat32bppPBGRA)
 }
 
+/// Scales an image to `size` pixels and cuts `area` (left, top, width, height) out of it.
+pub fn resize(file: &[u8], size: (u32, u32), area: (u32, u32, u32, u32)) -> Result<Pixels> {
+    let factory = factory()?;
+    let source = open(&factory, file)?;
+    unsafe {
+        // Transparent pixels only blend correctly when premultiplied.
+        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source)?;
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&source, size.0, size.1, WICBitmapInterpolationModeFant)?;
+        let clipper = factory.CreateBitmapClipper()?;
+        let (left, top, width, height) = area;
+        let area = WICRect {
+            X: left as i32,
+            Y: top as i32,
+            Width: width as i32,
+            Height: height as i32,
+        };
+        clipper.Initialize(&scaler, &area)?;
+        read(&clipper.cast()?, &GUID_WICPixelFormat32bppPBGRA)
+    }
+}
+
 pub fn encode_png(pixels: &Pixels) -> Result<Vec<u8>> {
     let factory = factory()?;
     encode(&factory, &bitmap(&factory, pixels)?)
@@ -91,10 +113,23 @@ pub fn thumbnail(pixels: &Pixels, max_width: u32, max_height: u32) -> Result<Vec
 /// Converts a bitmap of the shell to pixels for Direct2D and to a PNG file.
 pub fn from_shell_bitmap(bitmap: HBITMAP) -> Result<(Pixels, Vec<u8>)> {
     let factory = factory()?;
-    let bitmap: IWICBitmapSource = unsafe {
-        factory
-            .CreateBitmapFromHBITMAP(bitmap, HPALETTE::default(), WICBitmapUsePremultipliedAlpha)?
-            .cast()?
+    let convert = |alpha| -> Result<IWICBitmapSource> {
+        Ok(
+            unsafe { factory.CreateBitmapFromHBITMAP(bitmap, HPALETTE::default(), alpha)? }
+                .cast()?,
+        )
+    };
+    // The shell does not say whether colors are premultiplied: thumbnails are, some icons are not.
+    let premultiplied = convert(WICBitmapUsePremultipliedAlpha)?;
+    let pixels = read(&premultiplied, &GUID_WICPixelFormat32bppPBGRA)?;
+    let is_plausible = pixels
+        .data
+        .chunks_exact(4)
+        .all(|pixel| pixel[..3].iter().all(|color| *color <= pixel[3]));
+    let bitmap = if is_plausible {
+        premultiplied
+    } else {
+        convert(WICBitmapUseAlpha)?
     };
     Ok((
         read(&bitmap, &GUID_WICPixelFormat32bppPBGRA)?,
@@ -233,6 +268,15 @@ mod tests {
             data: vec![9, 9, 9, 0],
         };
         assert_eq!(dib_from_pixels(&pixels)[40..], [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn resized_images_have_the_requested_part() {
+        initialize_com();
+        let file = encode_png(&sample()).unwrap();
+        let part = resize(&file, (6, 4), (1, 2, 3, 2)).unwrap();
+        assert_eq!((part.width, part.height), (3, 2));
+        assert!(resize(&file, (6, 4), (5, 0, 3, 2)).is_err());
     }
 
     #[test]

@@ -9,25 +9,56 @@ use windows::Win32::UI::Shell::*;
 use windows::core::w;
 
 use super::app::{Action, App, Focus, View};
-use super::canvas::{Align, Canvas, Rect, Style, rect};
+use super::canvas::{Align, Canvas, Color, Edge, Rect, Style, rect};
 use super::field::Field;
+use super::icons::Icon;
+use super::list::AREA;
 use super::loader::{Done, Request};
 use super::motion::SMOOTH;
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
 use super::preview::format_size;
-use super::{HEIGHT, KeyPress, WIDTH};
+use super::widgets::{Button, HEADER, MARGIN, TAB_PADDING, TABS, Tab};
+use super::{KeyPress, WIDTH};
 use crate::settings::{Material, Settings, Shortcut, Theme};
 use crate::store::{self, Store};
 use crate::win::{self, Lock, Result};
 use crate::{recorder, system};
 
-const MARGIN: f32 = 12.0;
-const HEADER: f32 = 48.0;
-const ROW: f32 = 46.0;
-const INNER: f32 = WIDTH - 2.0 * MARGIN;
+const ROW: f32 = 54.0;
+const GAP: f32 = 10.0;
+const PADDING: f32 = 16.0;
+
+/// Parts of the settings, one tab each.
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
+pub enum Page {
+    Appearance,
+    Shortcuts,
+    History,
+    System,
+}
+
+const PAGES: [(&str, Page); 4] = [
+    ("外观", Page::Appearance),
+    ("快捷键", Page::Shortcuts),
+    ("记录", Page::History),
+    ("系统", Page::System),
+];
+
+/// Keys that work in the panel and what they do.
+const KEYS: [(&[&str], &str); 8] = [
+    (&["↑", "↓"], "选择"),
+    (&["←", "→"], "切换类型和分组"),
+    (&["Enter"], "粘贴"),
+    (&["Shift", "Enter"], "粘贴为纯文本"),
+    (&["Ctrl", "1～9"], "粘贴第几条"),
+    (&["Tab"], "预览"),
+    (&["Ctrl", "D"], "收藏"),
+    (&["Delete"], "删除"),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Choice {
+    Page(Page),
     Pause,
     ClearHistory,
     /// Opens the list of programs that can be excluded.
@@ -55,6 +86,7 @@ pub enum Recording {
 }
 
 pub struct Options {
+    pub page: Page,
     pub scroll: f32,
     pub height: f32,
     pub max_count: Field,
@@ -67,6 +99,7 @@ pub struct Options {
 impl Options {
     pub fn new(settings: &Settings) -> Self {
         Self {
+            page: Page::Appearance,
             scroll: 0.0,
             height: 0.0,
             max_count: Field::with_text(&settings.max_count.to_string()),
@@ -95,6 +128,10 @@ fn parse_gigabytes(text: &str) -> Option<i64> {
 }
 
 pub fn shortcut_name(shortcut: Shortcut) -> String {
+    shortcut_keys(shortcut).join("+")
+}
+
+pub fn shortcut_keys(shortcut: Shortcut) -> Vec<String> {
     let modifiers = HOT_KEY_MODIFIERS(shortcut.modifiers);
     let mut parts: Vec<String> = [
         (MOD_CONTROL, "Ctrl"),
@@ -117,208 +154,172 @@ pub fn shortcut_name(shortcut: Shortcut) -> String {
             String::from_utf16_lossy(&name[..length.max(0) as usize])
         }
     });
-    parts.join("+")
+    parts
 }
 
 impl App {
     pub fn draw_options(&mut self, canvas: &mut Canvas) {
         let theme = self.theme;
-        let area = rect(0.0, HEADER, WIDTH, HEIGHT - HEADER);
-        let limit = (self.options.height - area.height).max(0.0);
+        let limit = (self.options.height - AREA.height).max(0.0);
         self.options.scroll = self.options.scroll.clamp(0.0, limit);
-        let scroll = self.motion.follow("options", self.options.scroll, SMOOTH);
+        let page = self.options.page;
+        let scroll = self
+            .motion
+            .follow(("options", page), self.options.scroll, SMOOTH);
+        let appear = self
+            .motion
+            .approach(("options page", page), 0.0, 1.0, SMOOTH);
 
         let clip = self.clip;
-        self.clip = clip.intersect(&area);
-        canvas.clip(area, |canvas| {
-            let mut y = area.y + 4.0 - scroll;
-            y = self.draw_recording_section(canvas, y);
-            y = self.draw_shortcut_section(canvas, y);
-            y = self.draw_appearance_section(canvas, y);
-            y = self.draw_system_section(canvas, y);
-            self.options.height = y + scroll - area.y + 8.0;
+        self.clip = clip.intersect(&AREA);
+        let opacity = canvas.opacity;
+        canvas.opacity *= appear;
+        canvas.clip(AREA, |canvas| {
+            let y = AREA.y + 6.0 - scroll + 10.0 * (1.0 - appear);
+            let end = match page {
+                Page::Appearance => self.draw_appearance(canvas, y),
+                Page::Shortcuts => self.draw_shortcuts(canvas, y),
+                Page::History => self.draw_history(canvas, y),
+                Page::System => self.draw_system(canvas, y),
+            };
+            self.options.height = end - y + 6.0 + 14.0;
         });
+        canvas.opacity = opacity;
         let height = self.options.height;
-        self.draw_scrollbar(canvas, area, scroll, height);
+        canvas.fade_edge(AREA, Edge::Top, scroll / 12.0);
+        let below = height - AREA.height - scroll;
+        canvas.fade_edge(AREA, Edge::Bottom, below / 12.0);
+        self.draw_scrollbar(canvas, AREA, scroll, height);
         self.clip = clip;
 
         // Opened from the tray, there is no list to go back to, so the button closes the window.
-        let (icon, action) = if self.arguments.settings {
-            ('\u{e711}', Action::Close)
+        let mut title = rect(HEADER.x + 8.0, HEADER.y, 200.0, HEADER.height);
+        if self.arguments.settings {
+            let close = rect(HEADER.right() - 40.0, HEADER.y, 40.0, 40.0);
+            self.draw_header_button(canvas, close, Icon::Close, "关闭", Action::Close);
         } else {
-            ('\u{e72b}', Action::Back)
-        };
-        self.draw_icon_button(
-            canvas,
-            rect(8.0, 6.0, 36.0, 36.0),
-            icon,
-            Style::Icon,
-            action,
-        );
-        let title = rect(52.0, 6.0, 200.0, 36.0);
-        canvas.text("设置", Style::Strong, title, Align::Start, theme.text);
-    }
-
-    fn section(&self, canvas: &mut Canvas, y: f32, title: &str, height: f32) -> f32 {
-        let theme = self.theme;
-        let heading = rect(MARGIN + 4.0, y + 6.0, 200.0, 20.0);
-        canvas.text(
-            title,
-            Style::Caption,
-            heading,
-            Align::Start,
-            theme.secondary,
-        );
-        let area = rect(MARGIN, y + 30.0, INNER, height);
-        canvas.fill(area, 8.0, theme.card);
-        canvas.stroke(area, 8.0, theme.card_edge, 1.0);
-        area.y
-    }
-
-    fn row(&self, canvas: &mut Canvas, y: f32, label: &str, details: &str, first: bool) -> Rect {
-        let theme = self.theme;
-        let row = rect(MARGIN, y, INNER, ROW);
-        if !first {
-            canvas.fill(rect(row.x + 14.0, y, INNER - 28.0, 1.0), 0.0, theme.divider);
+            let back = rect(HEADER.x - 6.0, HEADER.y, 40.0, 40.0);
+            self.draw_header_button(canvas, back, Icon::Back, "返回", Action::Back);
+            title.x = back.right() + 4.0;
         }
-        let left = rect(row.x + 14.0, y, INNER - 90.0, ROW);
-        if details.is_empty() {
-            canvas.text(label, Style::Body, left, Align::Start, theme.text);
+        canvas.text("设置", Style::Heading, title, Align::Start, theme.text);
+
+        let mut tabs = Vec::new();
+        let mut x = TABS.x;
+        for (label, page) in PAGES {
+            let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * TAB_PADDING;
+            tabs.push(Tab {
+                label: label.to_owned(),
+                area: rect(x, TABS.y, width, TABS.height),
+                action: Action::Option(Choice::Page(page)),
+                opens: false,
+            });
+            x += width + 4.0;
+        }
+        let chosen = PAGES.iter().position(|(_, other)| *other == page);
+        self.draw_tabs(canvas, "pages", tabs, chosen.unwrap_or(0));
+    }
+
+    /// Shows the page before or after the current one.
+    pub fn turn_page(&mut self, forward: bool) {
+        let current = PAGES
+            .iter()
+            .position(|(_, page)| *page == self.options.page)
+            .unwrap_or(0);
+        let next = if forward {
+            Some(current + 1)
         } else {
-            let label_area = rect(left.x, y + 5.0, left.width, 20.0);
-            canvas.text(label, Style::Body, label_area, Align::Start, theme.text);
-            let details_area = rect(left.x, y + 25.0, left.width, 16.0);
-            canvas.text(
-                details,
-                Style::Caption,
-                details_area,
-                Align::Start,
-                theme.tertiary,
-            );
+            current.checked_sub(1)
+        };
+        if let Some((_, page)) = next.and_then(|index| PAGES.get(index)) {
+            self.choose(Choice::Page(*page));
+        }
+    }
+
+    fn sheet(&self, canvas: &mut Canvas, y: f32, height: f32) -> Rect {
+        let area = rect(MARGIN, y, WIDTH - 2.0 * MARGIN, height);
+        canvas.fill(area, 11.0, self.theme.sheet);
+        canvas.stroke(area, 11.0, self.theme.outline.fade(0.6), 1.0);
+        area
+    }
+
+    /// The row with this index on a sheet.
+    fn row(
+        &self,
+        canvas: &mut Canvas,
+        sheet: Rect,
+        index: usize,
+        label: &str,
+        details: &str,
+    ) -> Rect {
+        let theme = self.theme;
+        let row = rect(sheet.x, sheet.y + ROW * index as f32, sheet.width, ROW);
+        let inner = rect(row.x + PADDING, row.y, row.width - 2.0 * PADDING, ROW);
+        if index > 0 {
+            canvas.fill(rect(inner.x, row.y, inner.width, 1.0), 0.0, theme.divider);
+        }
+        let text = rect(inner.x, row.y, inner.width - 50.0, ROW);
+        if details.is_empty() {
+            canvas.text(label, Style::Body, text, Align::Start, theme.text);
+        } else {
+            let line = rect(text.x, row.y + 8.0, text.width, 21.0);
+            canvas.text(label, Style::Body, line, Align::Start, theme.text);
+            let line = rect(text.x, row.y + 29.0, text.width, 16.0);
+            canvas.text(details, Style::Caption, line, Align::Start, theme.tertiary);
         }
         row
     }
 
-    fn draw_recording_section(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
+    fn draw_appearance(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
         let theme = self.theme;
-        let excluded = self.settings.excluded.clone();
-        let height = 6.0 * ROW + 32.0 * excluded.len() as f32;
-        let mut y = self.section(canvas, y, "记录", height);
-
-        let row = self.row(canvas, y, "暂停记录", "", true);
-        self.draw_switch(
-            canvas,
-            row,
-            self.settings.paused,
-            Action::Option(Choice::Pause),
-        );
-        y += ROW;
-        for (label, focus, unit) in [
-            ("最多保留", Focus::MaxCount, "条"),
-            ("最多占用", Focus::MaxSpace, "GB"),
-        ] {
-            let row = self.row(canvas, y, label, "", false);
-            let field = rect(row.right() - 116.0, y + 7.0, 74.0, 32.0);
-            self.draw_field(canvas, focus, field, "", 10.0);
-            let unit_area = rect(field.right() + 8.0, y, 30.0, ROW);
-            canvas.text(unit, Style::Body, unit_area, Align::Start, theme.secondary);
-            y += ROW;
-        }
-        let usage = self.usage;
-        let label = format!("历史 {} 条 · {}", usage.count, format_size(usage.bytes));
-        let details = "先达到哪个上限，就从最旧的开始清理";
-        self.row(canvas, y, &label, details, false);
-        let clear = rect(MARGIN + INNER - 74.0, y + 8.0, 60.0, 30.0);
-        self.draw_button(
-            canvas,
-            clear,
-            "清空",
-            false,
-            Action::Option(Choice::ClearHistory),
-        );
-        y += ROW;
-        let label = format!(
-            "收藏和分组 {} 条 · {}",
-            usage.kept_count,
-            format_size(usage.kept_bytes)
-        );
-        self.row(canvas, y, &label, "一直保留，不计入上限", false);
-        y += ROW;
-        let details = if excluded.is_empty() {
-            "目前记录所有应用"
-        } else {
-            "复制的内容不会进入历史"
+        let sheet = self.sheet(canvas, y, 166.0);
+        let inner = rect(sheet.x + PADDING, sheet.y, sheet.width - 2.0 * PADDING, 0.0);
+        let heading = |canvas: &mut Canvas, y: f32, text: &str| {
+            let line = rect(inner.x, y, inner.width, 20.0);
+            canvas.text(text, Style::LabelMedium, line, Align::Start, theme.text);
         };
-        self.row(canvas, y, "不记录的应用", details, false);
-        let add = rect(MARGIN + INNER - 74.0, y + 8.0, 60.0, 30.0);
-        self.draw_button(
-            canvas,
-            add,
-            "添加",
-            false,
-            Action::Option(Choice::AddExcluded),
-        );
-        y += ROW;
-        for path in excluded {
-            let name = win::program_name(&path);
-            let label = rect(MARGIN + 14.0, y, INNER - 60.0, 28.0);
-            canvas.text(&name, Style::Body, label, Align::Start, theme.secondary);
-            let remove = rect(MARGIN + INNER - 40.0, y, 28.0, 28.0);
-            let action = Action::Option(Choice::Include(path));
-            self.draw_icon_button(canvas, remove, '\u{e711}', Style::SmallIcon, action);
-            y += 32.0;
-        }
-        y + 6.0
-    }
-
-    fn draw_shortcut_section(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
-        let mut y = self.section(canvas, y, "快捷键", 3.0 * ROW);
-        let row = self.row(canvas, y, "用 Win+V 打开面板", "代替系统剪贴板", true);
-        self.draw_switch(
-            canvas,
-            row,
-            self.settings.take_win_v,
-            Action::Option(Choice::WinV),
-        );
-        y += ROW;
-        for (label, details, recording, shortcut) in [
-            (
-                "打开面板",
-                "",
-                Recording::Panel,
-                self.settings.panel_shortcut,
-            ),
-            (
-                "顺序粘贴",
-                "按复制的顺序，一次粘贴一项",
-                Recording::Sequence,
-                self.settings.sequence_shortcut,
-            ),
-        ] {
-            self.row(canvas, y, label, details, false);
-            let active = self.options.recording == Some(recording);
-            let text = if active {
-                "按下快捷键…".to_owned()
-            } else {
-                shortcut_name(shortcut)
-            };
-            let area = rect(MARGIN + INNER - 124.0, y + 8.0, 110.0, 30.0);
-            self.draw_button(
-                canvas,
-                area,
-                &text,
-                active,
-                Action::Option(Choice::Record(recording)),
+        heading(canvas, sheet.y + 13.0, "主题");
+        let width = (inner.width - 2.0 * 12.0) / 3.0;
+        for (index, (label, choice)) in [
+            ("浅色", Theme::Light),
+            ("深色", Theme::Dark),
+            ("跟随系统", Theme::System),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let area = rect(
+                inner.x + (width + 12.0) * index as f32,
+                sheet.y + 42.0,
+                width,
+                78.0,
             );
-            y += ROW;
+            let target = rect(area.x, area.y, area.width, 114.0);
+            let hover = self.hover(canvas, ("theme", index), target);
+            let chosen = self.settings.theme == choice;
+            let chosen = self.motion.toggle(("theme", index), chosen, SMOOTH);
+            draw_miniature(canvas, area, choice == Theme::Dark);
+            if choice == Theme::System {
+                let half = area.width / 2.0;
+                let half = rect(area.x + half, area.y, half, area.height);
+                canvas.clip(half, |canvas| draw_miniature(canvas, area, true));
+            }
+            canvas.stroke(area, 7.0, theme.outline.fade(1.2), 1.0);
+            let ring = area.inset(-3.0);
+            let resting = theme.text.alpha(0.14 * hover * (1.0 - chosen));
+            canvas.stroke(ring, 10.0, resting, 1.5);
+            canvas.stroke(ring, 10.0, theme.icon.fade(chosen), 2.0);
+            let color = theme
+                .secondary
+                .mix(theme.text, hover)
+                .mix(theme.accent, chosen);
+            let line = rect(area.x, area.bottom() + 11.0, width, 20.0);
+            canvas.text(label, Style::Label, line, Align::Center, color);
+            self.on_click(canvas, target, Action::Option(Choice::Theme(choice)));
         }
-        y + 6.0
-    }
 
-    fn draw_appearance_section(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
-        let theme = self.theme;
-        let mut y = self.section(canvas, y, "外观", 142.0);
-        let inner = rect(MARGIN + 14.0, y, INNER - 28.0, 0.0);
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 184.0);
+        heading(canvas, sheet.y + 13.0, "背景材质");
         let materials = [
             ("云母", Material::Mica),
             ("云母 Alt", Material::MicaAlt),
@@ -326,119 +327,214 @@ impl App {
         ];
         let labels =
             materials.map(|(name, material)| (name, Action::Option(Choice::Material(material))));
-        let area = rect(inner.x, y + 12.0, inner.width, 32.0);
+        let area = rect(inner.x, sheet.y + 41.0, inner.width, 36.0);
         self.draw_segments(canvas, area, &labels, self.settings.material as usize);
 
-        y += 52.0;
-        canvas.text(
-            "着色浓度",
-            Style::Body,
-            rect(inner.x, y, 70.0, 32.0),
-            Align::Start,
-            theme.text,
-        );
+        let y = sheet.y + 94.0;
+        heading(canvas, y, "着色浓度");
         let tint = self.settings.tint();
-        let track = rect(inner.x + 82.0, y + 14.0, inner.width - 130.0, 4.0);
-        let handle_area = rect(track.x - 8.0, y, track.width + 16.0, 32.0);
-        let hover = self.hover(canvas, "tint", handle_area);
-        canvas.fill(track, 2.0, theme.tertiary.fade(0.6));
-        canvas.fill(
-            rect(track.x, track.y, track.width * tint, 4.0),
-            2.0,
-            theme.accent,
-        );
-        let center = (track.x + track.width * tint, track.y + 2.0);
-        canvas.fill(
-            rect(center.0 - 9.0, center.1 - 9.0, 18.0, 18.0),
-            9.0,
-            theme.surface,
-        );
-        canvas.stroke(
-            rect(center.0 - 9.0, center.1 - 9.0, 18.0, 18.0),
-            9.0,
-            theme.control_edge,
-            1.0,
-        );
-        let dot = 5.0 + hover;
-        canvas.fill(
-            rect(center.0 - dot, center.1 - dot, 2.0 * dot, 2.0 * dot),
-            dot,
-            theme.accent,
-        );
-        self.options.slider = track.offset(canvas.offset().0, 0.0);
-        self.on_click(canvas, handle_area, Action::Option(Choice::Tint));
         let percent = format!("{:.0}%", tint * 100.0);
-        let percent_area = rect(inner.x, y, inner.width, 32.0);
-        canvas.text(
-            &percent,
-            Style::Body,
-            percent_area,
-            Align::End,
-            theme.secondary,
-        );
-
-        y += 40.0;
-        let themes = [
-            ("跟随系统", Theme::System),
-            ("浅色", Theme::Light),
-            ("深色", Theme::Dark),
-        ];
-        let labels = themes.map(|(name, theme)| (name, Action::Option(Choice::Theme(theme))));
-        let area = rect(inner.x, y + 4.0, inner.width, 32.0);
-        self.draw_segments(canvas, area, &labels, self.settings.theme as usize);
-        y + 50.0 + 6.0
+        let line = rect(inner.x, y, inner.width, 20.0);
+        canvas.text(&percent, Style::Label, line, Align::End, theme.secondary);
+        let track = rect(inner.x + 4.0, y + 26.0, inner.width - 8.0, 28.0);
+        self.options.slider = track.offset(canvas.offset().0, 0.0);
+        self.draw_slider(canvas, track, tint, Action::Option(Choice::Tint));
+        let line = rect(inner.x, y + 58.0, inner.width, 16.0);
+        for (text, align) in [("更通透", Align::Start), ("更接近纯色", Align::End)] {
+            canvas.text(text, Style::Caption, line, align, theme.tertiary);
+        }
+        sheet.bottom()
     }
 
-    fn draw_system_section(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
+    fn draw_shortcuts(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
         let theme = self.theme;
-        let mut y = self.section(canvas, y, "系统", 3.0 * ROW + 38.0);
-        let row = self.row(canvas, y, "开机自启动", "", true);
-        self.draw_switch(
-            canvas,
-            row,
-            self.settings.autostart,
-            Action::Option(Choice::Autostart),
+        let sheet = self.sheet(canvas, y, 3.0 * ROW);
+        let details = "代替系统自带的剪贴板";
+        let row = self.row(canvas, sheet, 0, "用 Win+V 打开面板", details);
+        let action = Action::Option(Choice::WinV);
+        self.draw_switch(canvas, "win v", row, self.settings.take_win_v, action);
+        for (index, label, details, recording, shortcut) in [
+            (
+                1,
+                "打开面板",
+                "点一下可以更换",
+                Recording::Panel,
+                self.settings.panel_shortcut,
+            ),
+            (
+                2,
+                "顺序粘贴",
+                "按复制的顺序，每次粘贴一项",
+                Recording::Sequence,
+                self.settings.sequence_shortcut,
+            ),
+        ] {
+            let row = self.row(canvas, sheet, index, label, details);
+            let active = self.options.recording == Some(recording);
+            let hover = self.hover(canvas, ("shortcut", index), row);
+            canvas.fill(row, 0.0, theme.hover.fade(hover * 0.6));
+            let right = row.right() - PADDING;
+            let middle = row.y + ROW / 2.0;
+            if active {
+                let text = "请按新的快捷键…";
+                let width = canvas.layout(text, Style::Label, 200.0, 1).width + 24.0;
+                let area = rect(right - width, middle - 15.0, width, 30.0);
+                canvas.fill(area, 8.0, theme.tinted);
+                canvas.stroke(area, 8.0, theme.icon, 1.5);
+                canvas.text(text, Style::Label, area, Align::Center, theme.accent);
+            } else {
+                let keys = shortcut_keys(shortcut);
+                let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+                self.draw_keys(canvas, &keys, right, middle, 26.0);
+            }
+            let action = Action::Option(Choice::Record(recording));
+            self.on_click(canvas, row, action);
+        }
+
+        let line = rect(MARGIN + PADDING, sheet.bottom() + 12.0, 200.0, 16.0);
+        let color = theme.tertiary;
+        canvas.text("面板里的按键", Style::Caption, line, Align::Start, color);
+        let height = 28.0 * KEYS.len() as f32 + 16.0;
+        let sheet = self.sheet(canvas, line.bottom() + 6.0, height);
+        for (index, (keys, label)) in KEYS.iter().enumerate() {
+            let row = rect(
+                sheet.x + PADDING,
+                sheet.y + 8.0 + 28.0 * index as f32,
+                sheet.width - 2.0 * PADDING,
+                28.0,
+            );
+            canvas.text(label, Style::Label, row, Align::Start, theme.secondary);
+            self.draw_keys(canvas, keys, row.right(), row.y + 14.0, 20.0);
+        }
+        sheet.bottom()
+    }
+
+    fn draw_history(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
+        let theme = self.theme;
+        let usage = self.usage;
+        let sheet = self.sheet(canvas, y, 108.0);
+        let inner = rect(
+            sheet.x + PADDING,
+            sheet.y,
+            sheet.width - 2.0 * PADDING,
+            sheet.height,
         );
-        y += ROW;
-        let details = "才能粘贴到以管理员身份运行的窗口";
-        let row = self.row(canvas, y, "以管理员身份运行", details, false);
-        self.draw_switch(
-            canvas,
-            row,
-            self.settings.run_as_admin,
-            Action::Option(Choice::Admin),
+        let number = rect(inner.x, sheet.y + 10.0, 200.0, 34.0);
+        let count = usage.count.to_string();
+        let width = canvas.text(&count, Style::Title, number, Align::Start, theme.text);
+        let unit = format!("条历史，占用 {}", format_size(usage.bytes));
+        let line = rect(inner.x + width + 7.0, sheet.y + 16.0, 180.0, 26.0);
+        canvas.text(&unit, Style::Label, line, Align::Start, theme.secondary);
+        let clear = rect(inner.right() - 64.0, sheet.y + 13.0, 64.0, 30.0);
+        let action = Action::Option(Choice::ClearHistory);
+        self.draw_button(canvas, clear, "清空", Button::Plain, action);
+
+        // Whichever limit is closer counts.
+        let used = (usage.count as f32 / self.settings.max_count as f32)
+            .max(usage.bytes as f32 / self.settings.max_bytes as f32)
+            .clamp(0.0, 1.0);
+        let used = self.motion.approach("used", 0.0, used, SMOOTH);
+        let bar = rect(inner.x, sheet.y + 58.0, inner.width, 5.0);
+        canvas.fill(bar, 2.5, theme.text.alpha(0.1));
+        if usage.count > 0 {
+            let filled = rect(bar.x, bar.y, (bar.width * used).max(5.0), bar.height);
+            canvas.fill(filled, 2.5, theme.icon);
+        }
+        let kept = format!(
+            "收藏和分组另有 {} 条（{}），会一直保留",
+            usage.kept_count,
+            format_size(usage.kept_bytes)
         );
-        y += ROW;
+        let line = rect(inner.x, sheet.y + 76.0, inner.width, 16.0);
+        canvas.text(&kept, Style::Caption, line, Align::Start, theme.tertiary);
+
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 2.0 * ROW);
+        for (index, label, details, focus, unit) in [
+            (
+                0,
+                "最多保留",
+                "超出后从最旧的开始清理",
+                Focus::MaxCount,
+                "条",
+            ),
+            (1, "最多占用", "两个上限，先到先算", Focus::MaxSpace, "GB"),
+        ] {
+            let row = self.row(canvas, sheet, index, label, details);
+            let line = rect(row.right() - PADDING - 22.0, row.y, 22.0, ROW);
+            canvas.text(unit, Style::Label, line, Align::Start, theme.secondary);
+            let field = rect(line.x - 88.0, row.y + 11.0, 80.0, 32.0);
+            self.draw_field(canvas, focus, field, "", (12.0, 8.0));
+        }
+
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW);
+        let details = "暂停期间复制的内容不会留下";
+        let row = self.row(canvas, sheet, 0, "暂停记录", details);
+        let action = Action::Option(Choice::Pause);
+        self.draw_switch(canvas, "pause", row, self.settings.paused, action);
+
+        let excluded = self.settings.excluded.clone();
+        const PROGRAM: f32 = 40.0;
+        let height = ROW + PROGRAM * excluded.len() as f32;
+        let height = height + if excluded.is_empty() { 0.0 } else { 6.0 };
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, height);
+        let details = if excluded.is_empty() {
+            "现在记录所有应用"
+        } else {
+            "这些应用里复制的内容不会留下"
+        };
+        self.row(canvas, sheet, 0, "不记录的应用", details);
+        let add = rect(inner.right() - 64.0, sheet.y + 12.0, 64.0, 30.0);
+        let action = Action::Option(Choice::AddExcluded);
+        self.draw_button(canvas, add, "添加", Button::Plain, action);
+        for (index, path) in excluded.into_iter().enumerate() {
+            let y = sheet.y + ROW + PROGRAM * index as f32;
+            let icon = rect(inner.x, y + 8.0, 24.0, 24.0);
+            self.draw_file_icon(canvas, &path, icon);
+            let name = win::program_name(&path);
+            let label = rect(icon.right() + 10.0, y, inner.width - 80.0, PROGRAM);
+            canvas.text(&name, Style::Label, label, Align::Start, theme.text);
+            let remove = rect(inner.right() - 30.0, y + 5.0, 30.0, 30.0);
+            let action = Action::Option(Choice::Include(path));
+            self.draw_icon_button(canvas, index, remove, Icon::Close, "恢复记录", action);
+        }
+        sheet.bottom()
+    }
+
+    fn draw_system(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
+        let theme = self.theme;
+        let sheet = self.sheet(canvas, y, 2.0 * ROW);
+        let details = "登录后在后台运行，约占 3 MB 内存";
+        let row = self.row(canvas, sheet, 0, "开机自启动", details);
+        let action = Action::Option(Choice::Autostart);
+        self.draw_switch(canvas, "autostart", row, self.settings.autostart, action);
+        let details = "这样才能粘贴到管理员权限的窗口";
+        let row = self.row(canvas, sheet, 1, "以管理员身份运行", details);
+        let action = Action::Option(Choice::Admin);
+        self.draw_switch(canvas, "admin", row, self.settings.run_as_admin, action);
+
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW + 50.0);
         let folder = self.arguments.home().data().display().to_string();
-        self.row(canvas, y, "数据位置", &folder, false);
-        y += ROW - 2.0;
-        let open = rect(MARGIN + 14.0, y, 76.0, 30.0);
-        self.draw_button(
-            canvas,
-            open,
-            "打开",
-            false,
-            Action::Option(Choice::OpenData),
+        self.row(canvas, sheet, 0, "数据位置", &folder);
+        let half = (sheet.width - 2.0 * PADDING - 10.0) / 2.0;
+        let open = rect(sheet.x + PADDING, sheet.y + ROW + 2.0, half, 34.0);
+        let action = Action::Option(Choice::OpenData);
+        self.draw_button(canvas, open, "打开文件夹", Button::Plain, action);
+        let change = open.offset(half + 10.0, 0.0);
+        let action = Action::Option(Choice::MoveData);
+        self.draw_button(canvas, change, "更改位置…", Button::Plain, action);
+
+        let text = format!(
+            "Xuan {}，历史加密保存在本机，不联网",
+            env!("CARGO_PKG_VERSION")
         );
-        let change = open.offset(84.0, 0.0);
-        self.draw_button(
-            canvas,
-            change,
-            "更改…",
-            false,
-            Action::Option(Choice::MoveData),
+        let line = rect(
+            MARGIN + PADDING,
+            sheet.bottom() + 12.0,
+            WIDTH - 2.0 * (MARGIN + PADDING),
+            16.0,
         );
-        y += 48.0;
-        let version = format!("Xuan {}", env!("CARGO_PKG_VERSION"));
-        let line = rect(MARGIN, y, INNER, 16.0);
-        canvas.text(
-            &version,
-            Style::Caption,
-            line,
-            Align::Center,
-            theme.tertiary,
-        );
-        y + 20.0
+        canvas.text(&text, Style::Caption, line, Align::Start, theme.tertiary);
+        line.bottom()
     }
 
     // ---- changes ----
@@ -482,6 +578,11 @@ impl App {
 
     pub fn choose(&mut self, choice: Choice) {
         match choice {
+            Choice::Page(page) => {
+                self.set_focus(None);
+                self.options.page = page;
+                self.options.scroll = 0.0;
+            }
             Choice::Tint => {}
             Choice::Pause => {
                 self.settings.paused = !self.settings.paused;
@@ -489,9 +590,9 @@ impl App {
             }
             Choice::ClearHistory => {
                 let message = "收藏和分组里的条目会保留，其他条目会被永久删除，无法恢复。";
-                let dialog =
-                    Dialog::confirm(DialogKind::ClearHistory, "清空历史？", message, "清空");
-                self.open_dialog(dialog);
+                let kind = DialogKind::ClearHistory;
+                let dialog = Dialog::confirm(kind, "清空历史？", message, "清空");
+                self.open_dialog(dialog.danger());
             }
             Choice::AddExcluded => {
                 let mut programs: Vec<_> = self
@@ -505,14 +606,14 @@ impl App {
                     .iter()
                     .map(|program| {
                         let action = Action::Option(Choice::Exclude(program.path.clone()));
-                        MenuItem::new('\u{ecaa}', &program.name, action)
+                        MenuItem::new(&program.name, action)
                     })
                     .collect();
                 if !items.is_empty() {
                     items.push(MenuItem::separator());
                 }
                 let browse = Action::Option(Choice::BrowseExcluded);
-                items.push(MenuItem::new('\u{e8b7}', "选择其他程序…", browse));
+                items.push(MenuItem::new("选择其他程序…", browse));
                 self.menu = Some(Menu::new(self.mouse.unwrap_or_default(), None, items));
             }
             Choice::Exclude(path) => {
@@ -763,6 +864,34 @@ impl App {
         let result = unsafe { browse(self.window, folder) };
         self.busy = false;
         result.ok()
+    }
+}
+
+/// A tiny panel in light or dark colors.
+fn draw_miniature(canvas: &mut Canvas, area: Rect, dark: bool) {
+    let white = Color::hex(0xffffff);
+    let (back, field, chosen, line) = if dark {
+        (
+            Color::hex(0x23272d),
+            white.alpha(0.1),
+            Color::hex(0x9cc1ee).alpha(0.24),
+            white.alpha(0.28),
+        )
+    } else {
+        (
+            Color::hex(0xf8fafc),
+            Color::hex(0x20262e).alpha(0.07),
+            Color::hex(0x6fa3e0).alpha(0.28),
+            Color::hex(0x20262e).alpha(0.22),
+        )
+    };
+    canvas.fill(area, 7.0, back);
+    let (x, width) = (area.x + 8.0, area.width - 16.0);
+    canvas.fill(rect(x, area.y + 8.0, width, 9.0), 3.0, field);
+    canvas.fill(rect(x, area.y + 23.0, width, 21.0), 3.5, chosen);
+    for (y, part) in [(29.0, 0.7), (35.0, 0.4), (52.0, 0.8), (58.0, 0.5)] {
+        let bar = rect(x + 6.0, area.y + y, (width - 12.0) * part, 2.5);
+        canvas.fill(bar, 1.0, line);
     }
 }
 

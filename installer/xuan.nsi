@@ -67,6 +67,9 @@ Section
   File "..\target\release\xuan.exe"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Xuan.lnk" "$INSTDIR\xuan.exe"
+  ; Explorer remembers icons, so it has to be told that they may have changed.
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 5, w "$INSTDIR\xuan.exe", p 0)'
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "Xuan"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"

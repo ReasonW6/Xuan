@@ -2,22 +2,32 @@
 
 use std::path::{Path, PathBuf};
 
-use super::app::{Action, App};
-use super::canvas::{Align, Bitmap, Canvas, Layout, Style, rect};
+use super::app::{Action, App, Focus};
+use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Rect, Style, rect};
 use super::html::{self, Document, MAX_LENGTH};
+use super::icons::Icon;
+use super::list::{describe_time, file_name, local_time};
+use super::look::{Look, is_code};
 use super::motion::SMOOTH;
+use super::widgets::{Button, HEADER};
 use super::{HEIGHT, WIDTH};
 use crate::clipboard::exists;
 use crate::image;
 use crate::store::{Entry, Format, Kind, Store};
-use crate::win::Result;
+use crate::win::{Result, now_ms};
 
-const MARGIN: f32 = 16.0;
-const HEADER: f32 = 56.0;
-const FILE_ROW: f32 = 44.0;
+/// The sheet that the content lies on.
+pub const SHEET: Rect = rect(12.0, 66.0, WIDTH - 24.0, HEIGHT - 66.0 - 62.0);
+const RADIUS: f32 = 12.0;
+const PADDING: f32 = 18.0;
+const FILE_ROW: f32 = 52.0;
+/// Direct2D draws nothing larger.
+const MAX_PICTURE: f32 = 16_000.0;
 
 enum Body {
     Text(Document, Option<Layout>),
+    Code(String, Option<Layout>),
+    Color(Color),
     /// The picture as a file until the canvas is there to decode it for.
     Image(Vec<u8>, Option<Bitmap>),
     Files(Vec<(PathBuf, bool)>),
@@ -39,6 +49,9 @@ impl Preview {
             Kind::Text | Kind::Link => {
                 let plain = payload(Format::Text)?.map(text).unwrap_or_default();
                 let rich = payload(Format::Html)?.map(|data| html::parse(&data));
+                if let Look::Color(color, _) = Look::of(entry) {
+                    return Ok(Self::new(entry.id, Body::Color(color), "颜色".to_owned()));
+                }
                 // Some programs provide HTML that contains nothing readable.
                 let document = rich.filter(|document| !document.text.trim().is_empty());
                 let document = document.unwrap_or_else(|| Document {
@@ -49,14 +62,20 @@ impl Preview {
                 if entry.length > MAX_LENGTH {
                     details += "，只显示开头";
                 }
-                (Body::Text(document, None), details)
+                // Editors copy code as HTML too, but the original keeps its indentation.
+                if entry.kind == Kind::Text && is_code(&plain) {
+                    let code = plain.chars().take(MAX_LENGTH).collect();
+                    (Body::Code(code, None), details)
+                } else {
+                    (Body::Text(document, None), details)
+                }
             }
             Kind::Image => {
                 let file = payload(Format::Png)?.unwrap_or_default();
                 let size = format_size(file.len() as i64);
                 (
                     Body::Image(file, None),
-                    format!("{} × {} · {size}", entry.width, entry.height),
+                    format!("{}×{}，{size}", entry.width, entry.height),
                 )
             }
             Kind::Files => {
@@ -73,13 +92,17 @@ impl Preview {
                 (Body::Files(files), details)
             }
         };
-        Ok(Self {
-            entry: entry.id,
+        Ok(Self::new(entry.id, body, details))
+    }
+
+    fn new(entry: i64, body: Body, details: String) -> Self {
+        Self {
+            entry,
             scroll: 0.0,
             height: 0.0,
             body,
             details,
-        })
+        }
     }
 }
 
@@ -102,140 +125,280 @@ impl App {
         let Some(entry) = self.entry(preview.entry).cloned() else {
             // The background process may have cleaned it up meanwhile.
             self.view = super::app::View::List;
+            self.set_focus(Some(Focus::Search));
             return;
         };
 
-        let area = rect(0.0, HEADER, WIDTH, HEIGHT - HEADER);
-        let limit = (preview.height - area.height).max(0.0);
+        let limit = (preview.height - SHEET.height).max(0.0);
         preview.scroll = preview.scroll.clamp(0.0, limit);
         let scroll = self
             .motion
             .approach(("preview", entry.id), 0.0, preview.scroll, SMOOTH);
-        let width = WIDTH - 2.0 * MARGIN;
         let clip = self.clip;
-        self.clip = clip.intersect(&area);
-        canvas.clip(area, |canvas| match &mut preview.body {
+        self.clip = clip.intersect(&SHEET);
+        canvas.fill(SHEET, RADIUS, theme.sheet);
+        // Clips have square corners, so the content stays clear of the round ones of the sheet.
+        let visible = rect(SHEET.x, SHEET.y + 6.0, SHEET.width, SHEET.height - 12.0);
+        let width = SHEET.width - 2.0 * PADDING;
+        let (x, y) = (SHEET.x + PADDING, SHEET.y + PADDING - 2.0 - scroll);
+        match &mut preview.body {
             Body::Text(document, layout) => {
                 let layout = layout.get_or_insert_with(|| {
-                    let layout = canvas.document(&document.text, width);
-                    canvas.format(&layout, &document.runs, theme.accent);
+                    let is_short = document.runs.is_empty() && entry.length < 120;
+                    let style = if is_short { Style::Large } else { Style::Body };
+                    let layout = canvas.document(&document.text, style, width);
+                    canvas.format(&layout, &document.runs);
                     layout
                 });
-                preview.height = layout.height + 24.0;
-                canvas.draw_layout(layout, MARGIN, area.y + 4.0 - scroll, theme.text);
-            }
-            Body::Image(file, bitmap) => {
-                if bitmap.is_none() && !file.is_empty() {
-                    let decoded = image::decode_premultiplied(&std::mem::take(file))
-                        .and_then(|pixels| canvas.create_bitmap(&pixels));
-                    *bitmap = decoded.ok();
-                }
-                let (w, h) = (
-                    entry.width as f32 / self.scale,
-                    entry.height as f32 / self.scale,
-                );
-                let shrink = (width / w).min((area.height - MARGIN) / h);
-                // Long screenshots stay readable and scroll instead of shrinking to a strip.
-                let shrink = if h > 3.0 * w {
-                    (width / w).min(1.0)
+                preview.height = layout.height + 2.0 * PADDING;
+                let color = if entry.kind == Kind::Link {
+                    theme.accent
                 } else {
-                    shrink.min(1.0)
+                    theme.text
                 };
-                let (w, h) = (w * shrink, h * shrink);
-                preview.height = h + MARGIN;
-                let y = ((area.height - MARGIN - h) / 2.0).max(0.0);
-                let picture = rect((WIDTH - w) / 2.0, area.y + y - scroll, w, h);
-                match bitmap {
-                    Some(bitmap) => canvas.bitmap(bitmap, picture, 6.0),
-                    None => canvas.icon('\u{e8b9}', Style::LargeIcon, picture, theme.tertiary),
+                canvas.clip(visible, |canvas| canvas.draw_layout(layout, x, y, color));
+            }
+            Body::Code(code, layout) => {
+                let layout = layout.get_or_insert_with(|| canvas.code_document(code, width));
+                preview.height = layout.height + 2.0 * PADDING;
+                canvas.clip(visible, |canvas| {
+                    canvas.draw_layout(layout, x, y, theme.text)
+                });
+            }
+            Body::Color(color) => {
+                preview.height = 0.0;
+                self.draw_color(canvas, *color);
+            }
+            Body::Image(file, picture) => {
+                let (size, height) = self.picture_size(&entry);
+                if picture.is_none() && !file.is_empty() {
+                    let file = std::mem::take(file);
+                    let pixels = size.map(|length| (length * self.scale).round() as u32);
+                    let all = (0, 0, pixels[0], pixels[1]);
+                    let bitmap = image::resize(&file, (pixels[0], pixels[1]), all)
+                        .and_then(|pixels| canvas.create_bitmap(&pixels));
+                    *picture = bitmap.ok();
                 }
-                canvas.stroke(picture, 6.0, theme.control_edge, 1.0);
+                preview.height = height;
+                let snap = |value: f32| (value * self.scale).round() / self.scale;
+                let area = rect(
+                    snap(SHEET.x + (SHEET.width - size[0]) / 2.0),
+                    snap(SHEET.y + ((SHEET.height - size[1]) / 2.0).max(14.0) - scroll),
+                    size[0],
+                    size[1],
+                );
+                let Some(bitmap) = picture else {
+                    canvas.icon(Icon::Image, 40.0, SHEET, theme.icon);
+                    self.finish_preview(canvas, &entry, preview, scroll, clip);
+                    return;
+                };
+                canvas.clip(visible, |canvas| canvas.bitmap(bitmap, area, 5.0));
             }
             Body::Files(files) => {
-                preview.height = FILE_ROW * files.len() as f32 + MARGIN;
-                for (index, (path, exists)) in files.iter().enumerate() {
-                    let y = area.y + FILE_ROW * index as f32 - scroll;
-                    if y < area.y - FILE_ROW || y > area.bottom() {
-                        continue;
+                preview.height = FILE_ROW * files.len() as f32 + 16.0;
+                canvas.clip(visible, |canvas| {
+                    for (index, (path, exists)) in files.iter().enumerate() {
+                        let y = SHEET.y + 8.0 + FILE_ROW * index as f32 - scroll;
+                        if y > SHEET.y - FILE_ROW && y < SHEET.bottom() {
+                            self.draw_file(canvas, path, *exists, y);
+                        }
                     }
-                    self.draw_file(canvas, path, *exists, y);
-                }
+                });
             }
-        });
-        self.draw_scrollbar(canvas, area, scroll, preview.height);
+        }
+        self.finish_preview(canvas, &entry, preview, scroll, clip);
+    }
+
+    /// Size of a picture on the sheet and height of the content.
+    fn picture_size(&self, entry: &Entry) -> ([f32; 2], f32) {
+        let space = (SHEET.width - 28.0, SHEET.height - 28.0);
+        let (width, height) = (
+            entry.width.max(1) as f32 / self.scale,
+            entry.height.max(1) as f32 / self.scale,
+        );
+        let across = (space.0 / width).min(1.0);
+        // Long screenshots stay readable and scroll instead of shrinking to a strip.
+        let factor = if height > 2.2 * width {
+            across.min(MAX_PICTURE / self.scale / height)
+        } else {
+            across.min(space.1 / height)
+        };
+        let size = [width * factor, height * factor].map(|length| length.max(1.0));
+        (size, size[1] + 28.0)
+    }
+
+    /// Everything around the sheet.
+    fn finish_preview(
+        &mut self,
+        canvas: &mut Canvas,
+        entry: &Entry,
+        preview: Preview,
+        scroll: f32,
+        clip: Rect,
+    ) {
+        let theme = self.theme;
+        canvas.stroke(SHEET, RADIUS, theme.outline.fade(0.7), 1.0);
+        let track = rect(
+            SHEET.x,
+            SHEET.y + 8.0,
+            SHEET.width - 1.0,
+            SHEET.height - 14.0,
+        );
+        let height = preview.height * track.height / SHEET.height;
+        self.draw_scrollbar(canvas, track, scroll * track.height / SHEET.height, height);
         self.clip = clip;
 
-        let back = rect(8.0, 10.0, 36.0, 36.0);
-        self.draw_icon_button(canvas, back, '\u{e72b}', Style::Icon, Action::Back);
-        let more = rect(WIDTH - 44.0, 10.0, 36.0, 36.0);
-        self.draw_icon_button(
-            canvas,
-            more,
-            '\u{e712}',
-            Style::Icon,
-            Action::EntryMenu(entry.id),
-        );
-        let paste = rect(WIDTH - 112.0, 12.0, 62.0, 32.0);
-        self.draw_button(canvas, paste, "粘贴", true, Action::Paste(entry.id));
+        let back = rect(HEADER.x - 6.0, HEADER.y, 40.0, 40.0);
+        self.draw_header_button(canvas, back, Icon::Back, "返回", Action::Back);
+        // In the same order and place as in the list.
+        let star = rect(HEADER.right() - 34.0, HEADER.y + 4.0, 32.0, 32.0);
+        self.draw_star(canvas, star, entry.id, entry.favorite);
+        let more = star.offset(-34.0, 0.0);
+        let menu = Action::EntryMenu(entry.id);
+        self.draw_icon_button(canvas, "preview", more, Icon::More, "更多", menu);
         let source = entry.source.and_then(|id| self.sources.get(&id));
         let title = source.map_or_else(|| "预览".to_owned(), |source| source.name.clone());
-        let title_area = rect(52.0, 9.0, WIDTH - 172.0, 20.0);
-        canvas.text(&title, Style::Strong, title_area, Align::Start, theme.text);
-        let details_area = rect(52.0, 29.0, WIDTH - 172.0, 16.0);
+        let mut x = back.right() + 6.0;
+        if let Some(icon) = entry.source.and_then(|id| self.source_icon(canvas, id)) {
+            canvas.bitmap(&icon, rect(x, HEADER.y + 8.0, 24.0, 24.0), 0.0);
+            x += 34.0;
+        }
+        let space = more.x - 6.0 - x;
+        canvas.text(
+            &title,
+            Style::Medium,
+            rect(x, HEADER.y + 1.0, space, 21.0),
+            Align::Start,
+            theme.text,
+        );
+        let time = describe_time(
+            local_time(entry.time),
+            local_time(now_ms()),
+            now_ms() - entry.time,
+        );
+        canvas.text(
+            &time,
+            Style::Caption,
+            rect(x, HEADER.y + 22.0, space, 16.0),
+            Align::Start,
+            theme.tertiary,
+        );
+
+        let paste = rect(WIDTH - 14.0 - 92.0, HEIGHT - 50.0, 92.0, 38.0);
+        let action = Action::Paste(entry.id);
+        self.draw_button(canvas, paste, "粘贴", Button::Primary, action);
+        let other = match entry.kind {
+            Kind::Link => Some(("打开链接", Action::OpenLink(entry.id))),
+            Kind::Files => Some(("打开位置", Action::ShowInFolder(entry.id))),
+            _ if entry.rich => Some(("纯文本粘贴", Action::PastePlain(entry.id))),
+            _ => None,
+        };
+        let mut right = paste.x - 10.0;
+        if let Some((label, action)) = other {
+            let width = canvas.layout(label, Style::LabelMedium, 200.0, 1).width + 32.0;
+            let button = rect(paste.x - 8.0 - width, paste.y, width, paste.height);
+            self.draw_button(canvas, button, label, Button::Plain, action);
+            right = button.x - 10.0;
+        }
+        let details = rect(22.0, paste.y, right - 22.0, paste.height);
         canvas.text(
             &preview.details,
             Style::Caption,
-            details_area,
+            details,
             Align::Start,
             theme.tertiary,
         );
         self.preview = Some(preview);
     }
 
+    fn draw_color(&mut self, canvas: &mut Canvas, color: Color) {
+        let theme = self.theme;
+        let swatch = rect(SHEET.x + 14.0, SHEET.y + 14.0, SHEET.width - 28.0, 220.0);
+        canvas.fill(swatch, 7.0, color);
+        canvas.stroke(swatch, 7.0, theme.outline, 1.0);
+        let [r, g, b] = [color.r, color.g, color.b].map(|value| (value * 255.0).round() as u8);
+        let (hue, saturation, lightness) = hsl(color);
+        let values = [
+            ("HEX", format!("#{r:02X}{g:02X}{b:02X}")),
+            ("RGB", format!("{r}, {g}, {b}")),
+            (
+                "HSL",
+                format!("{hue:.0}°, {saturation:.0}%, {lightness:.0}%"),
+            ),
+        ];
+        for (index, (name, value)) in values.iter().enumerate() {
+            let row = rect(
+                swatch.x + 6.0,
+                swatch.bottom() + 22.0 + 44.0 * index as f32,
+                swatch.width - 12.0,
+                32.0,
+            );
+            canvas.text(name, Style::Label, row, Align::Start, theme.tertiary);
+            canvas.text(value, Style::Medium, row, Align::End, theme.text);
+            if index > 0 {
+                let line = rect(row.x, row.y - 6.0, row.width, 1.0);
+                canvas.fill(line, 0.0, theme.divider);
+            }
+        }
+    }
+
     fn draw_file(&mut self, canvas: &mut Canvas, path: &Path, exists: bool, y: f32) {
         let theme = self.theme;
-        let icon = rect(MARGIN, y + 6.0, 32.0, 32.0);
+        let icon = rect(SHEET.x + 14.0, y + 8.0, 36.0, 36.0);
         let opacity = canvas.opacity;
         canvas.opacity *= if exists { 1.0 } else { 0.45 };
-        match self.file_icon(canvas, path) {
-            Some(bitmap) => canvas.bitmap(&bitmap, icon, 3.0),
-            None => canvas.icon('\u{e8a5}', Style::Icon, icon, theme.tertiary),
-        }
-        let name = path
-            .file_name()
-            .map_or(path.as_os_str(), |name| name)
-            .to_string_lossy();
+        self.draw_file_icon(canvas, path, icon);
+        canvas.opacity = opacity;
         let folder = path
             .parent()
             .map_or(String::new(), |folder| folder.display().to_string());
-        let x = MARGIN + 42.0;
-        let width = WIDTH - x - MARGIN;
-        canvas.text(
-            &name,
-            Style::Body,
-            rect(x, y + 4.0, width, 20.0),
-            Align::Start,
-            theme.text,
-        );
-        let folder = if exists {
-            folder
-        } else {
-            format!("已失效 · {folder}")
-        };
-        canvas.text(
-            &folder,
-            Style::Caption,
-            rect(x, y + 24.0, width, 16.0),
-            Align::Start,
-            theme.tertiary,
-        );
-        canvas.opacity = opacity;
+        let mut x = icon.right() + 12.0;
+        let right = SHEET.right() - 18.0;
+        let color = if exists { theme.text } else { theme.tertiary };
+        let name = rect(x, y + 6.0, right - x, 21.0);
+        canvas.text(&file_name(path), Style::Body, name, Align::Start, color);
+        if !exists {
+            let mark = rect(x, y + 28.0, 100.0, 16.0);
+            x += canvas.text("已失效", Style::Caption, mark, Align::Start, theme.danger) + 9.0;
+        }
+        let line = rect(x, y + 28.0, right - x, 16.0);
+        canvas.text(&folder, Style::Caption, line, Align::Start, theme.tertiary);
     }
+}
+
+/// Hue in degrees, saturation and lightness in percent.
+fn hsl(color: Color) -> (f32, f32, f32) {
+    let (r, g, b) = (color.r, color.g, color.b);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let (lightness, range) = ((max + min) / 2.0, max - min);
+    if range == 0.0 {
+        return (0.0, 0.0, lightness * 100.0);
+    }
+    let hue = if max == r {
+        ((g - b) / range).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / range + 2.0
+    } else {
+        (r - g) / range + 4.0
+    };
+    let saturation = range / (1.0 - (2.0 * lightness - 1.0).abs());
+    (hue * 60.0, saturation * 100.0, lightness * 100.0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_size;
+    use super::*;
+
+    #[test]
+    fn colors_are_described() {
+        let describe = |value| {
+            let (hue, saturation, lightness) = hsl(Color::hex(value));
+            format!("{hue:.0} {saturation:.0} {lightness:.0}")
+        };
+        assert_eq!(describe(0xff0000), "0 100 50");
+        assert_eq!(describe(0x4f6bed), "229 81 62");
+        assert_eq!(describe(0x808080), "0 0 50");
+    }
 
     #[test]
     fn sizes_are_short() {

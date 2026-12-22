@@ -6,17 +6,21 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_HIDE, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, KillTimer, SW_HIDE, SetTimer, ShowWindow,
+};
 
 use super::canvas::{Bitmap, Canvas, Rect, rect};
 use super::field::{Edit, Field, Key};
+use super::list::{AREA, Row};
 use super::loader::{Done, Loaded, Loader, Request};
 use super::motion::{FAST, Motion, SMOOTH};
 use super::options::{Choice, Options};
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
-use super::preview::Preview;
+use super::preview::{Preview, SHEET};
 use super::theme::Theme;
-use super::{Event, HEIGHT, KeyPress, WIDTH, apply_material};
+use super::widgets::{TABS, Tip};
+use super::{Event, HEIGHT, KeyPress, TIMER_TIP, WIDTH, apply_material};
 use crate::arguments::Arguments;
 use crate::clipboard::{self, Content};
 use crate::hint::Hint;
@@ -63,6 +67,8 @@ pub enum Action {
     Delete(i64),
     Undo,
     Show(Filter),
+    GroupsMenu,
+    ClearSearch,
     NewGroup(Option<i64>),
     RenameGroup(i64),
     DeleteGroup(i64),
@@ -119,12 +125,13 @@ pub struct App {
     pub shown: Vec<usize>,
     pub selected: usize,
     pub scroll: f32,
-    /// Top of each shown card, measured as far as needed, plus the end of the last one.
-    pub tops: Vec<f32>,
-    pub chip_scroll: f32,
-    pub chips_width: f32,
+    /// Places of the shown entries, measured as far as needed.
+    pub rows: Vec<Row>,
     /// Counts list changes that should appear with an animation.
     pub entrance: u32,
+    /// Counts lists that have nothing to do with the one before. Within one, entries glide to
+    /// their new places.
+    pub arrangement: u32,
     /// Lowercase full text of long entries, read on the first search.
     full_text: HashMap<i64, String>,
 
@@ -133,8 +140,15 @@ pub struct App {
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
     pub toast: Option<Toast>,
+    /// Text of the last message and whether it could be undone, while it moves out.
+    pub last_toast: Option<(String, bool)>,
+    /// The button below the mouse that has an explanation.
+    pub tip: Option<Tip>,
+    pub tip_visible: bool,
     /// File icons that became a bitmap with the next frame.
     loaded_icons: Vec<(PathBuf, Option<Pixels>)>,
+    /// The same for pictures in the list.
+    pub loaded_pictures: Vec<(i64, Pixels)>,
     /// The selection moved with the keyboard and has to be scrolled into view.
     pub reveal_selection: bool,
     /// Entries that disappear for good when the undo message does.
@@ -142,7 +156,7 @@ pub struct App {
 
     pub source_icons: HashMap<i64, Option<Bitmap>>,
     pub file_icons: HashMap<PathBuf, Option<Bitmap>>,
-    pub thumbnails: HashMap<i64, Option<Bitmap>>,
+    pub pictures: HashMap<i64, Option<super::canvas::Bitmap>>,
     pub missing: HashMap<i64, bool>,
     pub requested: HashSet<i64>,
 
@@ -198,22 +212,25 @@ impl App {
             shown: Vec::new(),
             selected: 0,
             scroll: 0.0,
-            tops: Vec::new(),
-            chip_scroll: 0.0,
-            chips_width: 0.0,
+            rows: Vec::new(),
             entrance: 0,
+            arrangement: 0,
             full_text: HashMap::new(),
             preview: None,
             options: Options::new(&settings),
             menu: None,
             dialog: None,
             toast: None,
+            last_toast: None,
+            tip: None,
+            tip_visible: false,
             loaded_icons: Vec::new(),
+            loaded_pictures: Vec::new(),
             reveal_selection: false,
             deleted: Vec::new(),
             source_icons: HashMap::new(),
             file_icons: HashMap::new(),
-            thumbnails: HashMap::new(),
+            pictures: HashMap::new(),
             missing: HashMap::new(),
             requested: HashSet::new(),
             mouse: None,
@@ -246,7 +263,7 @@ impl App {
         self.sources = self.store.sources()?;
         self.groups = self.store.groups()?;
         self.usage = self.store.usage()?;
-        self.thumbnails
+        self.pictures
             .retain(|id, _| self.entries.iter().any(|entry| entry.id == *id));
         self.update_shown();
         self.selected = selected
@@ -311,7 +328,7 @@ impl App {
             .filter(|index| matches(&self.entries[*index]))
             .collect();
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
-        self.tops.clear();
+        self.rows.clear();
     }
 
     fn read_long_texts(&mut self) {
@@ -335,6 +352,7 @@ impl App {
         self.selected = 0;
         self.scroll = 0.0;
         self.entrance += 1;
+        self.arrangement += 1;
         self.update_shown();
     }
 
@@ -406,8 +424,29 @@ impl App {
         self.text_layouts.clear();
         self.caret = None;
         self.clip = rect(0.0, 0.0, WIDTH, HEIGHT);
-        let background = self.theme.background;
-        canvas.frame(background, |canvas| self.draw_content(canvas))
+        let tip = self.tip.take();
+        canvas.set_inks(&self.theme);
+        canvas.frame(self.theme.backdrop, |canvas| self.draw_content(canvas))?;
+        self.schedule_tip(tip);
+        Ok(())
+    }
+
+    /// Tips wait for the mouse to rest, but the next one follows at once.
+    fn schedule_tip(&mut self, before: Option<Tip>) {
+        if self.tip == before {
+            return;
+        }
+        let window = Some(self.window);
+        unsafe {
+            if self.tip.is_none() {
+                let _ = KillTimer(window, TIMER_TIP);
+                self.dirty |= std::mem::take(&mut self.tip_visible);
+            } else if self.tip_visible {
+                self.dirty = true;
+            } else {
+                SetTimer(window, TIMER_TIP, 500, None);
+            }
+        }
     }
 
     fn draw_content(&mut self, canvas: &mut Canvas) {
@@ -428,13 +467,13 @@ impl App {
         if page < 0.995 {
             self.interactive = self.view == View::List && !covered;
             canvas.set_offset(-28.0 * page, rise);
-            canvas.opacity = open * (1.0 - page).powi(2);
+            canvas.opacity = open * (1.0 - page).powi(4);
             self.draw_list(canvas);
         }
         if page > 0.005 {
             self.interactive = self.view != View::List && !covered;
             canvas.set_offset(44.0 * (1.0 - page), rise);
-            canvas.opacity = open * page;
+            canvas.opacity = open * ((page - 0.2) / 0.8).max(0.0);
             match self.page {
                 View::Preview => self.draw_preview(canvas),
                 View::Settings => self.draw_options(canvas),
@@ -446,6 +485,9 @@ impl App {
         canvas.opacity = open;
         self.interactive = true;
         self.draw_toast(canvas);
+        self.interactive = !covered;
+        self.draw_tip(canvas);
+        self.interactive = true;
         self.draw_menu(canvas);
         self.draw_dialog(canvas);
     }
@@ -535,6 +577,12 @@ impl App {
                     self.delete_for_good();
                 }
             }
+            Event::TipDue => {
+                unsafe {
+                    let _ = KillTimer(Some(self.window), TIMER_TIP);
+                }
+                self.tip_visible = self.tip.is_some();
+            }
             Event::Close => self.close(),
         }
     }
@@ -582,6 +630,7 @@ impl App {
 
     fn mouse_down(&mut self, x: f32, y: f32) {
         self.mouse = Some((x, y));
+        self.tip_visible = false;
         let action = self.action_at(x, y);
         if self.options.recording.is_some()
             && !matches!(action, Some(Action::Option(Choice::Record(_))))
@@ -642,9 +691,7 @@ impl App {
             Some(Action::Paste(id) | Action::EntryMenu(id) | Action::ToggleFavorite(id)) => {
                 self.open_entry_menu(id, (x, y));
             }
-            Some(Action::Show(Filter::Group(group))) => {
-                self.menu = Some(Menu::new((x, y), None, self.group_menu(group)));
-            }
+            Some(Action::GroupsMenu) => self.open_groups_menu(),
             _ => {}
         }
     }
@@ -657,12 +704,7 @@ impl App {
         if self.dialog.is_some() {
             return;
         }
-        let over_chips = self.mouse.is_some_and(|(_, y)| (52.0..92.0).contains(&y));
-        if self.view == View::List && over_chips {
-            self.chip_scroll -= notches * 80.0;
-        } else {
-            self.set_scroll(self.current_scroll() - notches * 96.0);
-        }
+        self.set_scroll(self.current_scroll() - notches * 96.0);
     }
 
     fn current_scroll(&self) -> f32 {
@@ -685,9 +727,9 @@ impl App {
     /// Content pixels per pixel the scrollbar moves.
     fn scroll_ratio(&self) -> f32 {
         let (content, visible) = match (self.view, &self.preview) {
-            (View::Preview, Some(preview)) => (preview.height, HEIGHT - 56.0),
-            (View::Settings, _) => (self.options.height, HEIGHT - 48.0),
-            _ => (self.estimated_height(), super::list::AREA.height),
+            (View::Preview, Some(preview)) => (preview.height, SHEET.height),
+            (View::Settings, _) => (self.options.height, AREA.height),
+            _ => (self.estimated_height(), AREA.height),
         };
         (content / visible.max(1.0)).max(1.0)
     }
@@ -726,6 +768,7 @@ impl App {
         if edit == Edit::Changed && focus == Focus::Search {
             self.selected = 0;
             self.scroll = 0.0;
+            self.arrangement += 1;
             self.update_shown();
         }
     }
@@ -799,6 +842,10 @@ impl App {
                 self.set_scroll(scroll);
                 true
             }
+            (View::Settings, VK_LEFT | VK_RIGHT) if self.focus.is_none() => {
+                self.turn_page(key == VK_RIGHT);
+                true
+            }
             (View::Settings, VK_RETURN | VK_TAB) => {
                 self.set_focus(None);
                 true
@@ -849,6 +896,9 @@ impl App {
                     self.perform(Action::Delete(id));
                 }
             }
+            VK_Z if control => self.perform(Action::Undo),
+            VK_APPS => self.open_menu_with_keyboard(),
+            VK_F10 if shift => self.open_menu_with_keyboard(),
             VK_LEFT | VK_RIGHT if self.search.is_empty() && !composing => {
                 let filters = self.filters();
                 let current = filters
@@ -955,7 +1005,7 @@ impl App {
                 self.report(result);
             }
             Action::EntryMenu(id) => {
-                let at = self.mouse.unwrap_or((WIDTH - 40.0, 120.0));
+                let at = self.mouse.unwrap_or((WIDTH - 40.0, AREA.y));
                 self.open_entry_menu(id, at);
             }
             Action::Delete(id) => {
@@ -977,6 +1027,11 @@ impl App {
                 self.update_shown();
             }
             Action::Show(filter) => self.show_filter(filter),
+            Action::GroupsMenu => self.open_groups_menu(),
+            Action::ClearSearch => {
+                self.search = Field::default();
+                self.show_filter(self.filter);
+            }
             Action::NewGroup(entry) => {
                 self.open_dialog(Dialog::with_field(
                     DialogKind::NewGroup(entry),
@@ -993,14 +1048,11 @@ impl App {
                 ));
             }
             Action::DeleteGroup(group) => {
-                let message = "里面的条目会留在历史里，之后可能被自动清理。";
+                let message = "里面的条目会留在历史里，\n之后可能被自动清理。";
                 let title = format!("删除分组“{}”？", self.group_name(group));
-                self.open_dialog(Dialog::confirm(
-                    DialogKind::DeleteGroup(group),
-                    &title,
-                    message,
-                    "删除",
-                ));
+                let kind = DialogKind::DeleteGroup(group);
+                let dialog = Dialog::confirm(kind, &title, message, "删除");
+                self.open_dialog(dialog.danger());
             }
             Action::ToggleMember(group, id) => {
                 let member = self
@@ -1105,69 +1157,95 @@ impl App {
         self.menu = Some(Menu::new(at, Some(id), self.entry_menu(id)));
     }
 
+    fn open_menu_with_keyboard(&mut self) {
+        let Some(id) = self.selected_entry().map(|entry| entry.id) else {
+            return;
+        };
+        let y = self
+            .rows
+            .get(self.selected)
+            .map_or(AREA.y, |row| AREA.y + row.top - self.scroll + 30.0);
+        self.open_entry_menu(id, (120.0, y));
+    }
+
     fn entry_menu(&self, id: i64) -> Vec<MenuItem> {
         let Some(entry) = self.entry(id) else {
             return Vec::new();
         };
-        let mut items = vec![MenuItem::new('\u{e77f}', "粘贴", Action::Paste(id)).hint("Enter")];
+        let mut items = vec![MenuItem::new("粘贴", Action::Paste(id)).hint("Enter")];
         if entry.rich || entry.kind == Kind::Files {
             let label = if entry.rich {
                 "粘贴为纯文本"
             } else {
                 "粘贴路径"
             };
-            items
-                .push(MenuItem::new('\u{e8d2}', label, Action::PastePlain(id)).hint("Shift+Enter"));
+            items.push(MenuItem::new(label, Action::PastePlain(id)).hint("Shift+Enter"));
         }
         if self.view == View::List {
-            items.push(MenuItem::new('\u{e890}', "预览", Action::OpenPreview(id)).hint("Tab"));
+            items.push(MenuItem::new("预览", Action::OpenPreview(id)).hint("Tab"));
         }
         match entry.kind {
-            Kind::Link => items.push(MenuItem::new('\u{e8a7}', "打开链接", Action::OpenLink(id))),
+            Kind::Link => {
+                items.push(MenuItem::new("打开链接", Action::OpenLink(id)));
+            }
             Kind::Files => {
-                items.push(MenuItem::new(
-                    '\u{e8b7}',
-                    "打开所在位置",
-                    Action::ShowInFolder(id),
-                ));
+                let action = Action::ShowInFolder(id);
+                items.push(MenuItem::new("打开所在位置", action));
             }
             _ => {}
         }
-        let (icon, label) = if entry.favorite {
-            ('\u{e735}', "取消收藏")
+        let label = if entry.favorite {
+            "取消收藏"
         } else {
-            ('\u{e734}', "收藏")
+            "收藏"
         };
-        items.push(MenuItem::new(icon, label, Action::ToggleFavorite(id)).hint("Ctrl+D"));
+        items.push(MenuItem::new(label, Action::ToggleFavorite(id)).hint("Ctrl+D"));
         items.push(MenuItem::separator());
+        if !self.groups.is_empty() {
+            items.push(MenuItem::title("加入分组"));
+        }
         for group in &self.groups {
             let member = entry.groups.contains(&group.id);
-            let icon = if member { '\u{e73e}' } else { ' ' };
-            items.push(MenuItem::new(
-                icon,
-                &group.name,
-                Action::ToggleMember(group.id, id),
-            ));
+            let action = Action::ToggleMember(group.id, id);
+            items.push(MenuItem::new(&group.name, action).checked(member));
         }
-        items.push(MenuItem::new(
-            '\u{e710}',
-            "加入新分组…",
-            Action::NewGroup(Some(id)),
-        ));
+        let action = Action::NewGroup(Some(id));
+        items.push(MenuItem::new("加入新分组…", action));
         items.push(MenuItem::separator());
         items.push(
-            MenuItem::new('\u{e74d}', "删除", Action::Delete(id))
+            MenuItem::new("删除", Action::Delete(id))
                 .hint("Delete")
                 .danger(),
         );
         items
     }
 
-    fn group_menu(&self, group: i64) -> Vec<MenuItem> {
-        vec![
-            MenuItem::new('\u{e8ac}', "重命名…", Action::RenameGroup(group)),
-            MenuItem::new('\u{e74d}', "删除分组…", Action::DeleteGroup(group)).danger(),
-        ]
+    /// All groups, and what can be done with the one that is shown.
+    fn open_groups_menu(&mut self) {
+        let mut items = Vec::new();
+        for group in &self.groups {
+            let chosen = self.filter == Filter::Group(group.id);
+            let count = self
+                .entries
+                .iter()
+                .filter(|entry| entry.groups.contains(&group.id))
+                .count();
+            let action = Action::Show(Filter::Group(group.id));
+            let item = MenuItem::new(&group.name, action).checked(chosen);
+            items.push(item.hint(count.to_string()));
+        }
+        if !items.is_empty() {
+            items.push(MenuItem::separator());
+        }
+        items.push(MenuItem::new("新建分组…", Action::NewGroup(None)));
+        if let Filter::Group(group) = self.filter {
+            let rename = Action::RenameGroup(group);
+            items.push(MenuItem::new("重命名当前分组…", rename));
+            let delete = Action::DeleteGroup(group);
+            items.push(MenuItem::new("删除当前分组…", delete).danger());
+        }
+        let at = (WIDTH, TABS.bottom() + 6.0);
+        self.menu = Some(Menu::new(at, None, items));
     }
 
     pub fn open_dialog(&mut self, dialog: Dialog) {
@@ -1232,6 +1310,10 @@ impl App {
                 Loaded::FileIcon(path, pixels) => {
                     self.loaded_icons.push((path, pixels));
                 }
+                Loaded::Picture(id, pixels) => {
+                    self.loaded_pictures
+                        .extend(pixels.map(|pixels| (id, pixels)));
+                }
                 Loaded::MissingFiles(id, missing) => {
                     self.missing.insert(id, missing);
                 }
@@ -1273,21 +1355,6 @@ impl App {
         self.loader.request(Request::FileIcon(path.to_owned()));
         self.file_icons.insert(path.to_owned(), None);
         None
-    }
-
-    pub fn thumbnail(&mut self, canvas: &Canvas, id: i64) -> Option<Bitmap> {
-        if let Some(bitmap) = self.thumbnails.get(&id) {
-            return bitmap.clone();
-        }
-        let bitmap = self
-            .store
-            .payload(id, Format::Thumbnail)
-            .ok()
-            .flatten()
-            .and_then(|file| image::decode_premultiplied(&file).ok())
-            .and_then(|pixels| canvas.create_bitmap(&pixels).ok());
-        self.thumbnails.insert(id, bitmap.clone());
-        bitmap
     }
 
     pub fn files_missing(&mut self, entry: &Entry) -> bool {
