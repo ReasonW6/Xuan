@@ -17,7 +17,7 @@ pub const MINIMUM: PanelSize = PanelSize {
     height: 400,
 };
 /// How close to an edge the mouse has to be to drag it.
-const BORDER: f32 = 5.0;
+pub const BORDER: f32 = 4.0;
 /// The same along the edges near a corner, which moves both.
 const CORNER: f32 = 14.0;
 
@@ -89,6 +89,24 @@ pub struct WindowDrag {
     /// Mouse and window on the screen when the drag began.
     from: POINT,
     area: RECT,
+    /// Size of the panel at that time.
+    before: Frame,
+}
+
+/// The size to remember. A side that was not changed may be shorter than the remembered one only
+/// because the screen is too small for it.
+fn changed_size(stored: PanelSize, before: Frame, after: Frame) -> PanelSize {
+    let side = |stored: i32, before: f32, after: f32| {
+        if before.round() == after.round() {
+            stored
+        } else {
+            after.round() as i32
+        }
+    };
+    PanelSize {
+        width: side(stored.width, before.width, after.width),
+        height: side(stored.height, before.height, after.height),
+    }
 }
 
 fn dragged(area: RECT, edges: (i32, i32), (dx, dy): (i32, i32), minimum: (i32, i32)) -> RECT {
@@ -169,6 +187,7 @@ impl App {
             edges,
             from: mouse_on_screen(),
             area: self.window_area(),
+            before: self.frame,
         }))
     }
 
@@ -185,19 +204,21 @@ impl App {
     pub fn finish_drag(&mut self) {
         match self.drag.take() {
             Some(Drag::Tint) => self.save_settings(),
-            Some(Drag::Window(drag)) if drag.edges != (0, 0) => self.keep_size(),
+            Some(Drag::Window(drag)) if drag.edges != (0, 0) => {
+                self.keep_size(changed_size(
+                    self.settings.panel_size,
+                    drag.before,
+                    self.frame,
+                ));
+            }
             _ => {}
         }
     }
 
-    /// The next panel gets the size of this one.
-    fn keep_size(&mut self) {
+    /// The next panel gets this size.
+    fn keep_size(&mut self, size: PanelSize) {
         // Pictures were stretched until now.
         self.pictures.clear();
-        let size = PanelSize {
-            width: self.frame.width.round() as i32,
-            height: self.frame.height.round() as i32,
-        };
         if size != self.settings.panel_size {
             self.settings.panel_size = size;
             self.save_settings();
@@ -216,14 +237,17 @@ impl App {
             right: left + width,
             bottom: top + height,
         });
-        self.keep_size();
+        self.keep_size(PanelSize::default());
     }
 
     /// The panel is on a screen with another scale now, for which Windows suggests `area`.
     pub fn rescale(&mut self, scale: f32, area: RECT) {
         self.scale = scale;
         self.pictures.clear();
+        // Pictures are as large as their pixels, so their rows change even if the panel does not.
+        self.anchor_scroll();
         self.place_window(area);
+        self.resized = true;
         if let Some(Drag::Window(drag)) = &mut self.drag {
             (drag.from, drag.area) = (mouse_on_screen(), area);
         }
@@ -306,6 +330,22 @@ mod tests {
         // Buttons near a corner are not part of it.
         assert_eq!(FRAME.edges_at((10.0, 10.0)), (0, 0));
         assert_eq!(FRAME.edges_at((190.0, 280.0)), (0, 0));
+    }
+
+    #[test]
+    fn only_changed_sides_are_remembered() {
+        let stored = PanelSize {
+            width: 520,
+            height: 1200,
+        };
+        let frame = |width, height| Frame { width, height };
+        let size = |after| {
+            let size = changed_size(stored, frame(520.0, 1024.0), after);
+            (size.width, size.height)
+        };
+        assert_eq!(size(frame(520.0, 1024.0)), (520, 1200));
+        assert_eq!(size(frame(600.0, 1024.0)), (600, 1200));
+        assert_eq!(size(frame(520.0, 800.0)), (520, 800));
     }
 
     #[test]

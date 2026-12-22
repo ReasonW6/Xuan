@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
 
 use crate::clipboard::{self, Content};
 use crate::hint::Hint;
@@ -15,7 +15,7 @@ use crate::paste;
 use crate::round::Round;
 use crate::settings::{Home, Settings};
 use crate::store::Store;
-use crate::system::{HINT, PANEL_CLASS, REFRESH};
+use crate::system::{HINT, refresh_panel};
 use crate::win::{self, Lock, Result, now_ms};
 
 /// How long the target gets to fetch a pasted entry before the last copy returns to the clipboard.
@@ -152,11 +152,7 @@ impl Worker {
         if let Some(id) = store.add(&entry, source, now, self.settings.limit())? {
             self.round.copied(id, now);
         }
-        unsafe {
-            if let Ok(panel) = FindWindowW(PANEL_CLASS, None) {
-                let _ = PostMessageW(Some(panel), REFRESH, WPARAM(0), LPARAM(0));
-            }
-        }
+        refresh_panel();
         Ok(())
     }
 

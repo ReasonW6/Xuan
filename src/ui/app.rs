@@ -116,6 +116,8 @@ pub struct App {
     pub resized: bool,
     pub store: Store,
     pub settings: Settings,
+    /// The settings as this process last read or wrote them.
+    pub stored: Settings,
     pub theme: Theme,
     pub motion: Motion,
     pub loader: Loader,
@@ -266,6 +268,7 @@ impl App {
             closing: false,
             finished: false,
             store,
+            stored: settings.clone(),
             settings,
         };
         app.load()?;
@@ -581,6 +584,11 @@ impl App {
                 }
             }
             Event::Refresh => {
+                // Recording can be paused in the tray as well.
+                if let Ok(settings) = Settings::load(&self.store) {
+                    self.settings.paused = settings.paused;
+                    self.stored.paused = settings.paused;
+                }
                 let result = self.load();
                 self.report(result);
             }

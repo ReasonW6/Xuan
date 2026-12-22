@@ -114,9 +114,22 @@ impl Settings {
         Ok(settings)
     }
 
-    pub fn save(&self, store: &Store) -> Result<()> {
-        self.clone()
-            .each_field(|name, field| store.set_setting(name, &field.format()))
+    /// Stores what differs from `before`. The panel and the background process both change
+    /// settings, and neither may undo what the other one did meanwhile.
+    pub fn save_changes(&self, before: &Self, store: &Store) -> Result<()> {
+        let mut known = Vec::new();
+        before.clone().each_field(|_, field| {
+            known.push(field.format());
+            Ok(())
+        })?;
+        let mut known = known.into_iter();
+        self.clone().each_field(|name, field| {
+            let text = field.format();
+            if known.next().as_ref() == Some(&text) {
+                return Ok(());
+            }
+            store.set_setting(name, &text)
+        })
     }
 
     pub fn limit(&self) -> Limit {
@@ -364,11 +377,34 @@ mod tests {
             take_win_v: true,
             ..Default::default()
         };
-        changed.save(&store).unwrap();
+        changed.save_changes(&Settings::default(), &store).unwrap();
         let loaded = Settings::load(&store).unwrap();
         assert_eq!(loaded, changed);
         assert!(loaded.excludes(Path::new("c:\\A B\\ONE.EXE")));
         assert!(!loaded.excludes(Path::new("c:\\one.exe")));
+    }
+
+    #[test]
+    fn saving_keeps_what_others_changed() {
+        let store = Store::open(&test_dir("settings-shared")).unwrap();
+        let known = Settings::default();
+        let paused = Settings {
+            paused: true,
+            ..known.clone()
+        };
+        paused.save_changes(&known, &store).unwrap();
+        // Still believes that nothing is paused.
+        let resized = Settings {
+            panel_size: PanelSize {
+                width: 500,
+                height: 600,
+            },
+            ..known.clone()
+        };
+        resized.save_changes(&known, &store).unwrap();
+        let loaded = Settings::load(&store).unwrap();
+        assert!(loaded.paused);
+        assert_eq!(loaded.panel_size, resized.panel_size);
     }
 
     #[test]

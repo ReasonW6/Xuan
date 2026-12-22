@@ -566,8 +566,14 @@ impl App {
 
     // ---- changes ----
 
+    fn store_settings(&mut self) -> Result<()> {
+        self.settings.save_changes(&self.stored, &self.store)?;
+        self.stored = self.settings.clone();
+        Ok(())
+    }
+
     pub fn save_settings(&mut self) {
-        if let Err(error) = self.settings.save(&self.store) {
+        if let Err(error) = self.store_settings() {
             return self.notify(format!("无法保存设置：{error}"));
         }
         system::reload_daemon();
@@ -772,7 +778,7 @@ impl App {
             return;
         }
         let old = std::mem::replace(target, shortcut);
-        let saved = self.settings.save(&self.store).is_ok();
+        let saved = self.store_settings().is_ok();
         // The background process tells whether Windows accepted the shortcut.
         if saved && system::reload_daemon().is_none_or(|working| working & bit != 0) {
             return;
@@ -852,6 +858,7 @@ impl App {
         if let Err(error) = result {
             // The stored settings are still those from before.
             if let Ok(settings) = Settings::load(&self.store) {
+                self.stored = settings.clone();
                 self.settings = settings;
             }
             return self.notify(format!("没有更改：{error}"));

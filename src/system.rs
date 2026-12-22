@@ -37,8 +37,17 @@ pub const HINT: u32 = WM_APP + 5;
 
 pub const DAEMON_CLASS: PCWSTR = w!("XuanDaemon");
 pub const PANEL_CLASS: PCWSTR = w!("XuanPanel");
-/// Tells the panel that the history changed.
+/// Tells the panel that the history or the pause changed.
 pub const REFRESH: u32 = WM_APP + 1;
+
+/// Lets an open panel show what changed.
+pub fn refresh_panel() {
+    unsafe {
+        if let Ok(panel) = FindWindowW(PANEL_CLASS, None) {
+            let _ = PostMessageW(Some(panel), REFRESH, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 pub fn daemon_window() -> Option<HWND> {
     unsafe { FindWindowW(DAEMON_CLASS, None).ok() }

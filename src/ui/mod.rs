@@ -82,7 +82,7 @@ pub enum Event {
     Committed(String),
     /// The panel lost the focus.
     Deactivated,
-    /// The history changed in the background process.
+    /// The history or the pause changed in the background process.
     Refresh,
     Loaded,
     ThemeChanged,

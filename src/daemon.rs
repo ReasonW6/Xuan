@@ -304,8 +304,10 @@ impl Daemon {
 
     fn toggle_pause(&mut self) -> Result<()> {
         let store = Store::open(&self.arguments.home().data())?;
+        let before = self.settings.clone();
         self.settings.paused = !self.settings.paused;
-        self.settings.save(&store)?;
+        self.settings.save_changes(&before, &store)?;
+        refresh_panel();
         self.recorder.send(Job::Settings(self.settings.clone()));
         self.update_tray(NIM_MODIFY);
         Ok(())
