@@ -1,0 +1,519 @@
+//! The panel process: its window, messages and frame loop.
+
+mod app;
+mod canvas;
+mod field;
+mod html;
+mod list;
+mod loader;
+mod motion;
+mod options;
+mod overlay;
+mod preview;
+mod theme;
+mod widgets;
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
+    ValidateRect,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::Ime::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::TextServices::{CLSID_TF_ThreadMgr, ITfThreadMgr};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
+
+use crate::arguments::Arguments;
+use crate::settings::{Material, Settings};
+use crate::store::Store;
+use crate::system::{PANEL_CLASS, REFRESH};
+use crate::win::{Lock, Result, initialize_com};
+use crate::{paste, recorder};
+use app::App;
+use canvas::Canvas;
+
+pub const WIDTH: f32 = 380.0;
+pub const HEIGHT: f32 = 560.0;
+
+/// Posted by the loader when something it was asked for is ready.
+pub const LOADED: u32 = WM_APP + 2;
+const TIMER_CARET: usize = 1;
+const CARET_BLINK: u32 = 530;
+
+/// A pressed key with the state of the others at that moment. By the time the event is handled,
+/// they may have been released.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyPress {
+    pub key: VIRTUAL_KEY,
+    /// Held down and repeating.
+    pub repeated: bool,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    MouseMove(f32, f32),
+    MouseLeave,
+    MouseDown(f32, f32),
+    MouseUp(f32, f32),
+    RightClick(f32, f32),
+    Wheel(f32),
+    Key(KeyPress),
+    KeyUp,
+    Character(u16),
+    Composition(String),
+    Committed(String),
+    /// The panel lost the focus.
+    Deactivated,
+    /// The history changed in the background process.
+    Refresh,
+    Loaded,
+    ThemeChanged,
+    CaretBlink,
+    Close,
+}
+
+thread_local! {
+    /// Messages are only collected while Windows calls back and handled afterwards, so handling
+    /// one can safely cause others.
+    static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static SCALE: Cell<f32> = const { Cell::new(1.0) };
+    static TEXT_CURSOR: Cell<bool> = const { Cell::new(false) };
+    /// Lets the user move the window by its title, for the settings.
+    static MOVABLE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn run(arguments: Arguments) -> Result<()> {
+    initialize_com();
+    // The slow parts of the start do not depend on each other.
+    std::thread::spawn(Canvas::load_fonts);
+    std::thread::spawn(load_input_method);
+    let data = arguments.home().data();
+    let store = std::thread::spawn(move || {
+        let _lock = Lock::acquire(recorder::STORE_LOCK)?;
+        Store::open(&data)
+    });
+    let device = Canvas::create_device()?;
+    arguments.trace("device ready");
+    let store = store.join().map_err(|_| "无法打开历史")??;
+    let settings = Settings::load(&store)?;
+    arguments.trace("history open");
+
+    let centered = arguments.settings || !settings.welcomed;
+    let (area, scale) = placement(&arguments, centered);
+    SCALE.set(scale);
+    let window = create_window(area)?;
+    apply_material(window, &settings, theme::Theme::new(&settings).dark);
+    let size = (
+        (area.right - area.left) as u32,
+        (area.bottom - area.top) as u32,
+    );
+    let mut canvas = Canvas::new(device, window, size, scale)?;
+    arguments.trace("canvas ready");
+    let mut app = App::new(arguments, window, scale, store, settings)?;
+    app.draw(&mut canvas)?;
+    app.arguments.trace("first frame drawn");
+
+    unsafe {
+        // Taking the focus loads the input method, so the panel appears before that.
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        let _ = DwmFlush();
+        app.arguments.trace("first frame visible");
+        let _ = SetForegroundWindow(window);
+        let _ = SetFocus(Some(window));
+        app.arguments.trace("accepts input");
+        SetTimer(Some(window), TIMER_CARET, CARET_BLINK, None);
+        // Activation messages from showing the window say nothing about the user.
+        EVENTS
+            .with_borrow_mut(|events| events.retain(|event| !matches!(event, Event::Deactivated)));
+
+        let mut message = MSG::default();
+        loop {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                if message.message == WM_QUIT {
+                    return Ok(());
+                }
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            while let Some(event) = EVENTS.with_borrow_mut(VecDeque::pop_front) {
+                app.handle(event);
+            }
+            if app.is_finished() {
+                app.finish();
+                return Ok(());
+            }
+            if app.needs_frame() {
+                app.draw(&mut canvas)?;
+                TEXT_CURSOR.set(app.over_text());
+                MOVABLE.set(app.is_movable());
+                place_input_method(window, app.caret_area(), scale);
+                let _ = DwmFlush();
+            } else {
+                let _ = WaitMessage();
+            }
+        }
+    }
+}
+
+/// Loads the input method of the user into the process. Otherwise that happens when the panel
+/// takes the focus, and holds up its first frames.
+fn load_input_method() {
+    initialize_com();
+    unsafe {
+        let manager: windows::core::Result<ITfThreadMgr> =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER);
+        if let Ok(manager) = manager
+            && manager.Activate().is_ok()
+        {
+            let _ = manager.Deactivate();
+        }
+    }
+}
+
+fn create_window(area: RECT) -> Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance.into(),
+            lpszClassName: PANEL_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            PANEL_CLASS,
+            w!("Xuan"),
+            WS_POPUP | WS_CAPTION | WS_THICKFRAME,
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        // Creation computes the frame before WM_NCCALCSIZE can remove it; ask for a second pass.
+        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        SetWindowPos(window, None, 0, 0, 0, 0, flags)?;
+        for message in [REFRESH, WM_CLOSE] {
+            let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
+        }
+        Ok(window)
+    }
+}
+
+pub fn apply_material(window: HWND, settings: &Settings, dark: bool) {
+    let dark = i32::from(dark);
+    let backdrop = match settings.material {
+        Material::Mica => DWMSBT_MAINWINDOW,
+        Material::MicaAlt => DWMSBT_TABBEDWINDOW,
+        Material::Acrylic => DWMSBT_TRANSIENTWINDOW,
+    };
+    let corner = DWMWCP_ROUND;
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    unsafe {
+        let set = |attribute, value: *const i32| {
+            let _ = DwmSetWindowAttribute(window, attribute, value.cast(), 4);
+        };
+        set(DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
+        set(DWMWA_SYSTEMBACKDROP_TYPE, &backdrop.0);
+        set(DWMWA_WINDOW_CORNER_PREFERENCE, &corner.0);
+        let _ = DwmExtendFrameIntoClientArea(window, &margins);
+    }
+}
+
+/// Screen area for the panel: at the caret, at the mouse, or in the middle of the screen.
+fn placement(arguments: &Arguments, centered: bool) -> (RECT, f32) {
+    unsafe {
+        let mut mouse = POINT::default();
+        let _ = GetCursorPos(&mut mouse);
+        let caret = (!arguments.at_cursor && !centered)
+            .then(|| paste::accessible_caret(arguments.target()))
+            .flatten();
+        let anchor = caret.unwrap_or(RECT {
+            left: mouse.x,
+            top: mouse.y,
+            right: mouse.x,
+            bottom: mouse.y,
+        });
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: anchor.left,
+                y: anchor.bottom,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let (mut dpi, mut dpi_y) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+        let scale = dpi as f32 / 96.0;
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let size = (
+            (WIDTH * scale).round() as i32,
+            (HEIGHT * scale).round() as i32,
+        );
+        (
+            place(anchor, info.rcWork, size, (8.0 * scale) as i32, centered),
+            scale,
+        )
+    }
+}
+
+/// Below the anchor if there is room, otherwise above it, and always inside the work area.
+fn place(anchor: RECT, work: RECT, (width, height): (i32, i32), gap: i32, centered: bool) -> RECT {
+    let (left, top) = if centered {
+        (
+            (work.left + work.right - width) / 2,
+            (work.top + work.bottom - height) / 2,
+        )
+    } else {
+        let below = anchor.bottom + gap;
+        let above = anchor.top - gap - height;
+        let fits_below = below + height + gap <= work.bottom;
+        (
+            anchor.left,
+            if fits_below || above < work.top + gap {
+                below
+            } else {
+                above
+            },
+        )
+    };
+    let left = left.min(work.right - width - gap).max(work.left + gap);
+    let top = top.min(work.bottom - height - gap).max(work.top + gap);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// Keeps the candidate list of the input method next to the caret.
+fn place_input_method(window: HWND, caret: Option<canvas::Rect>, scale: f32) {
+    let Some(caret) = caret else { return };
+    let point = |x: f32, y: f32| POINT {
+        x: (x * scale) as i32,
+        y: (y * scale) as i32,
+    };
+    unsafe {
+        let context = ImmGetContext(window);
+        if context.is_invalid() {
+            return;
+        }
+        let top = point(caret.x, caret.y);
+        let bottom = point(caret.right(), caret.bottom());
+        let area = RECT {
+            left: top.x,
+            top: top.y,
+            right: bottom.x + 1,
+            bottom: bottom.y,
+        };
+        let candidates = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_EXCLUDE,
+            ptCurrentPos: POINT {
+                x: top.x,
+                y: bottom.y,
+            },
+            rcArea: area,
+        };
+        let composition = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: top,
+            rcArea: area,
+        };
+        let _ = ImmSetCandidateWindow(context, &candidates);
+        let _ = ImmSetCompositionWindow(context, &composition);
+        let _ = ImmReleaseContext(window, context);
+    }
+}
+
+fn composition_text(window: HWND, kind: IME_COMPOSITION_STRING) -> String {
+    unsafe {
+        let context = ImmGetContext(window);
+        let length = ImmGetCompositionStringW(context, kind, None, 0).max(0);
+        let mut units = vec![0u16; length as usize / 2];
+        ImmGetCompositionStringW(
+            context,
+            kind,
+            Some(units.as_mut_ptr().cast()),
+            length as u32,
+        );
+        let _ = ImmReleaseContext(window, context);
+        String::from_utf16_lossy(&units)
+    }
+}
+
+fn push(event: Event) -> LRESULT {
+    EVENTS.with_borrow_mut(|events| events.push_back(event));
+    LRESULT(0)
+}
+
+extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let x = (lparam.0 & 0xffff) as i16 as f32 / SCALE.get();
+    let y = (lparam.0 >> 16 & 0xffff) as i16 as f32 / SCALE.get();
+    unsafe {
+        match message {
+            // Keep the native frame for shadow and corners, but let the content cover it.
+            WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
+            WM_NCHITTEST => {
+                let mut point = POINT {
+                    x: (lparam.0 & 0xffff) as i16 as i32,
+                    y: (lparam.0 >> 16) as i16 as i32,
+                };
+                let _ = ScreenToClient(window, &mut point);
+                let (x, y) = (point.x as f32 / SCALE.get(), point.y as f32 / SCALE.get());
+                let title = MOVABLE.get() && y < 48.0 && x > 52.0;
+                LRESULT(if title { HTCAPTION } else { HTCLIENT } as isize)
+            }
+            WM_PAINT => {
+                let _ = ValidateRect(Some(window), None);
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                let cursor = if TEXT_CURSOR.get() {
+                    IDC_IBEAM
+                } else {
+                    IDC_ARROW
+                };
+                if let Ok(cursor) = LoadCursorW(None, cursor) {
+                    SetCursor(Some(cursor));
+                }
+                LRESULT(1)
+            }
+            WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => push(Event::Deactivated),
+            WM_MOUSEMOVE => {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: window,
+                    ..Default::default()
+                };
+                let _ = TrackMouseEvent(&mut track);
+                push(Event::MouseMove(x, y))
+            }
+            WM_MOUSELEAVE => push(Event::MouseLeave),
+            WM_LBUTTONDOWN => {
+                SetCapture(window);
+                push(Event::MouseDown(x, y))
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                push(Event::MouseUp(x, y))
+            }
+            WM_RBUTTONUP => push(Event::RightClick(x, y)),
+            WM_MOUSEWHEEL => push(Event::Wheel(
+                (wparam.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32,
+            )),
+            WM_KEYDOWN | WM_SYSKEYDOWN => push(Event::Key(KeyPress {
+                key: VIRTUAL_KEY(wparam.0 as u16),
+                repeated: lparam.0 >> 30 & 1 == 1,
+                shift: app::is_down(VK_SHIFT),
+                control: app::is_down(VK_CONTROL),
+                alt: app::is_down(VK_MENU),
+            })),
+            WM_KEYUP | WM_SYSKEYUP => push(Event::KeyUp),
+            WM_CHAR => push(Event::Character(wparam.0 as u16)),
+            // Without this, Alt combinations beep.
+            WM_SYSCHAR => LRESULT(0),
+            WM_IME_SETCONTEXT => {
+                // The composition is drawn in the text field, not in a window of its own.
+                let shown = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
+                DefWindowProcW(window, message, wparam, shown)
+            }
+            WM_IME_STARTCOMPOSITION => LRESULT(0),
+            WM_IME_COMPOSITION => {
+                let changed = IME_COMPOSITION_STRING(lparam.0 as u32);
+                if changed.contains(GCS_RESULTSTR) {
+                    push(Event::Committed(composition_text(window, GCS_RESULTSTR)));
+                }
+                if changed.contains(GCS_COMPSTR) || lparam.0 == 0 {
+                    push(Event::Composition(composition_text(window, GCS_COMPSTR)));
+                }
+                LRESULT(0)
+            }
+            WM_IME_ENDCOMPOSITION => push(Event::Composition(String::new())),
+            WM_SETTINGCHANGE => push(Event::ThemeChanged),
+            WM_TIMER => push(Event::CaretBlink),
+            WM_CLOSE => push(Event::Close),
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            REFRESH => push(Event::Refresh),
+            LOADED => push(Event::Loaded),
+            _ => DefWindowProcW(window, message, wparam, lparam),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORK: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+
+    fn anchor(x: i32, top: i32, bottom: i32) -> RECT {
+        RECT {
+            left: x,
+            top,
+            right: x,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn panel_goes_below_the_caret_or_above_it() {
+        let below = place(anchor(100, 200, 220), WORK, (380, 560), 8, false);
+        assert_eq!((below.left, below.top), (100, 228));
+        let above = place(anchor(100, 900, 920), WORK, (380, 560), 8, false);
+        assert_eq!(above.bottom, 892);
+    }
+
+    #[test]
+    fn panel_never_leaves_the_screen() {
+        for point in [(-50, -50), (1919, 1039), (1919, 500), (0, 500)] {
+            let area = place(
+                anchor(point.0, point.1, point.1),
+                WORK,
+                (380, 560),
+                8,
+                false,
+            );
+            assert!(area.left >= 8 && area.top >= 8 && area.right <= 1912 && area.bottom <= 1032);
+        }
+    }
+}

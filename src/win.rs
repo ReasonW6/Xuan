@@ -1,0 +1,348 @@
+//! Small helpers shared by both processes.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+};
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as i64)
+}
+
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// Closes a kernel handle when it goes out of scope.
+pub struct Handle(pub HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Prepares the current thread for COM; calling it again is harmless.
+pub fn initialize_com() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    }
+}
+
+pub fn process_id(window: HWND) -> u32 {
+    let mut id = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut id)) };
+    id
+}
+
+pub fn process_path(id: u32) -> Option<PathBuf> {
+    unsafe {
+        let process = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?);
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let output = PWSTR(buffer.as_mut_ptr());
+        QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, output, &mut length).ok()?;
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &buffer[..length as usize],
+        )))
+    }
+}
+
+unsafe fn token_is_elevated(process: HANDLE) -> Option<bool> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let token = Handle(token);
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut length = 0;
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        )
+        .ok()?;
+        Some(elevation.TokenIsElevated != 0)
+    }
+}
+
+pub fn is_elevated() -> bool {
+    unsafe { token_is_elevated(GetCurrentProcess()).unwrap_or(false) }
+}
+
+/// Windows ignores simulated input for programs with more rights than ours.
+pub fn accepts_input_from_us(window: HWND) -> bool {
+    if is_elevated() {
+        return true;
+    }
+    unsafe {
+        let id = process_id(window);
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) {
+            // A process that hides its token from us runs with higher rights.
+            Ok(process) => !token_is_elevated(Handle(process).0).unwrap_or(true),
+            Err(_) => false,
+        }
+    }
+}
+
+/// The product description embedded in a program, or its file name without extension.
+pub fn program_name(path: &Path) -> String {
+    let fallback = || {
+        path.file_stem()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+    };
+    unsafe {
+        let file = HSTRING::from(path.as_os_str());
+        let length = GetFileVersionInfoSizeW(&file, None);
+        if length == 0 {
+            return fallback();
+        }
+        let mut data = vec![0u8; length as usize];
+        if GetFileVersionInfoW(&file, None, length, data.as_mut_ptr().cast()).is_err() {
+            return fallback();
+        }
+        let query = |block: &str| -> Option<(*const u16, u32)> {
+            let mut value = std::ptr::null_mut();
+            let mut length = 0;
+            let block = HSTRING::from(block);
+            (VerQueryValueW(data.as_ptr().cast(), &block, &mut value, &mut length).as_bool()
+                && length > 0)
+                .then_some((value.cast_const().cast(), length))
+        };
+        let Some((language, _)) = query("\\VarFileInfo\\Translation") else {
+            return fallback();
+        };
+        let (language, page) = (*language, *language.add(1));
+        for field in ["FileDescription", "ProductName"] {
+            let block = format!("\\StringFileInfo\\{language:04x}{page:04x}\\{field}");
+            if let Some((text, length)) = query(&block) {
+                let text =
+                    String::from_utf16_lossy(std::slice::from_raw_parts(text, length as usize));
+                let text = text.trim_end_matches('\0').trim();
+                if !text.is_empty() {
+                    return text.to_owned();
+                }
+            }
+        }
+        fallback()
+    }
+}
+
+pub fn read_registry_string(key: &str, name: &str) -> Option<String> {
+    unsafe {
+        let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+        let mut length = 0;
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut length),
+        )
+        .ok()
+        .ok()?;
+        let mut buffer = vec![0u16; length as usize / 2];
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut length),
+        )
+        .ok()
+        .ok()?;
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..end]))
+    }
+}
+
+pub fn read_registry_bytes(key: &str, name: &str) -> Option<Vec<u8>> {
+    unsafe {
+        let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+        let flags = RRF_RT_REG_BINARY | RRF_RT_REG_DWORD;
+        let mut length = 0;
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &name,
+            flags,
+            None,
+            None,
+            Some(&mut length),
+        )
+        .ok()
+        .ok()?;
+        let mut buffer = vec![0u8; length as usize];
+        let output = Some(buffer.as_mut_ptr().cast());
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &name,
+            flags,
+            None,
+            output,
+            Some(&mut length),
+        )
+        .ok()
+        .ok()?;
+        Some(buffer)
+    }
+}
+
+/// Writes a string value for the current user; `None` removes it.
+pub fn write_registry_string(key: &str, name: &str, value: Option<&str>) -> Result<()> {
+    unsafe {
+        let mut handle = HKEY::default();
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(key),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut handle,
+            None,
+        )
+        .ok()?;
+        let name = HSTRING::from(name);
+        let result = match value {
+            Some(value) => {
+                let data: Vec<u8> = wide(value)
+                    .iter()
+                    .flat_map(|unit| unit.to_le_bytes())
+                    .collect();
+                RegSetValueExW(handle, &name, None, REG_SZ, Some(&data)).ok()
+            }
+            None => {
+                let _ = RegDeleteValueW(handle, &name);
+                Ok(())
+            }
+        };
+        let _ = RegCloseKey(handle);
+        Ok(result?)
+    }
+}
+
+/// A named lock shared by the background process and the panel.
+pub struct Lock(Handle);
+
+impl Lock {
+    pub fn acquire(name: &str) -> Result<Self> {
+        unsafe {
+            let mutex = Handle(CreateMutexW(None, false, &HSTRING::from(name))?);
+            WaitForSingleObject(mutex.0, 10_000);
+            Ok(Self(mutex))
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0.0);
+        }
+    }
+}
+
+/// Gives memory a finished job no longer needs back to Windows.
+pub fn trim_memory() {
+    use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// An empty directory for one test, reused by the next run so that they do not pile up.
+#[cfg(test)]
+pub fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("xuan-test").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Runs `test` on a thread whose clipboard is separate from the user's.
+#[cfg(test)]
+pub fn with_private_clipboard<T: Send + 'static>(
+    test: impl FnOnce(HWND) -> T + Send + 'static,
+) -> T {
+    use windows::Win32::System::StationsAndDesktops::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+    use windows::core::w;
+    // The window station belongs to the process, so these tests run one at a time.
+    static STATION: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut created = STATION.lock().unwrap_or_else(|error| error.into_inner());
+    unsafe {
+        if !*created {
+            const ALL_ACCESS: u32 = 0x37f;
+            let station = CreateWindowStationW(PCWSTR::null(), 0, ALL_ACCESS, None).unwrap();
+            SetProcessWindowStation(station).unwrap();
+            *created = true;
+        }
+    }
+    std::thread::spawn(move || unsafe {
+        const DESKTOP_ALL: u32 = 0x1ff;
+        let desktop = CreateDesktopW(
+            w!("test"),
+            None,
+            None,
+            Default::default(),
+            DESKTOP_ALL,
+            None,
+        )
+        .unwrap();
+        SetThreadDesktop(desktop).unwrap();
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            None,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let result = test(window);
+        let _ = DestroyWindow(window);
+        result
+    })
+    .join()
+    .unwrap()
+}

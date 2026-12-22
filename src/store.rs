@@ -1,0 +1,701 @@
+//! The encrypted history database.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::crypt::Key;
+use crate::win::Result;
+
+const DATABASE: &str = "history.db";
+const KEY: &str = "key";
+const FILES: [&str; 4] = [DATABASE, "history.db-wal", "history.db-shm", KEY];
+/// Characters of text kept with each entry for the list; longer text is read on demand.
+pub const PREVIEW_LENGTH: usize = 400;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS source (
+    id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE, path BLOB NOT NULL, name BLOB NOT NULL, icon BLOB
+);
+CREATE TABLE IF NOT EXISTS entry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind INTEGER NOT NULL,
+    hash BLOB NOT NULL UNIQUE,
+    time INTEGER NOT NULL,
+    source INTEGER REFERENCES source(id),
+    favorite INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL,
+    length INTEGER NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    rich INTEGER NOT NULL,
+    preview BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS entry_time ON entry(time);
+CREATE TABLE IF NOT EXISTS payload (
+    entry INTEGER NOT NULL REFERENCES entry(id) ON DELETE CASCADE,
+    format INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (entry, format)
+);
+CREATE TABLE IF NOT EXISTS category (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name BLOB NOT NULL, position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS member (
+    category INTEGER NOT NULL REFERENCES category(id) ON DELETE CASCADE,
+    entry INTEGER NOT NULL REFERENCES entry(id) ON DELETE CASCADE,
+    PRIMARY KEY (category, entry)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS member_entry ON member(entry);
+";
+
+/// Entries the history limit applies to: neither favorites nor in any group.
+const TEMPORARY: &str = "favorite = 0 AND id NOT IN (SELECT entry FROM member)";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Text = 0,
+    Image = 1,
+    Files = 2,
+    Link = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Text = 0,
+    Html = 1,
+    Rtf = 2,
+    Png = 3,
+    Files = 4,
+    /// Small version of an image for the list.
+    Thumbnail = 5,
+}
+
+/// Something that was copied, ready to be recorded.
+pub struct NewEntry {
+    pub kind: Kind,
+    /// Decides which copies count as the same content.
+    pub identity: Vec<u8>,
+    pub preview: String,
+    /// Characters of text or number of files.
+    pub length: usize,
+    pub width: u32,
+    pub height: u32,
+    pub payloads: Vec<(Format, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: i64,
+    pub kind: Kind,
+    pub time: i64,
+    pub source: Option<i64>,
+    pub favorite: bool,
+    pub length: usize,
+    pub width: u32,
+    pub height: u32,
+    pub rich: bool,
+    /// Beginning of the text, or the file paths separated by line breaks.
+    pub preview: String,
+    pub groups: Vec<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub path: PathBuf,
+    pub name: String,
+    pub icon: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub count: i64,
+    pub bytes: i64,
+    pub kept_count: i64,
+    pub kept_bytes: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Limit {
+    pub count: i64,
+    pub bytes: i64,
+}
+
+pub struct Store {
+    database: Connection,
+    key: Key,
+}
+
+impl Store {
+    pub fn open(directory: &Path) -> Result<Self> {
+        std::fs::create_dir_all(directory)?;
+        let key = match Key::load_or_create(&directory.join(KEY)) {
+            Ok(key) => key,
+            Err(_) if directory.join(KEY).exists() => {
+                // Another account or a reinstalled Windows: keep the unreadable history, start over.
+                set_aside(directory)?;
+                Key::load_or_create(&directory.join(KEY))?
+            }
+            Err(error) => return Err(error),
+        };
+        let database = Connection::open(directory.join(DATABASE))?;
+        database.busy_timeout(Duration::from_secs(5))?;
+        database.execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024;",
+        )?;
+        database.execute_batch(SCHEMA)?;
+        Ok(Self { database, key })
+    }
+
+    /// Records a copy. Known content moves to the front with its new source and formats.
+    /// Returns `None` if the content alone would exceed the space limit.
+    pub fn add(
+        &mut self,
+        entry: &NewEntry,
+        source: Option<(&Path, &str)>,
+        now: i64,
+        limit: Limit,
+    ) -> Result<Option<i64>> {
+        let sealed = entry
+            .payloads
+            .iter()
+            .map(|(format, data)| Ok((*format, self.key.encrypt(data)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let size: i64 = sealed.iter().map(|(_, data)| data.len() as i64).sum();
+        if size > limit.bytes {
+            return Ok(None);
+        }
+        let hash = self.key.fingerprint(&entry.identity)?;
+        let preview = self.key.encrypt(entry.preview.as_bytes())?;
+        let rich = entry
+            .payloads
+            .iter()
+            .any(|(format, _)| matches!(format, Format::Html | Format::Rtf));
+        let source = source
+            .map(|(path, name)| self.source_id(path, name))
+            .transpose()?;
+
+        let transaction = self.database.transaction()?;
+        // Clock changes must not push a new copy behind older ones.
+        let latest: Option<i64> =
+            transaction.query_row("SELECT max(time) FROM entry", [], |row| row.get(0))?;
+        let time = now.max(latest.map_or(now, |latest| latest + 1));
+        let id: i64 = transaction.query_row(
+            "INSERT INTO entry (kind, hash, time, source, size, length, width, height, rich, preview)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (hash) DO UPDATE SET kind = ?1, time = ?3, source = ?4, size = ?5,
+                 length = ?6, width = ?7, height = ?8, rich = ?9, preview = ?10
+             RETURNING id",
+            params![
+                entry.kind as i64,
+                hash.as_slice(),
+                time,
+                source,
+                size,
+                entry.length as i64,
+                entry.width,
+                entry.height,
+                rich,
+                preview
+            ],
+            |row| row.get(0),
+        )?;
+        transaction.execute("DELETE FROM payload WHERE entry = ?1", [id])?;
+        for (format, data) in &sealed {
+            transaction.execute(
+                "INSERT INTO payload (entry, format, data) VALUES (?1, ?2, ?3)",
+                params![id, *format as i64, data],
+            )?;
+        }
+        transaction.commit()?;
+        self.enforce(limit)?;
+        Ok(Some(id))
+    }
+
+    /// Deletes the oldest temporary entries until both limits hold.
+    pub fn enforce(&mut self, limit: Limit) -> Result<()> {
+        let mut doomed = Vec::new();
+        {
+            let sql = format!("SELECT id, size FROM entry WHERE {TEMPORARY} ORDER BY time DESC");
+            let mut statement = self.database.prepare(&sql)?;
+            let mut rows = statement.query([])?;
+            let (mut count, mut bytes, mut full) = (0, 0, false);
+            while let Some(row) = rows.next()? {
+                count += 1;
+                bytes += row.get::<_, i64>(1)?;
+                full |= count > limit.count || bytes > limit.bytes;
+                if full {
+                    doomed.push(row.get::<_, i64>(0)?);
+                }
+            }
+        }
+        self.delete(&doomed)
+    }
+
+    pub fn delete(&mut self, entries: &[i64]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.database.transaction()?;
+        for id in entries {
+            transaction.execute("DELETE FROM entry WHERE id = ?1", [id])?;
+        }
+        transaction.commit()?;
+        self.release_space()
+    }
+
+    /// Deletes everything except favorites and grouped entries.
+    pub fn clear(&mut self) -> Result<()> {
+        self.database
+            .execute(&format!("DELETE FROM entry WHERE {TEMPORARY}"), [])?;
+        self.release_space()
+    }
+
+    fn release_space(&self) -> Result<()> {
+        // The pragma frees one page per step, so it has to be stepped to the end.
+        let mut statement = self.database.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = statement.query([])?;
+        while rows.next()?.is_some() {}
+        Ok(())
+    }
+
+    /// All entries, newest first.
+    pub fn entries(&self) -> Result<Vec<Entry>> {
+        let mut groups: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut statement = self
+            .database
+            .prepare("SELECT entry, category FROM member")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            groups.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        let mut statement = self.database.prepare(
+            "SELECT id, kind, time, source, favorite, length, width, height, rich, preview
+             FROM entry ORDER BY time DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            entries.push(Entry {
+                id,
+                kind: match row.get(1)? {
+                    1 => Kind::Image,
+                    2 => Kind::Files,
+                    3 => Kind::Link,
+                    _ => Kind::Text,
+                },
+                time: row.get(2)?,
+                source: row.get(3)?,
+                favorite: row.get(4)?,
+                length: row.get::<_, i64>(5)? as usize,
+                width: row.get(6)?,
+                height: row.get(7)?,
+                rich: row.get(8)?,
+                preview: self.text(row, 9)?,
+                groups: groups.remove(&id).unwrap_or_default(),
+            });
+        }
+        Ok(entries)
+    }
+
+    fn text(&self, row: &rusqlite::Row, column: usize) -> Result<String> {
+        let sealed: Vec<u8> = row.get(column)?;
+        Ok(String::from_utf8_lossy(&self.key.decrypt(&sealed)?).into_owned())
+    }
+
+    pub fn payload(&self, entry: i64, format: Format) -> Result<Option<Vec<u8>>> {
+        let sealed: Option<Vec<u8>> = self
+            .database
+            .query_row(
+                "SELECT data FROM payload WHERE entry = ?1 AND format = ?2",
+                params![entry, format as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        sealed.map(|data| self.key.decrypt(&data)).transpose()
+    }
+
+    pub fn set_favorite(&self, entry: i64, favorite: bool) -> Result<()> {
+        self.database.execute(
+            "UPDATE entry SET favorite = ?2 WHERE id = ?1",
+            params![entry, favorite],
+        )?;
+        Ok(())
+    }
+
+    fn source_id(&self, path: &Path, name: &str) -> Result<i64> {
+        let text = path.to_string_lossy();
+        let hash = self
+            .key
+            .fingerprint(format!("source {}", text.to_lowercase()).as_bytes())?;
+        let known: Option<i64> = self
+            .database
+            .query_row(
+                "SELECT id FROM source WHERE hash = ?1",
+                [hash.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = known {
+            return Ok(id);
+        }
+        self.database.execute(
+            "INSERT INTO source (hash, path, name) VALUES (?1, ?2, ?3)",
+            params![
+                hash.as_slice(),
+                self.key.encrypt(text.as_bytes())?,
+                self.key.encrypt(name.as_bytes())?
+            ],
+        )?;
+        Ok(self.database.last_insert_rowid())
+    }
+
+    pub fn sources(&self) -> Result<HashMap<i64, Source>> {
+        let mut statement = self
+            .database
+            .prepare("SELECT id, path, name, icon FROM source")?;
+        let mut rows = statement.query([])?;
+        let mut sources = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let source = Source {
+                path: PathBuf::from(self.text(row, 1)?),
+                name: self.text(row, 2)?,
+                icon: row.get(3)?,
+            };
+            sources.insert(row.get(0)?, source);
+        }
+        Ok(sources)
+    }
+
+    pub fn set_source_icon(&self, source: i64, icon: &[u8]) -> Result<()> {
+        self.database.execute(
+            "UPDATE source SET icon = ?2 WHERE id = ?1",
+            params![source, icon],
+        )?;
+        Ok(())
+    }
+
+    pub fn groups(&self) -> Result<Vec<Group>> {
+        let mut statement = self
+            .database
+            .prepare("SELECT id, name FROM category ORDER BY position, id")?;
+        let mut rows = statement.query([])?;
+        let mut groups = Vec::new();
+        while let Some(row) = rows.next()? {
+            groups.push(Group {
+                id: row.get(0)?,
+                name: self.text(row, 1)?,
+            });
+        }
+        Ok(groups)
+    }
+
+    pub fn add_group(&self, name: &str) -> Result<i64> {
+        self.database.execute(
+            "INSERT INTO category (name, position)
+             VALUES (?1, (SELECT coalesce(max(position), 0) + 1 FROM category))",
+            [self.key.encrypt(name.as_bytes())?],
+        )?;
+        Ok(self.database.last_insert_rowid())
+    }
+
+    pub fn rename_group(&self, group: i64, name: &str) -> Result<()> {
+        self.database.execute(
+            "UPDATE category SET name = ?2 WHERE id = ?1",
+            params![group, self.key.encrypt(name.as_bytes())?],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the group; its entries stay in the history.
+    pub fn delete_group(&self, group: i64) -> Result<()> {
+        self.database
+            .execute("DELETE FROM category WHERE id = ?1", [group])?;
+        Ok(())
+    }
+
+    pub fn set_member(&self, group: i64, entry: i64, member: bool) -> Result<()> {
+        let sql = if member {
+            "INSERT OR IGNORE INTO member (category, entry) VALUES (?1, ?2)"
+        } else {
+            "DELETE FROM member WHERE category = ?1 AND entry = ?2"
+        };
+        self.database.execute(sql, [group, entry])?;
+        Ok(())
+    }
+
+    pub fn usage(&self) -> Result<Usage> {
+        let sum = |condition: &str| -> Result<(i64, i64)> {
+            let sql =
+                format!("SELECT count(*), coalesce(sum(size), 0) FROM entry WHERE {condition}");
+            Ok(self
+                .database
+                .query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?)
+        };
+        let (count, bytes) = sum(TEMPORARY)?;
+        let (kept_count, kept_bytes) = sum(&format!("NOT ({TEMPORARY})"))?;
+        Ok(Usage {
+            count,
+            bytes,
+            kept_count,
+            kept_bytes,
+        })
+    }
+
+    pub fn setting(&self, name: &str) -> Result<Option<String>> {
+        Ok(self
+            .database
+            .query_row("SELECT value FROM setting WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, name: &str, value: &str) -> Result<()> {
+        self.database.execute(
+            "INSERT INTO setting (name, value) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET value = ?2",
+            [name, value],
+        )?;
+        Ok(())
+    }
+
+    /// Writes a complete copy of the history into another directory.
+    pub fn copy_to(&self, from: &Path, to: &Path) -> Result<()> {
+        std::fs::create_dir_all(to)?;
+        let target = to.join(DATABASE);
+        if target.exists() || to.join(KEY).exists() {
+            return Err("这个文件夹里已经有 Xuan 的数据".into());
+        }
+        let copy = || -> Result<()> {
+            self.database
+                .execute("VACUUM INTO ?1", [target.to_string_lossy()])?;
+            std::fs::copy(from.join(KEY), to.join(KEY))?;
+            Ok(())
+        };
+        copy().inspect_err(|_| {
+            let _ = std::fs::remove_file(&target);
+        })
+    }
+}
+
+/// Whether there is a history in `directory`.
+pub fn exists(directory: &Path) -> bool {
+    directory.join(DATABASE).exists()
+}
+
+/// Deletes the files that make up a history.
+pub fn remove_files(directory: &Path) {
+    for name in FILES {
+        let _ = std::fs::remove_file(directory.join(name));
+    }
+}
+
+fn set_aside(directory: &Path) -> Result<()> {
+    let target = directory.join(format!("unreadable-{}", crate::win::now_ms()));
+    std::fs::create_dir_all(&target)?;
+    for name in FILES {
+        if directory.join(name).exists() {
+            std::fs::rename(directory.join(name), target.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::test_dir;
+
+    const LIMIT: Limit = Limit {
+        count: 500,
+        bytes: 1 << 30,
+    };
+
+    fn text(content: &str) -> NewEntry {
+        NewEntry {
+            kind: Kind::Text,
+            identity: content.as_bytes().to_vec(),
+            preview: content.chars().take(PREVIEW_LENGTH).collect(),
+            length: content.chars().count(),
+            width: 0,
+            height: 0,
+            payloads: vec![(Format::Text, content.as_bytes().to_vec())],
+        }
+    }
+
+    fn previews(store: &Store) -> Vec<String> {
+        store
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.preview)
+            .collect()
+    }
+
+    #[test]
+    fn history_survives_reopening_and_is_not_readable_on_disk() {
+        let dir = test_dir("store-reopen");
+        let source = (Path::new("C:\\app\\secret-app.exe"), "机密应用");
+        let mut store = Store::open(&dir).unwrap();
+        store
+            .add(&text("hunter2-secret"), Some(source), 1, LIMIT)
+            .unwrap();
+        store.add_group("机密分组").unwrap();
+        for name in ["history.db", "history.db-wal"] {
+            let raw = std::fs::read(dir.join(name)).unwrap();
+            for needle in ["hunter2", "secret-app", "机密"] {
+                assert!(
+                    !raw.windows(needle.len())
+                        .any(|part| part == needle.as_bytes())
+                );
+            }
+        }
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        let entry = store.entries().unwrap().remove(0);
+        assert_eq!(entry.preview, "hunter2-secret");
+        assert_eq!(
+            store.sources().unwrap()[&entry.source.unwrap()].name,
+            "机密应用"
+        );
+        assert_eq!(
+            store.payload(entry.id, Format::Text).unwrap().unwrap(),
+            b"hunter2-secret"
+        );
+    }
+
+    #[test]
+    fn repeated_content_moves_to_the_front_with_new_source_and_formats() {
+        let mut store = Store::open(&test_dir("store-merge")).unwrap();
+        let mut rich = text("a");
+        rich.payloads.push((Format::Html, b"<b>a</b>".to_vec()));
+        let first = store
+            .add(&rich, Some((Path::new("one.exe"), "One")), 1, LIMIT)
+            .unwrap();
+        store.add(&text("b"), None, 2, LIMIT).unwrap();
+        store.set_favorite(first.unwrap(), true).unwrap();
+        let again = store
+            .add(&text("a"), Some((Path::new("two.exe"), "Two")), 3, LIMIT)
+            .unwrap();
+        assert_eq!(first, again);
+        assert_eq!(previews(&store), ["a", "b"]);
+        let entry = store.entries().unwrap().remove(0);
+        assert!(entry.favorite && !entry.rich);
+        assert_eq!(store.sources().unwrap()[&entry.source.unwrap()].name, "Two");
+        assert!(store.payload(entry.id, Format::Html).unwrap().is_none());
+    }
+
+    #[test]
+    fn limits_drop_the_oldest_but_never_kept_entries() {
+        let mut store = Store::open(&test_dir("store-limit")).unwrap();
+        let limit = Limit {
+            count: 2,
+            bytes: 1 << 20,
+        };
+        let favorite = store
+            .add(&text("favorite"), None, 1, limit)
+            .unwrap()
+            .unwrap();
+        store.set_favorite(favorite, true).unwrap();
+        let grouped = store
+            .add(&text("grouped"), None, 2, limit)
+            .unwrap()
+            .unwrap();
+        let group = store.add_group("工作").unwrap();
+        let other = store.add_group("其他").unwrap();
+        store.set_member(group, grouped, true).unwrap();
+        store.set_member(other, grouped, true).unwrap();
+        for (index, name) in ["a", "b", "c"].iter().enumerate() {
+            store
+                .add(&text(name), None, 3 + index as i64, limit)
+                .unwrap();
+        }
+        assert_eq!(previews(&store), ["c", "b", "grouped", "favorite"]);
+        let usage = store.usage().unwrap();
+        assert_eq!((usage.count, usage.kept_count), (2, 2));
+
+        // One group left still protects it; none does not.
+        store.delete_group(other).unwrap();
+        store.enforce(limit).unwrap();
+        assert_eq!(previews(&store).len(), 4);
+        store.set_member(group, grouped, false).unwrap();
+        store.enforce(limit).unwrap();
+        assert_eq!(previews(&store), ["c", "b", "favorite"]);
+        store.clear().unwrap();
+        assert_eq!(previews(&store), ["favorite"]);
+    }
+
+    #[test]
+    fn whichever_limit_is_reached_first_applies() {
+        let mut store = Store::open(&test_dir("store-space")).unwrap();
+        let limit = Limit {
+            count: 500,
+            bytes: 3000,
+        };
+        for index in 0..4 {
+            store
+                .add(&text(&index.to_string().repeat(1000)), None, index, limit)
+                .unwrap();
+        }
+        assert_eq!(store.usage().unwrap().count, 2);
+        // Too large on its own: not recorded, and nothing else is lost.
+        assert_eq!(
+            store.add(&text(&"x".repeat(4000)), None, 9, limit).unwrap(),
+            None
+        );
+        assert_eq!(store.usage().unwrap().count, 2);
+    }
+
+    #[test]
+    fn deleting_returns_disk_space() {
+        let dir = test_dir("store-vacuum");
+        let mut store = Store::open(&dir).unwrap();
+        for index in 0..8 {
+            let content = format!("{index}{}", "x".repeat(1 << 20));
+            store.add(&text(&content), None, index, LIMIT).unwrap();
+        }
+        store.clear().unwrap();
+        drop(store);
+        assert!(std::fs::metadata(dir.join(DATABASE)).unwrap().len() < 1 << 20);
+    }
+
+    #[test]
+    fn unreadable_history_is_set_aside() {
+        let dir = test_dir("store-foreign");
+        Store::open(&dir)
+            .unwrap()
+            .add(&text("old"), None, 1, LIMIT)
+            .unwrap();
+        std::fs::write(dir.join(KEY), b"not a protected key").unwrap();
+        assert!(Store::open(&dir).unwrap().entries().unwrap().is_empty());
+        let kept = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|item| item.path().is_dir());
+        assert!(kept.unwrap().path().join(DATABASE).exists());
+    }
+
+    #[test]
+    fn history_can_move_to_another_directory() {
+        let (from, to) = (test_dir("store-from"), test_dir("store-to").join("new"));
+        let mut store = Store::open(&from).unwrap();
+        store.add(&text("moved"), None, 1, LIMIT).unwrap();
+        store.copy_to(&from, &to).unwrap();
+        assert!(store.copy_to(&from, &to).is_err());
+        drop(store);
+        remove_files(&from);
+        assert_eq!(previews(&Store::open(&to).unwrap()), ["moved"]);
+    }
+}

@@ -1,0 +1,355 @@
+//! Integration with Windows: the Win+V key, starting with Windows and running as administrator.
+
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+    WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::win::*;
+
+const ADVANCED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+const DISABLED_KEYS: &str = "DisabledHotkeys";
+const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const NAME: &str = "Xuan";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Messages other Xuan processes send to the background window.
+pub const SHOW_PANEL: u32 = WM_APP + 1;
+/// Settings changed. The answer has bit 1 set if the panel shortcut works, bit 2 for Win+V and
+/// bit 4 for sequential paste.
+pub const RELOAD: u32 = WM_APP + 2;
+pub const QUIT: u32 = WM_APP + 3;
+/// Start again, with or without administrator rights as the settings say.
+pub const RESTART: u32 = WM_APP + 4;
+/// Release all shortcuts until the next [`RELOAD`], while the user records a new one.
+pub const SUSPEND: u32 = WM_APP + 6;
+/// Show a hint next to the caret, see `hint::Hint`.
+pub const HINT: u32 = WM_APP + 5;
+
+pub const DAEMON_CLASS: PCWSTR = w!("XuanDaemon");
+pub const PANEL_CLASS: PCWSTR = w!("XuanPanel");
+/// Tells the panel that the history changed.
+pub const REFRESH: u32 = WM_APP + 1;
+
+pub fn daemon_window() -> Option<HWND> {
+    unsafe { FindWindowW(DAEMON_CLASS, None).ok() }
+}
+
+pub fn tell_daemon(message: u32, wparam: usize, lparam: isize) {
+    if let Some(window) = daemon_window() {
+        unsafe {
+            let _ = PostMessageW(Some(window), message, WPARAM(wparam), LPARAM(lparam));
+        }
+    }
+}
+
+/// Asks the background process to read the settings again and returns its answer.
+pub fn reload_daemon() -> Option<usize> {
+    let window = daemon_window()?;
+    let mut answer = 0;
+    let result = unsafe {
+        SendMessageTimeoutW(
+            window,
+            RELOAD,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            3000,
+            Some(&mut answer),
+        )
+    };
+    (result.0 != 0).then_some(answer)
+}
+
+/// Asks a running background process to end and waits until it has.
+pub fn stop_daemon() {
+    for _ in 0..50 {
+        if daemon_window().is_none() {
+            return;
+        }
+        tell_daemon(QUIT, 0, 0);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn without_v(keys: &str) -> String {
+    keys.chars()
+        .filter(|key| !key.eq_ignore_ascii_case(&'v'))
+        .collect()
+}
+
+/// Makes Explorer give up or take back Win+V the next time it starts. Other keys stay as they are.
+pub fn release_win_v(release: bool) -> Result<()> {
+    let current = read_registry_string(ADVANCED, DISABLED_KEYS).unwrap_or_default();
+    let mut keys = without_v(&current);
+    if release {
+        keys.push('V');
+    }
+    write_registry_string(ADVANCED, DISABLED_KEYS, (!keys.is_empty()).then_some(&keys))
+}
+
+/// Ends the desktop shell; Windows starts it again by itself.
+pub fn restart_explorer() -> Result<()> {
+    unsafe {
+        let shell = || FindWindowW(w!("Shell_TrayWnd"), None).ok();
+        let Some(window) = shell() else { return Ok(()) };
+        let process = Handle(OpenProcess(PROCESS_TERMINATE, false, process_id(window))?);
+        TerminateProcess(process.0, 1)?;
+        std::thread::sleep(Duration::from_millis(500));
+        for _ in 0..60 {
+            if shell().is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Started from here it would inherit administrator rights, so that case is left alone.
+        if !is_elevated() {
+            Command::new("explorer.exe").spawn()?;
+        }
+        Ok(())
+    }
+}
+
+fn program() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?)
+}
+
+/// Starts Xuan with Windows through the registry. In administrator mode the task does that.
+pub fn set_autostart(install: &Path, enabled: bool) -> Result<()> {
+    let command = format!("\"{}\" --autostart", install.join("xuan.exe").display());
+    write_registry_string(RUN, NAME, enabled.then_some(&command))
+}
+
+/// Opens a file, folder or link without passing administrator rights on.
+pub fn open(target: &str) {
+    let _ = Command::new("explorer.exe")
+        .raw_arg(format!("\"{}\"", target.replace('"', "%22")))
+        .spawn();
+}
+
+pub fn show_in_folder(file: &Path) {
+    let _ = Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", file.display()))
+        .spawn();
+}
+
+/// Where the program runs from in administrator mode: only administrators can change files there.
+fn protected_program(install: &Path) -> PathBuf {
+    let root =
+        std::env::var_os("ProgramFiles").map_or_else(|| "C:\\Program Files".into(), PathBuf::from);
+    if install.starts_with(&root) {
+        install.join("xuan.exe")
+    } else {
+        root.join("Xuan Admin\\xuan.exe")
+    }
+}
+
+/// Whether the protected copy is the same program as this one.
+pub fn protected_program_is_current(install: &Path) -> bool {
+    let content = |path: &Path| std::fs::read(path).ok();
+    let ours = content(&install.join("xuan.exe"));
+    ours.is_some() && ours == content(&protected_program(install))
+}
+
+fn task_scheduler(arguments: &[&str]) -> bool {
+    Command::new("schtasks.exe")
+        .args(arguments)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+pub fn admin_task_exists() -> bool {
+    task_scheduler(&["/query", "/tn", NAME])
+}
+
+/// Starts Xuan with administrator rights without asking the user again.
+pub fn run_admin_task() -> bool {
+    task_scheduler(&["/run", "/tn", NAME])
+}
+
+/// Installs or updates administrator mode. Needs administrator rights.
+pub fn install_admin_mode(install: &Path, user: &str, autostart: bool) -> Result<()> {
+    let target = protected_program(install);
+    let source = program()?;
+    if source != target {
+        std::fs::create_dir_all(target.parent().ok_or("路径无效")?)?;
+        // A running program cannot be overwritten, but it can be renamed.
+        let old = target.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(&target, &old);
+        std::fs::copy(&source, &target)?;
+        let _ = std::fs::remove_file(&old);
+    }
+    let description = task_description(&target, install, user, autostart);
+    let file = target.with_file_name("task.xml");
+    let data: Vec<u8> = [0xfeff]
+        .into_iter()
+        .chain(description.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(&file, data)?;
+    let created = task_scheduler(&[
+        "/create",
+        "/f",
+        "/tn",
+        NAME,
+        "/xml",
+        &file.to_string_lossy(),
+    ]);
+    let _ = std::fs::remove_file(&file);
+    if created {
+        Ok(())
+    } else {
+        Err("无法创建计划任务".into())
+    }
+}
+
+/// Undoes [`install_admin_mode`]. Needs administrator rights.
+pub fn remove_admin_mode(install: &Path) {
+    task_scheduler(&["/delete", "/f", "/tn", NAME]);
+    let program = protected_program(install);
+    if let Some(folder) = program.parent()
+        && folder != install
+    {
+        // This program may be running from there, so the folder goes a few seconds later.
+        let _ = Command::new("cmd.exe")
+            .raw_arg(format!(
+                "/c ping -n 5 127.0.0.1 >nul & rd /s /q \"{}\"",
+                folder.display()
+            ))
+            .current_dir("C:\\")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+fn task_description(program: &Path, install: &Path, user: &str, autostart: bool) -> String {
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let user = escape(user);
+    let program = escape(&program.to_string_lossy());
+    let arguments = escape(&format!(
+        "--autostart --from-task \"--install={}\"",
+        install.display()
+    ));
+    let trigger = if autostart {
+        format!("<LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>")
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>{trigger}</Triggers>
+  <Principals><Principal id="Author">
+    <UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel>
+  </Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec>
+    <Command>{program}</Command><Arguments>{arguments}</Arguments>
+  </Exec></Actions>
+</Task>"#
+    )
+}
+
+pub fn current_user() -> String {
+    let variable = |name| std::env::var(name).unwrap_or_default();
+    format!("{}\\{}", variable("USERDOMAIN"), variable("USERNAME"))
+}
+
+/// Runs this program with administrator rights and waits for it. `false` if the user declined.
+pub fn run_elevated(arguments: &str) -> bool {
+    unsafe {
+        let Ok(program) = program() else { return false };
+        let (file, arguments) = (HSTRING::from(program.as_os_str()), HSTRING::from(arguments));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(arguments.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
+            return false;
+        }
+        let process = Handle(info.hProcess);
+        WaitForSingleObject(process.0, INFINITE);
+        let mut code = 1;
+        GetExitCodeProcess(process.0, &mut code).is_ok() && code == 0
+    }
+}
+
+/// Turns administrator mode on or off, asking for permission if necessary.
+pub fn set_admin_mode(install: &Path, enabled: bool, autostart: bool) -> Result<()> {
+    if is_elevated() {
+        if enabled {
+            return install_admin_mode(install, &current_user(), autostart);
+        }
+        remove_admin_mode(install);
+        return Ok(());
+    }
+    let action = match (enabled, autostart) {
+        (false, _) => "--remove-admin",
+        (true, false) => "--install-admin",
+        (true, true) => "--install-admin --logon",
+    };
+    let arguments = format!(
+        "{action} \"--install={}\" \"--user={}\"",
+        install.display(),
+        current_user()
+    );
+    if run_elevated(&arguments) {
+        Ok(())
+    } else {
+        Err("没有获得管理员权限".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_v_is_changed_in_the_disabled_keys() {
+        assert_eq!(without_v("SVq"), "Sq");
+        assert_eq!(without_v("v"), "");
+    }
+
+    #[test]
+    fn task_description_escapes_paths() {
+        let text = task_description(
+            Path::new("C:\\a&b\\xuan.exe"),
+            Path::new("D:\\x"),
+            "PC\\me",
+            true,
+        );
+        assert!(text.contains("<Command>C:\\a&amp;b\\xuan.exe</Command>"));
+        assert!(text.contains("&quot;--install=D:\\x&quot;"));
+        assert!(text.contains("<LogonTrigger>"));
+        assert!(
+            !task_description(Path::new("a"), Path::new("b"), "c", false).contains("LogonTrigger")
+        );
+    }
+}

@@ -1,0 +1,343 @@
+//! User settings and where the data lives.
+
+use std::path::{Path, PathBuf};
+
+use crate::store::{self, Limit, Store};
+use crate::win::Result;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    Mica = 0,
+    MicaAlt = 1,
+    Acrylic = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    System = 0,
+    Light = 1,
+    Dark = 2,
+}
+
+/// A keyboard shortcut: `RegisterHotKey` modifier bits and a virtual key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    pub modifiers: u32,
+    pub key: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub max_count: i64,
+    pub max_bytes: i64,
+    pub paused: bool,
+    /// Programs whose copies are not recorded.
+    pub excluded: Vec<PathBuf>,
+    pub take_win_v: bool,
+    pub panel_shortcut: Shortcut,
+    pub sequence_shortcut: Shortcut,
+    pub material: Material,
+    /// How strongly the theme color covers the material, 0 to 1.
+    pub mica_tint: f32,
+    pub acrylic_tint: f32,
+    pub theme: Theme,
+    pub autostart: bool,
+    pub run_as_admin: bool,
+    /// The first-run question about Win+V has been answered.
+    pub welcomed: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_count: 500,
+            max_bytes: 1 << 30,
+            paused: false,
+            excluded: Vec::new(),
+            take_win_v: false,
+            // Ctrl+Alt+V and Alt+V.
+            panel_shortcut: Shortcut {
+                modifiers: 1 | 2,
+                key: 0x56,
+            },
+            sequence_shortcut: Shortcut {
+                modifiers: 1,
+                key: 0x56,
+            },
+            material: Material::Mica,
+            mica_tint: 0.0,
+            acrylic_tint: 0.55,
+            theme: Theme::System,
+            autostart: true,
+            run_as_admin: false,
+            welcomed: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(store: &Store) -> Result<Self> {
+        let mut settings = Self::default();
+        settings.each_field(|name, field| {
+            if let Some(text) = store.setting(name)? {
+                field.parse(&text);
+            }
+            Ok(())
+        })?;
+        settings.max_count = settings.max_count.max(1);
+        settings.max_bytes = settings.max_bytes.max(1 << 20);
+        Ok(settings)
+    }
+
+    pub fn save(&self, store: &Store) -> Result<()> {
+        self.clone()
+            .each_field(|name, field| store.set_setting(name, &field.format()))
+    }
+
+    pub fn limit(&self) -> Limit {
+        Limit {
+            count: self.max_count,
+            bytes: self.max_bytes,
+        }
+    }
+
+    pub fn tint(&self) -> f32 {
+        if self.material == Material::Acrylic {
+            self.acrylic_tint
+        } else {
+            self.mica_tint
+        }
+    }
+
+    pub fn excludes(&self, program: &Path) -> bool {
+        let program = program.to_string_lossy().to_lowercase();
+        self.excluded
+            .iter()
+            .any(|path| path.to_string_lossy().to_lowercase() == program)
+    }
+
+    fn each_field(
+        &mut self,
+        mut visit: impl FnMut(&str, &mut dyn Field) -> Result<()>,
+    ) -> Result<()> {
+        visit("max_count", &mut self.max_count)?;
+        visit("max_bytes", &mut self.max_bytes)?;
+        visit("paused", &mut self.paused)?;
+        visit("excluded", &mut self.excluded)?;
+        visit("take_win_v", &mut self.take_win_v)?;
+        visit("panel_shortcut", &mut self.panel_shortcut)?;
+        visit("sequence_shortcut", &mut self.sequence_shortcut)?;
+        visit("material", &mut self.material)?;
+        visit("mica_tint", &mut self.mica_tint)?;
+        visit("acrylic_tint", &mut self.acrylic_tint)?;
+        visit("theme", &mut self.theme)?;
+        visit("autostart", &mut self.autostart)?;
+        visit("run_as_admin", &mut self.run_as_admin)?;
+        visit("welcomed", &mut self.welcomed)
+    }
+}
+
+/// How one setting is stored as text. Unreadable values keep the default.
+trait Field {
+    fn parse(&mut self, text: &str);
+    fn format(&self) -> String;
+}
+
+impl Field for bool {
+    fn parse(&mut self, text: &str) {
+        *self = text == "1";
+    }
+    fn format(&self) -> String {
+        i32::from(*self).to_string()
+    }
+}
+
+impl Field for i64 {
+    fn parse(&mut self, text: &str) {
+        *self = text.parse().unwrap_or(*self);
+    }
+    fn format(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Field for f32 {
+    fn parse(&mut self, text: &str) {
+        *self = text
+            .parse()
+            .map_or(*self, |value: f32| value.clamp(0.0, 1.0));
+    }
+    fn format(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Field for Shortcut {
+    fn parse(&mut self, text: &str) {
+        if let Some((modifiers, key)) = text.split_once(' ')
+            && let (Ok(modifiers), Ok(key)) = (modifiers.parse(), key.parse())
+        {
+            *self = Self { modifiers, key };
+        }
+    }
+    fn format(&self) -> String {
+        format!("{} {}", self.modifiers, self.key)
+    }
+}
+
+impl Field for Vec<PathBuf> {
+    fn parse(&mut self, text: &str) {
+        *self = text.lines().map(PathBuf::from).collect();
+    }
+    fn format(&self) -> String {
+        let lines: Vec<_> = self.iter().map(|path| path.to_string_lossy()).collect();
+        lines.join("\n")
+    }
+}
+
+impl Field for Material {
+    fn parse(&mut self, text: &str) {
+        *self = match text {
+            "1" => Self::MicaAlt,
+            "2" => Self::Acrylic,
+            _ => Self::Mica,
+        };
+    }
+    fn format(&self) -> String {
+        (*self as i32).to_string()
+    }
+}
+
+impl Field for Theme {
+    fn parse(&mut self, text: &str) {
+        *self = match text {
+            "1" => Self::Light,
+            "2" => Self::Dark,
+            _ => Self::System,
+        };
+    }
+    fn format(&self) -> String {
+        (*self as i32).to_string()
+    }
+}
+
+/// Folder that holds the pointer to the data; the data itself is below it by default.
+#[derive(Clone)]
+pub struct Home {
+    base: PathBuf,
+    default_data: PathBuf,
+}
+
+const POINTER: &str = "data-path.txt";
+
+impl Home {
+    /// `install` is the folder the program was installed to.
+    pub fn new(install: &Path) -> Self {
+        if !is_system_folder(install) && is_writable(install) {
+            return Self {
+                base: install.to_owned(),
+                default_data: install.join("data"),
+            };
+        }
+        let local = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = local.join("Xuan");
+        let _ = std::fs::create_dir_all(&base);
+        Self {
+            default_data: base.clone(),
+            base,
+        }
+    }
+
+    pub fn data(&self) -> PathBuf {
+        std::fs::read_to_string(self.base.join(POINTER))
+            .ok()
+            .map(|text| PathBuf::from(text.trim()))
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| self.default_data.clone())
+    }
+
+    pub fn set_data(&self, path: &Path) -> Result<()> {
+        Ok(std::fs::write(
+            self.base.join(POINTER),
+            path.to_string_lossy().as_bytes(),
+        )?)
+    }
+
+    /// Deletes the history but nothing else that may be in the same folder.
+    pub fn delete_data(&self) {
+        let data = self.data();
+        store::remove_files(&data);
+        let _ = std::fs::remove_file(self.base.join(POINTER));
+        // These fail for folders that are still in use, as intended.
+        let _ = std::fs::remove_dir(data);
+        let _ = std::fs::remove_dir(&self.base);
+    }
+}
+
+/// Protected folders look writable to an elevated process, so they are recognized by location.
+fn is_system_folder(path: &Path) -> bool {
+    let path = path.to_string_lossy().to_lowercase();
+    [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "SystemRoot",
+    ]
+    .iter()
+    .any(|name| {
+        std::env::var(name).is_ok_and(|root| {
+            let root = root.to_lowercase();
+            path == root || path.starts_with(&format!("{root}\\"))
+        })
+    })
+}
+
+fn is_writable(path: &Path) -> bool {
+    let probe = path.join(format!(".write-test-{}", std::process::id()));
+    let writable = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(probe);
+    writable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::test_dir;
+
+    #[test]
+    fn settings_round_trip() {
+        let store = Store::open(&test_dir("settings")).unwrap();
+        assert_eq!(Settings::load(&store).unwrap(), Settings::default());
+        let changed = Settings {
+            max_count: 42,
+            excluded: vec!["C:\\a b\\one.exe".into(), "D:\\two.exe".into()],
+            material: Material::Acrylic,
+            theme: Theme::Dark,
+            acrylic_tint: 0.25,
+            sequence_shortcut: Shortcut {
+                modifiers: 6,
+                key: 0x51,
+            },
+            take_win_v: true,
+            ..Default::default()
+        };
+        changed.save(&store).unwrap();
+        let loaded = Settings::load(&store).unwrap();
+        assert_eq!(loaded, changed);
+        assert!(loaded.excludes(Path::new("c:\\A B\\ONE.EXE")));
+        assert!(!loaded.excludes(Path::new("c:\\one.exe")));
+    }
+
+    #[test]
+    fn data_lives_beside_the_program_unless_the_folder_is_protected() {
+        let install = test_dir("home");
+        let home = Home::new(&install);
+        assert_eq!(home.data(), install.join("data"));
+        home.set_data(Path::new("D:\\elsewhere")).unwrap();
+        assert_eq!(Home::new(&install).data(), Path::new("D:\\elsewhere"));
+
+        let protected = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Xuan");
+        assert!(is_system_folder(&protected));
+        assert!(!is_system_folder(&install));
+    }
+}

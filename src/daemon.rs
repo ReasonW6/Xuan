@@ -1,0 +1,412 @@
+//! The background process: shortcuts, tray icon and starting the panel.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::process::Command;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, GetClipboardOwner, RemoveClipboardFormatListener,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCSTR, PCWSTR, Result as WinResult, w};
+
+use crate::arguments::Arguments;
+use crate::hint::{self, Hint};
+use crate::paste;
+use crate::recorder::{Job, Recorder};
+use crate::settings::{Settings, Shortcut};
+use crate::store::Store;
+use crate::system::*;
+use crate::win::{self, Lock, Result, process_id, process_path};
+
+const TRAY: u32 = WM_APP + 20;
+const TRAY_ID: u32 = 1;
+const ICON: u16 = 1;
+const ICON_PAUSED: u16 = 2;
+
+const KEY_PANEL: i32 = 1;
+const KEY_WIN_V: i32 = 2;
+const KEY_SEQUENCE: i32 = 4;
+
+const MENU_OPEN: usize = 1;
+const MENU_PAUSE: usize = 2;
+const MENU_SETTINGS: usize = 3;
+const MENU_QUIT: usize = 4;
+
+struct Daemon {
+    arguments: Arguments,
+    window: HWND,
+    settings: Settings,
+    recorder: Recorder,
+    taskbar_created: u32,
+    restart: bool,
+}
+
+thread_local! {
+    static DAEMON: RefCell<Option<Daemon>> = const { RefCell::new(None) };
+}
+
+fn with<T>(action: impl FnOnce(&mut Daemon) -> T) -> Option<T> {
+    // A message can arrive while another one is being handled; such a nested one is skipped.
+    DAEMON.with(|daemon| daemon.try_borrow_mut().ok()?.as_mut().map(action))
+}
+
+/// `starting` keeps a second start waiting until this process can be found.
+pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> Result<()> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance.into(),
+            lpszClassName: DAEMON_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        // Not a message-only window: those do not hear that the taskbar was created again.
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            DAEMON_CLASS,
+            w!("Xuan"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        drop(starting);
+        // Lets Xuan without administrator rights talk to Xuan with them.
+        for message in [SHOW_PANEL, RELOAD, QUIT, RESTART, HINT, SUSPEND] {
+            let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
+        }
+        let first_run = !settings.welcomed;
+        let recorder = Recorder::start(arguments.home(), settings.clone(), window);
+        DAEMON.set(Some(Daemon {
+            arguments,
+            window,
+            settings,
+            recorder,
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            restart: false,
+        }));
+        allow_dark_menus();
+        with(|daemon| {
+            daemon.register_shortcuts();
+            daemon.update_tray(NIM_ADD);
+        });
+        AddClipboardFormatListener(window)?;
+        if first_run {
+            with(|daemon| daemon.show_panel(&[]));
+        }
+        win::trim_memory();
+
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            DispatchMessageW(&message);
+        }
+    }
+    let Some(daemon) = DAEMON.take() else {
+        return Ok(());
+    };
+    daemon.recorder.stop();
+    if daemon.restart && !(daemon.settings.run_as_admin && run_admin_task()) {
+        // Through Explorer, so administrator rights are not passed on.
+        open(&daemon.arguments.install.join("xuan.exe").to_string_lossy());
+    }
+    Ok(())
+}
+
+extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_HOTKEY => {
+            with(|daemon| match wparam.0 as i32 {
+                KEY_SEQUENCE => daemon.recorder.send(Job::PasteNext),
+                _ => daemon.toggle_panel(),
+            });
+        }
+        WM_CLIPBOARDUPDATE => {
+            with(|daemon| daemon.recorder.send(Job::Copied(source_program())));
+        }
+        SHOW_PANEL => {
+            with(|daemon| daemon.show_panel(&["--at-cursor"]));
+        }
+        RELOAD => return LRESULT(with(Daemon::reload).unwrap_or_default() as isize),
+        SUSPEND => {
+            for id in [KEY_PANEL, KEY_WIN_V, KEY_SEQUENCE] {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(window), id);
+                }
+            }
+        }
+        HINT => hint::show(Hint::decode(wparam.0, lparam.0)),
+        TRAY => match lparam.0 as u32 {
+            WM_LBUTTONUP => {
+                with(|daemon| daemon.show_panel(&["--at-cursor"]));
+            }
+            WM_RBUTTONUP => tray_menu(window),
+            _ => {}
+        },
+        RESTART | QUIT => {
+            with(|daemon| daemon.restart = message == RESTART);
+            unsafe {
+                let _ = DestroyWindow(window);
+            }
+        }
+        WM_DESTROY => {
+            with(|daemon| daemon.update_tray(NIM_DELETE));
+            unsafe {
+                let _ = RemoveClipboardFormatListener(window);
+                PostQuitMessage(0);
+            }
+        }
+        _ => {
+            // Explorer started again: the tray icon is gone and Win+V may have become available.
+            if with(|daemon| daemon.taskbar_created) == Some(message) {
+                with(|daemon| {
+                    daemon.update_tray(NIM_ADD);
+                    daemon.register_shortcuts();
+                });
+            }
+            return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+        }
+    }
+    LRESULT(0)
+}
+
+impl Daemon {
+    fn register_shortcuts(&self) -> usize {
+        let shortcuts = [
+            (KEY_PANEL, self.settings.panel_shortcut),
+            (KEY_SEQUENCE, self.settings.sequence_shortcut),
+            (
+                KEY_WIN_V,
+                Shortcut {
+                    modifiers: MOD_WIN.0,
+                    key: VK_V.0 as u32,
+                },
+            ),
+        ];
+        let mut working = 0;
+        for (id, shortcut) in shortcuts {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.window), id);
+                if id == KEY_WIN_V && !self.settings.take_win_v {
+                    continue;
+                }
+                // Holding the sequence shortcut must not paste everything at once.
+                let modifiers = HOT_KEY_MODIFIERS(shortcut.modifiers) | MOD_NOREPEAT;
+                if RegisterHotKey(Some(self.window), id, modifiers, shortcut.key).is_ok() {
+                    working |= id as usize;
+                }
+            }
+        }
+        working
+    }
+
+    fn reload(&mut self) -> usize {
+        let settings =
+            Store::open(&self.arguments.home().data()).and_then(|store| Settings::load(&store));
+        if let Ok(settings) = settings {
+            self.settings = settings;
+            self.recorder.send(Job::Settings(self.settings.clone()));
+            self.update_tray(NIM_MODIFY);
+        }
+        self.register_shortcuts()
+    }
+
+    fn toggle_panel(&self) {
+        match unsafe { FindWindowW(PANEL_CLASS, None) } {
+            Ok(panel) => unsafe {
+                let _ = PostMessageW(Some(panel), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            Err(_) => self.show_panel(&[]),
+        }
+    }
+
+    fn show_panel(&self, arguments: &[&str]) {
+        if let Ok(panel) = unsafe { FindWindowW(PANEL_CLASS, None) } {
+            unsafe {
+                let _ = SetForegroundWindow(panel);
+            }
+            return;
+        }
+        let Ok(program) = std::env::current_exe() else {
+            return;
+        };
+        let child = Command::new(program)
+            .arg("--panel")
+            .arg(format!("--install={}", self.arguments.install.display()))
+            .arg(format!("--target={}", paste::target_window().0 as isize))
+            .arg(format!("--start={}", crate::arguments::now()))
+            .args(
+                self.arguments
+                    .trace
+                    .as_ref()
+                    .map(|path| format!("--trace={path}")),
+            )
+            .args(arguments)
+            .spawn();
+        if let Ok(child) = child {
+            // The key press gave this process the right to take the focus; pass it on.
+            unsafe {
+                let _ = AllowSetForegroundWindow(child.id());
+            }
+        }
+    }
+
+    fn update_tray(&self, action: NOTIFY_ICON_MESSAGE) {
+        let paused = self.settings.paused;
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.window,
+            uID: TRAY_ID,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: TRAY,
+            ..Default::default()
+        };
+        let tip = if paused {
+            "Xuan（已暂停记录）"
+        } else {
+            "Xuan"
+        };
+        for (target, unit) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *target = unit;
+        }
+        unsafe {
+            let icon = if paused { ICON_PAUSED } else { ICON };
+            if let Ok(instance) = GetModuleHandleW(None)
+                && let Ok(icon) = LoadImageW(
+                    Some(instance.into()),
+                    PCWSTR(icon as usize as *const u16),
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXSMICON),
+                    GetSystemMetrics(SM_CYSMICON),
+                    LR_SHARED,
+                )
+            {
+                data.hIcon = HICON(icon.0);
+            }
+            let _ = Shell_NotifyIconW(action, &data);
+        }
+    }
+
+    fn toggle_pause(&mut self) -> Result<()> {
+        let store = Store::open(&self.arguments.home().data())?;
+        self.settings.paused = !self.settings.paused;
+        self.settings.save(&store)?;
+        self.recorder.send(Job::Settings(self.settings.clone()));
+        self.update_tray(NIM_MODIFY);
+        Ok(())
+    }
+}
+
+fn tray_menu(window: HWND) {
+    let Some(paused) = with(|daemon| daemon.settings.paused) else {
+        return;
+    };
+    let choice = unsafe { choose(window, paused) };
+    match choice {
+        Ok(MENU_OPEN) => {
+            with(|daemon| daemon.show_panel(&["--at-cursor"]));
+        }
+        Ok(MENU_PAUSE) => {
+            with(|daemon| daemon.toggle_pause());
+        }
+        Ok(MENU_SETTINGS) => {
+            with(|daemon| daemon.show_panel(&["--settings"]));
+        }
+        Ok(MENU_QUIT) => unsafe {
+            let _ = DestroyWindow(window);
+        },
+        _ => {}
+    }
+}
+
+unsafe fn choose(window: HWND, paused: bool) -> WinResult<usize> {
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("打开面板"))?;
+        let pause = if paused {
+            w!("继续记录")
+        } else {
+            w!("暂停记录")
+        };
+        AppendMenuW(menu, MF_STRING, MENU_PAUSE, pause)?;
+        AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("设置"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("退出"))?;
+        SetMenuDefaultItem(menu, MENU_OPEN as u32, 0)?;
+        let mut mouse = POINT::default();
+        GetCursorPos(&mut mouse)?;
+        // Without focus the menu would stay open when the user clicks elsewhere.
+        let _ = SetForegroundWindow(window);
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+        let choice = TrackPopupMenu(menu, flags, mouse.x, mouse.y, None, window, None);
+        let _ = DestroyMenu(menu);
+        Ok(choice.0 as usize)
+    }
+}
+
+/// Menus follow the system theme only after this call, which Windows does not document.
+fn allow_dark_menus() {
+    unsafe {
+        const SET_PREFERRED_APP_MODE: usize = 135;
+        const ALLOW_DARK: i32 = 1;
+        if let Ok(library) = LoadLibraryW(w!("uxtheme.dll"))
+            && let Some(function) =
+                GetProcAddress(library, PCSTR(SET_PREFERRED_APP_MODE as *const u8))
+        {
+            let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(function);
+            set_mode(ALLOW_DARK);
+        }
+    }
+}
+
+/// The program that just wrote to the clipboard, as far as Windows can tell.
+fn source_program() -> Option<PathBuf> {
+    // These write to the clipboard on behalf of the program the user sees.
+    const HELPERS: [&str; 6] = [
+        "msedgewebview2.exe",
+        "runtimebroker.exe",
+        "svchost.exe",
+        "rdpclip.exe",
+        "textinputhost.exe",
+        "applicationframehost.exe",
+    ];
+    unsafe {
+        let program = |window: HWND| process_path(process_id(window));
+        let owner = GetClipboardOwner()
+            .ok()
+            .filter(|window| !window.is_invalid())
+            .and_then(program);
+        let is_helper = |path: &PathBuf| {
+            path.file_name().is_some_and(|name| {
+                HELPERS.contains(&name.to_string_lossy().to_lowercase().as_str())
+            })
+        };
+        if let Some(owner) = owner.filter(|path| !is_helper(path)) {
+            return Some(owner);
+        }
+        let foreground = GetForegroundWindow();
+        // Store apps are hosted in a frame that belongs to another process.
+        let content = FindWindowExW(
+            Some(foreground),
+            None,
+            w!("Windows.UI.Core.CoreWindow"),
+            None,
+        );
+        program(content.unwrap_or(foreground))
+    }
+}

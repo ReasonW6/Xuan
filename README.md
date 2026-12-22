@@ -1,0 +1,48 @@
+# Xuan
+
+Windows 11 的剪贴板历史工具，用 Rust 和系统自带的绘图接口编写，不含浏览器内核。后台占用约 3 MB 内存，空闲时不使用 CPU。
+
+- 记录文本、富文本、图片和文件，显示来源应用，重复内容自动合并
+- 搜索、按类型筛选、收藏、分组
+- 顺序粘贴：连续复制几项，再用 `Alt+V` 依次粘贴
+- 云母、云母 Alt、亚克力材质，浓度可调，支持浅色和深色
+- 历史加密保存在本机，只有当前 Windows 账户能读取，不联网
+
+需要 Windows 11 22H2 或更高版本。界面为简体中文。
+
+## 快捷键
+
+| 按键 | 作用 |
+|---|---|
+| `Win+V` | 打开或关闭面板，需要在首次启动或设置中开启 |
+| `Ctrl+Alt+V` | 打开或关闭面板，可修改 |
+| `Alt+V` | 顺序粘贴，可修改 |
+
+面板中：
+
+| 按键 | 作用 |
+|---|---|
+| 直接打字 | 搜索 |
+| `↑` `↓` | 选择 |
+| `←` `→` | 切换类型和分组（搜索框为空时） |
+| `Enter` / `Shift+Enter` | 粘贴 / 粘贴为纯文本 |
+| `Ctrl+1` ～ `Ctrl+9` | 粘贴第几条可见的条目 |
+| `Tab` | 预览 |
+| `Ctrl+D` | 收藏 |
+| `Delete` | 删除 |
+| `Esc` | 关闭 |
+
+## 数据
+
+历史和设置在安装目录的 `data` 文件夹里；装在 `Program Files` 时在 `%LOCALAPPDATA%\Xuan`。可以在设置中更改位置。密钥由 Windows 账户保护，重装系统或换电脑后无法打开旧历史。
+
+## 构建
+
+需要 Rust（MSVC 工具链）、Windows SDK，制作安装包还需要 [NSIS](https://nsis.sourceforge.io) 3。
+
+```powershell
+cargo test
+.\installer\build.ps1    # 生成 dist\xuan-<版本>-setup.exe；makensis 不在 PATH 中时用 -MakeNsis 指定
+```
+
+方案见 [docs/spec.md](docs/spec.md)，术语见 [GLOSSARY.md](GLOSSARY.md)，技术决策见 [docs/adr](docs/adr)。
