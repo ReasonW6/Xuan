@@ -81,15 +81,31 @@ fn decoder(factory: &IWICImagingFactory, file: &(impl File + ?Sized)) -> Result<
 
 /// Whether a file contains more than what is shown of it, like an animation or several pages.
 pub fn has_more_frames(file: &(impl File + ?Sized)) -> bool {
+    const HEAD: usize = 1 << 16;
     let decoder = factory().and_then(|factory| decoder(&factory, file));
-    decoder.is_ok_and(|decoder| unsafe { decoder.GetFrameCount() }.is_ok_and(|count| count > 1))
+    let has_more = |decoder: IWICBitmapDecoder| {
+        let count = unsafe { decoder.GetFrameCount() };
+        count.is_ok_and(|count| count > 1)
+    };
+    let head = || file.stream().and_then(|stream| read_head(&stream, HEAD));
+    decoder.is_ok_and(has_more) || head().is_ok_and(|head| is_animated(&head))
 }
 
-/// Windows shows only one frame of these and does not tell that there are more.
-pub fn is_animated_png(file: &[u8]) -> bool {
-    let find = |part: &[u8], name: &[u8]| part.windows(4).position(|bytes| bytes == name);
-    let head = &file[..find(file, b"IDAT").unwrap_or(0)];
-    file.starts_with(b"\x89PNG") && find(head, b"acTL").is_some()
+/// Windows shows only one frame of animated PNG and AVIF files and does not tell that there are
+/// more, but their beginning does.
+fn is_animated(head: &[u8]) -> bool {
+    if head.starts_with(b"\x89PNG") {
+        let find = |name: &[u8]| head.windows(4).position(|bytes| bytes == name);
+        // The number of frames comes before the first of them.
+        return find(b"acTL").is_some_and(|at| find(b"IDAT").is_none_or(|data| at < data));
+    }
+    if head.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let length = head.iter().take(4);
+    let length = length.fold(0, |length, byte| length << 8 | usize::from(*byte));
+    let brands = head[..length.min(head.len())].chunks_exact(4).skip(2);
+    brands.into_iter().any(|brand| brand == b"avis")
 }
 
 /// The picture in a file and how a camera noted that it has to be turned.
@@ -348,8 +364,15 @@ unsafe fn read_stream(stream: &IStream) -> Result<Vec<u8>> {
     unsafe {
         let mut info = STATSTG::default();
         stream.Stat(&mut info, STATFLAG_NONAME)?;
+        read_head(stream, info.cbSize as usize)
+    }
+}
+
+/// The first bytes of a stream, or all of them if it is shorter.
+fn read_head(stream: &IStream, length: usize) -> Result<Vec<u8>> {
+    unsafe {
         stream.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut data = vec![0; info.cbSize as usize];
+        let mut data = vec![0; length];
         let mut length = 0;
         stream
             .Read(
@@ -470,12 +493,16 @@ pub mod tests {
             assert!(has_more_frames(&file));
         }
         let png = encode_png(&sample()).unwrap();
-        assert!(!has_more_frames(&png) && !is_animated_png(&png));
+        assert!(!has_more_frames(&png));
         // The chunk with the number of frames follows the header.
         let chunk = b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\xf3\x8d\x93\x70";
         let animated = [&png[..33], chunk, &png[33..]].concat();
-        assert!(is_animated_png(&animated));
-        assert!(!is_animated_png(b"acTL IDAT"));
+        assert!(has_more_frames(&animated));
+        // Major brand, version and other brands of an AVIF file.
+        assert!(is_animated(b"\0\0\0\x14ftypavis\0\0\0\0avif"));
+        assert!(is_animated(b"\0\0\0\x14ftypavif\0\0\0\0avis"));
+        assert!(!is_animated(b"\0\0\0\x14ftypavif\0\0\0\0mif1avis"));
+        assert!(!is_animated(b"acTL") && !is_animated(b""));
     }
 
     #[test]

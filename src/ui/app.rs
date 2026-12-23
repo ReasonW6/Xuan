@@ -645,10 +645,7 @@ impl App {
                 Edit::Moved
             }),
             Event::Deactivated => {
-                let ours = unsafe { GetForegroundWindow() } == self.window;
-                // While developing, the panel can stay open next to other windows.
-                let stays = self.busy || self.arguments.trace.is_some();
-                if !ours && !stays && matches!(self.view, View::List | View::Preview) {
+                if self.is_left() && matches!(self.view, View::List | View::Preview) {
                     self.close();
                 }
             }
@@ -684,6 +681,13 @@ impl App {
             }
             Event::Close => self.close_or_ask(),
         }
+    }
+
+    /// Whether the user went on to another window, which closes most pages.
+    pub fn is_left(&self) -> bool {
+        // While developing, the panel can stay open next to other windows.
+        let stays = self.busy || self.arguments.trace.is_some();
+        !stays && unsafe { GetForegroundWindow() } != self.window
     }
 
     /// Closes the panel unless that would throw changes away.
@@ -1648,4 +1652,63 @@ impl App {
 
 pub fn is_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(key.0 as i32) < 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::picture_from_pixels;
+    use crate::win::{test_dir, with_private_clipboard};
+
+    /// A panel that shows a history with one picture. Its window never has the focus.
+    fn app(name: &str, window: HWND, trace: Option<String>) -> App {
+        win::initialize_com();
+        let mut store = Store::open(&test_dir(name)).unwrap();
+        let settings = Settings {
+            welcomed: true,
+            ..Default::default()
+        };
+        let pixels = Pixels {
+            width: 3,
+            height: 2,
+            data: vec![255; 24],
+        };
+        let entry = picture_from_pixels(pixels).unwrap();
+        store.add(&entry, None, 1, settings.limit()).unwrap();
+        let arguments = Arguments {
+            trace,
+            ..Default::default()
+        };
+        App::new(arguments, window, (380, 560), 1.0, store, settings).unwrap()
+    }
+
+    fn wait_until(app: &mut App, is_done: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !is_done(app) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+            app.handle(Event::Loaded);
+        }
+    }
+
+    #[test]
+    fn saving_a_picture_closes_the_panel_if_the_user_went_on() {
+        // With a trace, the panel stays open next to other windows.
+        for (trace, closes) in [(None, true), (Some("NUL".to_owned()), false)] {
+            with_private_clipboard(move |window| {
+                let mut app = app("app-saving", window, trace);
+                let id = app.entries[0].id;
+                app.open_editor(id);
+                wait_until(&mut app, |app| app.view == View::Edit);
+                app.edit_command(Command::Turn);
+                app.edit_command(Command::Save);
+                app.handle(Event::Deactivated);
+                assert!(!app.closing && app.view == View::Edit);
+                wait_until(&mut app, |app| app.toast.is_some());
+                assert_eq!((app.closing, app.view == View::List), (closes, !closes));
+                let entry = &app.entries[0];
+                assert_eq!((entry.id, entry.width, entry.height), (id, 2, 3));
+            });
+        }
+    }
 }

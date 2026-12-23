@@ -745,7 +745,9 @@ impl App {
         let editor = self.editor.as_mut();
         let saving = editor.and_then(|editor| editor.saving.take_if(|it| it.ticket == ticket));
         if let Some(saving) = saving {
-            self.store_changes(entry, saving.closes);
+            // The page to return to would have closed when the user clicked somewhere else.
+            let closes = saving.closes || self.is_left();
+            self.store_changes(entry, closes);
         }
     }
 

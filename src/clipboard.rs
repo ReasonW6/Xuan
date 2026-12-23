@@ -556,8 +556,7 @@ fn picture_entry(png: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> Result<Option<Ne
 fn original_entry(file: Vec<u8>) -> Result<NewEntry> {
     let pixels = image::decode(&file)?;
     // Animations may begin with the same picture and still be different.
-    let has_more = image::has_more_frames(&file) || image::is_animated_png(&file);
-    let whole = has_more.then(|| identity("animation", file.clone()));
+    let whole = image::has_more_frames(&file).then(|| identity("animation", file.clone()));
     let mut entry = entry_of_pixels(pixels, (Format::Original, file))?;
     if let Some(whole) = whole {
         entry.identity = whole;
@@ -991,7 +990,12 @@ pub mod tests {
         let pixels = image::decode(&first).unwrap();
         let png = image::encode_png(&pixels).unwrap();
         assert_eq!(copy("d.gif", &first, Some(png.clone())), id);
-        assert_ne!(copy("e.png", &png, None), id);
+        let still = copy("e.png", &png, None);
+        assert_ne!(still, id);
+        // The chunk that only animations have follows the header.
+        let chunk = b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\xf3\x8d\x93\x70";
+        let animated = [&png[..33], chunk, &png[33..]].concat();
+        assert_ne!(copy("f.png", &animated, Some(png)), still);
     }
 
     #[test]
