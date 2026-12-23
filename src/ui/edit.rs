@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
@@ -11,10 +10,12 @@ use windows::core::PCWSTR;
 
 use super::KeyPress;
 use super::app::{Action, App, Focus, View};
-use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Rect, Style, rect};
+use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Place, Rect, Style, rect};
 use super::field::{Edit, Field};
+use super::frame::Growth;
 use super::html::MAX_LENGTH;
 use super::icons::Icon;
+use super::loader::{Original, Request};
 use super::look::{is_code, is_picture};
 use super::motion::{FAST, SMOOTH};
 use super::overlay::{Dialog, DialogKind};
@@ -22,9 +23,9 @@ use super::preview::Preview;
 use super::sketch::{Area, Point, Sketch, Step, arrow, frame};
 use super::widgets::Button;
 use crate::clipboard::Content;
-use crate::image;
-use crate::store::{Entry, Format, Kind, Store};
-use crate::win::{Result, now_ms};
+use crate::image::{self, Pixels};
+use crate::store::{Entry, Format, Kind};
+use crate::win::now_ms;
 
 const RADIUS: f32 = 12.0;
 const PADDING: f32 = 18.0;
@@ -63,14 +64,14 @@ pub enum Command {
 }
 
 pub struct Editor {
-    entry: i64,
+    pub entry: i64,
     /// The page to return to.
     from: View,
     pub scroll: f32,
     pub height: f32,
     body: Body,
-    /// Where the panel was before it grew for a picture.
-    pub before: Option<RECT>,
+    /// The panel grew for the picture.
+    pub growth: Option<Growth>,
 }
 
 enum Body {
@@ -90,6 +91,8 @@ struct TextBody {
     future: Vec<Field>,
     /// Letters typed one after another are undone together.
     typed: Option<Instant>,
+    /// The caret is behind the last character of a wrapped line, not before the next one.
+    ends_line: bool,
     /// Where the caret goes in lines above and below, however short the ones between are.
     column: Option<f32>,
     /// The caret moved and has to be scrolled into view.
@@ -132,25 +135,33 @@ impl TextBody {
         Self {
             original: field.text(),
             field,
-            has_long_breaks: text.contains("\r\n"),
+            // Text without any gets those of Windows.
+            has_long_breaks: text.contains("\r\n") || !text.contains('\n'),
             is_code: is_code(text),
             is_rich,
             layout: None,
             past: Vec::new(),
             future: Vec::new(),
             typed: None,
+            ends_line: false,
             column: None,
             reveal: false,
         }
     }
 
-    /// The text as it is stored.
-    fn text(&self) -> String {
-        let text = self.field.text();
+    /// Some of the text with its own line breaks.
+    fn stored(&self, text: String) -> String {
         if self.has_long_breaks {
             text.replace('\n', "\r\n")
         } else {
             text
+        }
+    }
+
+    fn caret(&self) -> Place {
+        Place {
+            unit: self.field.caret_unit(),
+            ends_line: self.ends_line,
         }
     }
 
@@ -160,7 +171,7 @@ impl TextBody {
         if edit == Edit::Ignored && !composed {
             return;
         }
-        (self.reveal, self.column) = (true, None);
+        (self.reveal, self.column, self.ends_line) = (true, None, false);
         if edit == Edit::Changed || composed {
             self.layout = None;
         }
@@ -194,7 +205,7 @@ impl TextBody {
         let Some(field) = from.pop() else { return };
         to.push(std::mem::replace(&mut self.field, field));
         (self.layout, self.typed, self.column) = (None, None, None);
-        self.reveal = true;
+        (self.reveal, self.ends_line) = (true, false);
     }
 
     fn line_height(&self) -> f32 {
@@ -215,27 +226,28 @@ impl TextBody {
             return false;
         };
         let line = self.line_height();
-        let (x, y) = layout.position(self.field.caret_unit());
+        let (x, y) = layout.position(self.caret());
         let middle = y + line / 2.0;
         let column = self.column.unwrap_or(x);
         let by_lines = |distance: f32| match middle + distance {
-            above if above < 0.0 => 0,
-            below if below > layout.height => usize::MAX,
-            at => layout.unit_at(column, at),
+            above if above < 0.0 => 0.into(),
+            below if below > layout.height => usize::MAX.into(),
+            at => layout.place_at(column, at),
         };
         let lines_per_page = (page / line).floor().max(1.0);
-        let (unit, keeps_column) = match key {
+        let (place, keeps_column): (Place, bool) = match key {
             VK_UP => (by_lines(-line), true),
             VK_DOWN => (by_lines(line), true),
             VK_PRIOR => (by_lines(-line * lines_per_page), true),
             VK_NEXT => (by_lines(line * lines_per_page), true),
-            VK_HOME if control => (0, false),
-            VK_END if control => (usize::MAX, false),
-            VK_HOME => (layout.unit_at(0.0, middle), false),
-            VK_END => (layout.unit_at(f32::MAX, middle), false),
+            VK_HOME if control => (0.into(), false),
+            VK_END if control => (usize::MAX.into(), false),
+            VK_HOME => (layout.place_at(0.0, middle), false),
+            VK_END => (layout.place_at(f32::MAX, middle), false),
             _ => return false,
         };
-        self.field.click(unit, select);
+        self.field.click(place.unit, select);
+        self.ends_line = place.ends_line;
         self.column = keeps_column.then_some(column);
         (self.reveal, self.typed) = (true, None);
         true
@@ -262,9 +274,12 @@ impl PictureBody {
         [0.0, 0.0, width as f32, height as f32]
     }
 
+    /// The picture has changed.
     fn reset_crop(&mut self) {
         self.crop = self.whole();
         self.bitmap = None;
+        // What the mouse was doing refers to the picture as it was.
+        self.gesture = None;
     }
 
     /// The part that the crop would keep, unless that is everything.
@@ -333,7 +348,7 @@ impl PictureBody {
                     let (x, y) = (from.0.clamp(0.0, width), from.1.clamp(0.0, height));
                     Gesture::Crop {
                         edges: (1, 1),
-                        from,
+                        from: (x, y),
                         before: [x, y, x, y],
                     }
                 }
@@ -440,7 +455,7 @@ fn dragged_crop(
             (moved.min(from), moved.max(from))
         }
         _ if edges == (0, 0) => {
-            let distance = distance.clamp(-from, length - to);
+            let distance = distance.max(-from).min(length - to);
             (from + distance, to + distance)
         }
         _ => (from, to),
@@ -451,36 +466,6 @@ fn dragged_crop(
 }
 
 impl Editor {
-    fn load(store: &Store, entry: &Entry, from: View) -> Result<Self> {
-        let body = match entry.kind {
-            Kind::Text | Kind::Link => {
-                if entry.length > MAX_LENGTH {
-                    return Err("内容太长，不能在这里修改".into());
-                }
-                let text = store.payload(entry.id, Format::Text)?.unwrap_or_default();
-                let text = String::from_utf8_lossy(&text);
-                Body::Text(Box::new(TextBody::new(&text, entry.rich)))
-            }
-            Kind::Image | Kind::Files => {
-                let file = if entry.kind == Kind::Image {
-                    store.picture(entry.id)?.unwrap_or_default()
-                } else {
-                    std::fs::read(&entry.preview).map_err(|_| "原文件已移动或删除，无法修改")?
-                };
-                let pixels = image::decode(&file).map_err(|_| "无法打开这张图片")?;
-                Body::Picture(Box::new(PictureBody::new(Sketch::new(pixels))))
-            }
-        };
-        Ok(Self {
-            entry: entry.id,
-            from,
-            scroll: 0.0,
-            height: 0.0,
-            body,
-            before: None,
-        })
-    }
-
     pub fn field(&mut self) -> Option<&mut Field> {
         match &mut self.body {
             Body::Text(body) => Some(&mut body.field),
@@ -495,9 +480,24 @@ impl Editor {
         }
     }
 
-    pub fn reveal_caret(&mut self) {
+    /// The mouse has put the caret somewhere.
+    pub fn caret_placed(&mut self, place: Place) {
         if let Body::Text(body) = &mut self.body {
             (body.reveal, body.column, body.typed) = (true, None, None);
+            body.ends_line = place.ends_line;
+        }
+    }
+
+    /// Whether the text was changed since its lines were measured.
+    pub fn lacks_lines(&self) -> bool {
+        matches!(&self.body, Body::Text(body) if body.layout.is_none())
+    }
+
+    /// Some of the text as other programs should get it.
+    pub fn stored(&self, text: String) -> String {
+        match &self.body {
+            Body::Text(body) => body.stored(text),
+            Body::Picture(_) => text,
         }
     }
 
@@ -544,23 +544,71 @@ impl App {
         let Some(entry) = self.entry(id).cloned() else {
             return;
         };
-        let editor = match Editor::load(&self.store, &entry, self.view) {
-            Ok(editor) => editor,
-            Err(error) => return self.notify(error.to_string()),
+        if !can_change(&entry) {
+            return self.notify("文件不能在这里修改");
+        }
+        let original = match entry.kind {
+            Kind::Text | Kind::Link => {
+                if entry.length > MAX_LENGTH {
+                    return self.notify("内容太长，不能在这里修改");
+                }
+                return match self.store.payload(id, Format::Text) {
+                    Ok(text) => {
+                        let text = text.unwrap_or_default();
+                        let text = String::from_utf8_lossy(&text);
+                        let body = TextBody::new(&text, entry.rich);
+                        self.show_editor(id, Body::Text(Box::new(body)));
+                    }
+                    Err(error) => self.notify(error.to_string()),
+                };
+            }
+            Kind::Image => match self.store.picture(id) {
+                Ok(file) => Original::Data(file.unwrap_or_default()),
+                Err(error) => return self.notify(error.to_string()),
+            },
+            Kind::Files => Original::File(entry.preview.into()),
         };
-        let size = match &editor.body {
+        // Reading a picture can take a while. The page opens when that is done.
+        self.opening = Some((id, self.view));
+        self.loader.request(Request::Open(id, original));
+    }
+
+    /// The picture that the user wants to change has been read.
+    pub fn picture_opened(&mut self, id: i64, picture: std::result::Result<Pixels, &str>) {
+        // Meanwhile the user may have done something else.
+        if self.opening != Some((id, self.view)) || self.entry(id).is_none() {
+            return;
+        }
+        self.opening = None;
+        match picture {
+            Ok(pixels) => {
+                let body = PictureBody::new(Sketch::new(pixels));
+                self.show_editor(id, Body::Picture(Box::new(body)));
+            }
+            Err(message) => self.notify(message),
+        }
+    }
+
+    fn show_editor(&mut self, id: i64, body: Body) {
+        let size = match &body {
             Body::Picture(body) => Some(body.sketch.size()),
             Body::Text(_) => None,
         };
+        self.close_menu();
         self.select_entry(id);
-        self.editor = Some(editor);
+        self.editor = Some(Editor {
+            entry: id,
+            from: self.view,
+            scroll: 0.0,
+            height: 0.0,
+            body,
+            growth: None,
+        });
         self.view = View::Edit;
         self.set_focus(self.page_focus());
-        if let Some(size) = size {
-            let before = self.grow_for(size);
-            if let Some(editor) = &mut self.editor {
-                editor.before = before;
-            }
+        let growth = size.and_then(|size| self.grow_for(size));
+        if let Some(editor) = &mut self.editor {
+            editor.growth = growth;
         }
     }
 
@@ -587,14 +635,15 @@ impl App {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        let (id, from, before) = (editor.entry, editor.from, editor.before.take());
-        if let Some(before) = before {
-            self.shrink_to(before);
+        let (id, from, growth) = (editor.entry, editor.from, editor.growth.take());
+        if let Some(growth) = growth {
+            self.shrink(growth);
         }
         self.view = View::List;
         if from == View::Preview
             && let Some(entry) = self.entry(id).cloned()
-            && let Ok(preview) = Preview::load(&self.store, &entry)
+            && let missing = self.files_missing(&entry)
+            && let Ok(preview) = Preview::load(&self.store, &entry, missing)
         {
             self.preview = Some(preview);
             self.view = View::Preview;
@@ -612,7 +661,7 @@ impl App {
         let id = editor.entry;
         let content = match &mut editor.body {
             Body::Text(body) => Ok(Content {
-                text: Some(body.text()),
+                text: Some(body.stored(body.field.text())),
                 ..Default::default()
             }),
             Body::Picture(body) => {
@@ -654,7 +703,7 @@ impl App {
             (Command::Redo, _) => editor.travel(false),
             (Command::Tool(tool), Body::Picture(body)) => {
                 body.apply_crop();
-                body.tool = tool;
+                (body.tool, body.gesture) = (tool, None);
             }
             (Command::Turn, Body::Picture(body)) => {
                 body.apply_crop();
@@ -708,7 +757,7 @@ impl App {
         };
         match (&mut editor.body, key) {
             (Body::Picture(body), VK_ESCAPE) if body.pending_crop().is_some() => {
-                body.crop = body.whole();
+                (body.crop, body.gesture) = (body.whole(), None);
             }
             (_, VK_ESCAPE) => self.leave_editor(false),
             (Body::Picture(body), VK_RETURN) => body.apply_crop(),
@@ -819,7 +868,7 @@ impl App {
         let theme = self.theme;
         let sheet = self.frame.sheet();
         let width = sheet.width - 2.0 * PADDING;
-        let line = body.line_height();
+        let (line, caret) = (body.line_height(), body.caret());
         let layout = body.layout.get_or_insert_with(|| {
             let text = body.field.display();
             if body.is_code {
@@ -829,7 +878,8 @@ impl App {
             }
         });
         layout.fit(width);
-        let (caret_x, caret_y) = layout.position(body.field.caret_unit());
+        let layout = &*layout;
+        let (caret_x, caret_y) = layout.position(caret);
         *height = layout.height.max(line) + 2.0 * PADDING;
         if std::mem::take(&mut body.reveal) {
             *target = target
@@ -1131,7 +1181,6 @@ fn draw_crop(canvas: &mut Canvas, area: Rect, [left, top, right, bottom]: [f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::Pixels;
     use crate::ui::field::Key;
 
     const PICTURE: (f32, f32) = (100.0, 50.0);
@@ -1182,6 +1231,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_crop_begins_at_the_edge_of_the_picture() {
+        let mut body = picture();
+        // 40 pixels of the panel to the left of the picture.
+        body.begin((-30.0, 40.0));
+        body.drag((110.0, 100.0));
+        assert_eq!(body.crop, [0.0, 10.0, 50.0, 40.0]);
+    }
+
+    #[test]
+    fn keys_that_change_the_picture_end_the_gesture() {
+        let mut body = picture();
+        body.crop = [10.6, 0.0, 60.4, 50.0];
+        body.begin((80.0, 70.0));
+        assert!(body.gesture.is_some());
+        // Enter, while the mouse still moves the crop.
+        body.apply_crop();
+        assert_eq!(body.sketch.size(), (49, 50));
+        body.drag((10.0, 70.0));
+        body.finish();
+        assert_eq!(body.pending_crop(), None);
+        // Even a crop that is larger than the picture is no reason to fail.
+        dragged_crop([10.0, 0.0, 60.0, 50.0], (0, 0), (5.0, 0.0), (49.0, 50.0));
+    }
+
+    #[test]
     fn a_click_does_not_crop_or_draw_shapes() {
         let mut body = picture();
         for tool in [Tool::Crop, Tool::Arrow, Tool::Frame, Tool::Mosaic] {
@@ -1194,6 +1268,13 @@ mod tests {
         body.begin((50.0, 40.0));
         body.finish();
         assert!(body.sketch.can_undo());
+    }
+
+    #[test]
+    fn line_breaks_stay_as_they_were() {
+        for (text, expected) in [("a", "\r\n"), ("a\nb", "\n"), ("a\r\nb", "\r\n")] {
+            assert_eq!(TextBody::new(text, false).stored("\n".into()), expected);
+        }
     }
 
     fn change(body: &mut TextBody, change: impl FnOnce(&mut Field) -> Edit) {
@@ -1209,12 +1290,13 @@ mod tests {
         for letter in ["a", "b", "\n", "c"] {
             change(&mut body, |field| field.insert(letter));
         }
-        assert_eq!(body.text(), "ab\r\nc一\r\n二");
+        let stored = |body: &TextBody| body.stored(body.field.text());
+        assert_eq!(stored(&body), "ab\r\nc一\r\n二");
         body.travel(true);
         assert_eq!(body.field.text(), "ab\n一\n二");
         body.travel(true);
         body.travel(true);
-        assert_eq!(body.text(), "一\r\n二");
+        assert_eq!(stored(&body), "一\r\n二");
         assert!(body.past.is_empty());
         body.travel(false);
         assert_eq!(body.field.text(), "ab一\n二");

@@ -162,8 +162,12 @@ pub fn run(arguments: Arguments) -> Result<()> {
                 DispatchMessageW(&message);
             }
             while let Some(event) = EVENTS.with_borrow_mut(VecDeque::pop_front) {
+                if app.needs_lines_for(&event) {
+                    app.draw(&mut canvas)?;
+                }
                 app.handle(event);
             }
+            app.take_pictures();
             if app.is_finished() {
                 app.finish();
                 return Ok(());

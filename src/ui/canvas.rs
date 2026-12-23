@@ -222,6 +222,24 @@ pub enum Align {
     End,
 }
 
+/// A boundary between characters, in UTF-16 units. Where a line is wrapped, the same boundary is
+/// behind its last character and before the first one of the next line.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    pub unit: usize,
+    /// Behind the last character of a wrapped line.
+    pub ends_line: bool,
+}
+
+impl From<usize> for Place {
+    fn from(unit: usize) -> Self {
+        Self {
+            unit,
+            ends_line: false,
+        }
+    }
+}
+
 /// Measured text that can be drawn repeatedly.
 #[derive(Clone)]
 pub struct Layout {
@@ -1103,19 +1121,42 @@ impl Layout {
         }
     }
 
-    /// Position of a text boundary, in UTF-16 units and pixels.
-    pub fn position(&self, unit: usize) -> (f32, f32) {
+    /// Position of a text boundary in pixels.
+    pub fn position(&self, place: impl Into<Place>) -> (f32, f32) {
+        let place = place.into();
+        let is_behind = place.ends_line && place.unit > 0;
+        let unit = place.unit - usize::from(is_behind);
         let (mut x, mut y) = (0.0, 0.0);
         let mut metrics = DWRITE_HIT_TEST_METRICS::default();
         unsafe {
-            let _ =
-                self.inner
-                    .HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut metrics);
+            let _ = self.inner.HitTestTextPosition(
+                unit as u32,
+                is_behind,
+                &mut x,
+                &mut y,
+                &mut metrics,
+            );
         }
         (x, y)
     }
 
-    pub fn unit_at(&self, x: f32, y: f32) -> usize {
+    /// Whether a character ends its line and is not just the last one that fits.
+    fn is_line_break(&self, unit: usize) -> bool {
+        let mut count = 0;
+        unsafe {
+            // Fails because there is no room for the result, but tells how much is needed.
+            let _ = self.inner.GetLineMetrics(None, &mut count);
+            let mut lines = vec![DWRITE_LINE_METRICS::default(); count as usize];
+            let _ = self.inner.GetLineMetrics(Some(&mut lines), &mut count);
+            let mut end = 0;
+            lines.iter().any(|line| {
+                end += line.length as usize;
+                (end - line.newlineLength as usize..end).contains(&unit)
+            })
+        }
+    }
+
+    pub fn place_at(&self, x: f32, y: f32) -> Place {
         let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
         let mut metrics = DWRITE_HIT_TEST_METRICS::default();
         unsafe {
@@ -1125,12 +1166,19 @@ impl Layout {
         }
         let unit = metrics.textPosition as usize;
         let after = unit + metrics.length as usize;
+        if !trailing.as_bool() {
+            return unit.into();
+        }
         // At the end of a line, the position after its last character is in the next one.
-        let is_next_line = || self.position(after).1 > metrics.top + metrics.height / 2.0;
-        if !trailing.as_bool() || is_next_line() {
-            unit
+        if self.position(after).1 <= metrics.top + metrics.height / 2.0 {
+            after.into()
+        } else if self.is_line_break(unit) {
+            unit.into()
         } else {
-            after
+            Place {
+                unit: after,
+                ends_line: true,
+            }
         }
     }
 
@@ -1192,7 +1240,11 @@ mod tests {
         assert_eq!([place(0), place(3)], [(0.0, 0.0), (0.0, 1.0)]);
         // Behind the last line break is one more line.
         assert_eq!(place(7), (0.0, 3.0));
-        let at = |x: f32, row: f32| layout.unit_at(x, (row + 0.5) * line);
+        let at = |x: f32, row: f32| {
+            let place = layout.place_at(x, (row + 0.5) * line);
+            assert!(!place.ends_line);
+            place.unit
+        };
         // To the right of a line is its end and not the start of the next one.
         assert_eq!([at(150.0, 0.0), at(150.0, 1.0), at(150.0, 2.0)], [2, 3, 6]);
         assert_eq!([at(0.0, 0.0), at(0.0, 2.0), at(0.0, 3.0)], [0, 4, 7]);
@@ -1201,10 +1253,16 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_lines_end_before_the_next_one() {
+    fn wrapped_lines_end_behind_their_last_character() {
         let layout = layout("一二三四五六七八", 60.0);
         let line = Style::Body.line_height();
-        let end = layout.unit_at(f32::MAX, line / 2.0);
-        assert!(end > 0 && layout.position(end).1.abs() < 1.0);
+        let end = layout.place_at(f32::MAX, line / 2.0);
+        assert!(end.unit > 1 && end.ends_line);
+        // The first character of the next line is at the same boundary.
+        let next = layout.place_at(0.0, line * 1.5);
+        assert_eq!(next, Place::from(end.unit));
+        let ((x, y), (next_x, next_y)) = (layout.position(end), layout.position(next));
+        assert!(x > 30.0 && y.abs() < 1.0, "{x} {y}");
+        assert!(next_x < 1.0 && (next_y - y - line).abs() < 1.0);
     }
 }

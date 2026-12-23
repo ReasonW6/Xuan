@@ -8,11 +8,12 @@ use super::edit::can_change;
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
 use super::list::{describe_time, file_name, local_time};
+use super::loader::{Original, Request};
 use super::look::{Look, has_files, is_code};
 use super::motion::SMOOTH;
 use super::widgets::Button;
 use crate::clipboard::exists;
-use crate::image;
+use crate::image::{self, Pixels};
 use crate::store::{Entry, Format, Kind, Store};
 use crate::win::{Result, now_ms};
 
@@ -26,9 +27,32 @@ enum Body {
     Text(Document, Option<Layout>),
     Code(String, Option<Layout>),
     Color(Color),
-    /// The picture as a file, its size, and decoded for the size of the panel.
-    Image(Vec<u8>, (u32, u32), Option<Bitmap>),
+    Image(Picture),
     Files(Vec<(PathBuf, bool)>),
+}
+
+struct Picture {
+    /// `None` if it cannot be read.
+    original: Option<Original>,
+    size: (u32, u32),
+    /// Decoded for the size of the panel.
+    bitmap: Option<Bitmap>,
+    /// Came from the loader and has to become the bitmap.
+    loaded: Option<Pixels>,
+    /// The size that the loader was asked for.
+    asked: [u32; 2],
+}
+
+impl Picture {
+    fn new(original: Option<Original>, size: (u32, u32), loaded: Option<Pixels>) -> Self {
+        Self {
+            original,
+            size,
+            bitmap: None,
+            loaded,
+            asked: [0, 0],
+        }
+    }
 }
 
 pub struct Preview {
@@ -40,17 +64,24 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn load(store: &Store, entry: &Entry) -> Result<Self> {
+    /// `missing` tells what is known about the file of the entry, if it is only one.
+    pub fn load(store: &Store, entry: &Entry, missing: bool) -> Result<Self> {
         let payload = |format| store.payload(entry.id, format);
         let text = |data: Vec<u8>| String::from_utf8_lossy(&data).into_owned();
-        // Pictures that are too large for the history are read from their file.
+        let size = (entry.width, entry.height);
+        let dimensions = format!("{}×{}", size.0, size.1);
+        // Pictures that are too large for the history are read from their file. That can take a
+        // while, so the small version stands in for them.
         if entry.kind == Kind::Files
             && Look::of(entry) == Look::Image
-            && let Ok(file) = std::fs::read(&entry.preview)
-            && let Ok(size) = image::size_of_file(&file)
+            && entry.width > 0
+            && !missing
         {
-            let (body, details) = Self::image(file, size);
-            return Ok(Self::new(entry.id, body, details));
+            let small = payload(Format::Thumbnail)?;
+            let small = small.and_then(|file| image::decode_premultiplied(&file).ok());
+            let original = Original::File(PathBuf::from(&entry.preview));
+            let body = Body::Image(Picture::new(Some(original), size, small));
+            return Ok(Self::new(entry.id, body, dimensions));
         }
         let (body, details) = match entry.kind {
             Kind::Text | Kind::Link => {
@@ -78,14 +109,24 @@ impl Preview {
                 }
             }
             Kind::Image => {
-                let file = store.picture(entry.id)?.unwrap_or_default();
-                Self::image(file, (entry.width, entry.height))
+                let file = store.picture(entry.id)?;
+                let length = file.as_ref().map_or(0, Vec::len);
+                let details = format!("{dimensions}，{}", format_size(length as i64));
+                let picture = Picture::new(file.map(Original::Data), size, None);
+                (Body::Image(picture), details)
             }
             Kind::Files => {
                 let list = payload(Format::Files)?.map(text).unwrap_or_default();
                 let files: Vec<_> = list
                     .lines()
-                    .map(|line| (PathBuf::from(line), exists(Path::new(line))))
+                    .map(|line| {
+                        let is_there = if entry.length == 1 {
+                            !missing
+                        } else {
+                            exists(Path::new(line))
+                        };
+                        (PathBuf::from(line), is_there)
+                    })
                     .collect();
                 let missing = files.iter().filter(|(_, exists)| !exists).count();
                 let mut details = format!("{} 个文件", files.len());
@@ -98,9 +139,13 @@ impl Preview {
         Ok(Self::new(entry.id, body, details))
     }
 
-    fn image(file: Vec<u8>, size: (u32, u32)) -> (Body, String) {
-        let details = format!("{}×{}，{}", size.0, size.1, format_size(file.len() as i64));
-        (Body::Image(file, size, None), details)
+    /// The loader has read the picture and knows how large its file is.
+    pub fn picture_loaded(&mut self, pixels: Pixels, length: u64) {
+        if let Body::Image(picture) = &mut self.body {
+            let (width, height) = picture.size;
+            self.details = format!("{width}×{height}，{}", format_size(length as i64));
+            picture.loaded = Some(pixels);
+        }
     }
 
     fn new(entry: i64, body: Body, details: String) -> Self {
@@ -187,26 +232,38 @@ impl App {
                 preview.height = 0.0;
                 self.draw_color(canvas, *color);
             }
-            Body::Image(file, size, picture) => {
-                let size = self.picture_size(*size, 1.0);
-                let height = size[1] + 28.0;
+            Body::Image(picture) => {
+                let size = self.picture_size(picture.size, 1.0);
                 let pixels = size.map(|length| (length * self.scale).round() as u32);
                 // Decoding takes too long for every step while the panel changes its size.
-                let fits = picture.as_ref().is_some_and(|picture| {
+                let bitmap = |pixels: Pixels| canvas.create_bitmap(&pixels);
+                if let Some(Ok(loaded)) = picture.loaded.take().map(bitmap) {
+                    picture.bitmap = Some(loaded);
+                }
+                let fits = picture.bitmap.as_ref().is_some_and(|picture| {
                     let size = unsafe { picture.GetPixelSize() };
                     [size.width, size.height] == pixels || self.drag.is_some()
                 });
-                if !fits && !file.is_empty() {
-                    let all = (0, 0, pixels[0], pixels[1]);
-                    let bitmap = image::resize(file, (pixels[0], pixels[1]), all)
-                        .and_then(|pixels| canvas.create_bitmap(&pixels));
-                    *picture = bitmap.ok();
-                    if picture.is_none() {
-                        // It would fail again with every frame.
-                        file.clear();
+                let [width, height] = pixels;
+                match &picture.original {
+                    Some(Original::Data(file)) if !fits => {
+                        let all = (0, 0, width, height);
+                        let resized = image::resize(file, (width, height), all);
+                        picture.bitmap = resized.and_then(bitmap).ok();
+                        if picture.bitmap.is_none() {
+                            // It would fail again with every frame.
+                            picture.original = None;
+                        }
                     }
+                    Some(Original::File(path)) if !fits && picture.asked != pixels => {
+                        picture.asked = pixels;
+                        let path = path.clone();
+                        self.loader
+                            .request(Request::View(entry.id, path, (width, height)));
+                    }
+                    _ => {}
                 }
-                preview.height = height;
+                preview.height = size[1] + 28.0;
                 let snap = |value: f32| (value * self.scale).round() / self.scale;
                 let area = rect(
                     snap(self.frame.sheet().x + (self.frame.sheet().width - size[0]) / 2.0),
@@ -218,7 +275,7 @@ impl App {
                     size[0],
                     size[1],
                 );
-                let Some(bitmap) = picture else {
+                let Some(bitmap) = &picture.bitmap else {
                     canvas.icon(Icon::Image, 40.0, self.frame.sheet(), theme.icon);
                     self.finish_preview(canvas, &entry, preview, scroll, clip);
                     return;

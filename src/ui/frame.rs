@@ -93,6 +93,13 @@ pub struct WindowDrag {
     before: Frame,
 }
 
+/// The panel was made larger for a picture.
+pub struct Growth {
+    before: RECT,
+    after: RECT,
+    scale: f32,
+}
+
 /// The size to remember. A side that was not changed may be shorter than the remembered one only
 /// because the screen is too small for it.
 fn changed_size(stored: PanelSize, before: Frame, after: Frame) -> PanelSize {
@@ -144,6 +151,23 @@ fn dragged(area: RECT, edges: (i32, i32), (dx, dy): (i32, i32), minimum: (i32, i
 
 /// The panel with enough room for a picture, around the same middle. Without need it stays as it
 /// is.
+/// Where something with this length begins if it has the same middle, but within some limits.
+fn around_middle((from, to): (i32, i32), length: i32, (start, end): (i32, i32)) -> i32 {
+    ((from + to) / 2 - length / 2).min(end - length).max(start)
+}
+
+/// A panel that shrinks where the user moved it: below the same point of its upper edge.
+fn shrunk(area: RECT, work: RECT, (width, height): (i32, i32)) -> RECT {
+    let left = around_middle((area.left, area.right), width, (work.left, work.right));
+    let top = area.top.min(work.bottom - height).max(work.top);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
 fn grown(before: RECT, work: RECT, picture: (u32, u32), around: (i32, i32)) -> RECT {
     let (width, height) = (before.right - before.left, before.bottom - before.top);
     // Some of the screen stays visible around the panel.
@@ -164,13 +188,9 @@ fn grown(before: RECT, work: RECT, picture: (u32, u32), around: (i32, i32)) -> R
     let needed = |length: f32, around: i32| (length * factor).ceil() as i32 + around;
     let width = needed(across, around.0).clamp(width, most_width);
     let height = needed(down, around.1).clamp(height, most_height);
-    let place = |from: i32, to: i32, length: i32, start: i32, end: i32| {
-        let middle = (from + to) / 2;
-        (middle - length / 2).min(end - length).max(start)
-    };
     let (left, top) = (
-        place(before.left, before.right, width, work.left, work.right),
-        place(before.top, before.bottom, height, work.top, work.bottom),
+        around_middle((before.left, before.right), width, (work.left, work.right)),
+        around_middle((before.top, before.bottom), height, (work.top, work.bottom)),
     );
     if (width, height) == (before.right - before.left, before.bottom - before.top) {
         return before;
@@ -261,7 +281,7 @@ impl App {
 
     fn has_grown(&self) -> bool {
         let editor = self.editor.as_ref();
-        editor.is_some_and(|editor| editor.before.is_some())
+        editor.is_some_and(|editor| editor.growth.is_some())
     }
 
     /// Whether the mouse is changing the size at the moment.
@@ -269,9 +289,8 @@ impl App {
         matches!(&self.drag, Some(Drag::Window(drag)) if drag.edges != (0, 0))
     }
 
-    /// Makes room for changing a picture, as far as the screen allows. Returns where the panel was
-    /// before if it changed.
-    pub fn grow_for(&mut self, picture: (u32, u32)) -> Option<RECT> {
+    /// Makes room for changing a picture, as far as the screen allows.
+    pub fn grow_for(&mut self, picture: (u32, u32)) -> Option<Growth> {
         let before = self.window_area();
         let work = work_area(unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) });
         let sheet = self.frame.sheet();
@@ -284,12 +303,32 @@ impl App {
             return None;
         }
         self.place_window(area);
-        Some(before)
+        Some(Growth {
+            before,
+            after: area,
+            scale: self.scale,
+        })
     }
 
     /// Undoes [`grow_for`](Self::grow_for).
-    pub fn shrink_to(&mut self, before: RECT) {
-        self.place_window(before);
+    pub fn shrink(&mut self, growth: Growth) {
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = growth.before;
+        let now = self.window_area();
+        let area = if now == growth.after && self.scale == growth.scale {
+            growth.before
+        } else {
+            // Moved, perhaps to a screen with another scale.
+            let pixels = |length: i32| (length as f32 * self.scale / growth.scale).round() as i32;
+            let monitor = unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) };
+            let size = (pixels(right - left), pixels(bottom - top));
+            shrunk(now, work_area(monitor), size)
+        };
+        self.place_window(area);
         // Some may have been made for the large panel.
         self.pictures.clear();
     }
@@ -425,6 +464,29 @@ mod tests {
         assert_eq!(size(frame(520.0, 1024.0)), (520, 1200));
         assert_eq!(size(frame(600.0, 1024.0)), (600, 1200));
         assert_eq!(size(frame(520.0, 800.0)), (520, 800));
+    }
+
+    #[test]
+    fn a_moved_panel_shrinks_where_it_is() {
+        let work = RECT {
+            left: 1920,
+            top: 0,
+            right: 5760,
+            bottom: 2080,
+        };
+        let area = RECT {
+            left: 2000,
+            top: 300,
+            right: 4000,
+            bottom: 1900,
+        };
+        let shrunk = |area| {
+            let area = shrunk(area, work, (760, 1120));
+            [area.left, area.top, area.right, area.bottom]
+        };
+        assert_eq!(shrunk(area), [2620, 300, 3380, 1420]);
+        let low = RECT { top: 1800, ..area };
+        assert_eq!(shrunk(low), [2620, 960, 3380, 2080]);
     }
 
     #[test]

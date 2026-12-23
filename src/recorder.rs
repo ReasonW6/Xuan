@@ -1,6 +1,9 @@
-//! The thread that records copies and performs sequential pastes, strictly one after another.
+//! Recording copies and performing sequential pastes, strictly one after another.
+//!
+//! One thread takes every copy off the clipboard as soon as it is announced, because the next one
+//! replaces it. Another one does what takes longer.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,17 +34,38 @@ pub enum Job {
     Stop,
 }
 
+/// A copy as it was found on the clipboard.
+struct Copied {
+    content: Content,
+    program: Option<PathBuf>,
+    time: i64,
+}
+
+/// What is left to do after the clipboard was read.
+enum Task {
+    Record(Copied),
+    PasteNext,
+    Settings(Settings),
+    Stop,
+}
+
 pub struct Recorder {
     jobs: Sender<Job>,
-    thread: JoinHandle<()>,
+    threads: [JoinHandle<()>; 2],
 }
 
 impl Recorder {
     /// `window` belongs to this process and receives the hints.
     pub fn start(home: Home, settings: Settings, window: HWND) -> Self {
         let (jobs, queue) = channel();
+        let (tasks, work) = channel();
+        let listener = Listener {
+            settings: settings.clone(),
+            sequence: 0,
+        };
+        let listener = std::thread::spawn(move || listener.run(&queue, &tasks));
         let window = window.0 as isize;
-        let thread = std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             win::initialize_com();
             let window = HWND(window as *mut _);
             Worker {
@@ -50,11 +74,13 @@ impl Recorder {
                 window,
                 round: Round::default(),
                 pending: None,
-                sequence: 0,
             }
-            .run(&queue);
+            .run(&work);
         });
-        Self { jobs, thread }
+        Self {
+            jobs,
+            threads: [listener, worker],
+        }
     }
 
     pub fn send(&self, job: Job) {
@@ -63,7 +89,55 @@ impl Recorder {
 
     pub fn stop(self) {
         self.send(Job::Stop);
-        let _ = self.thread.join();
+        for thread in self.threads {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Listener {
+    settings: Settings,
+    sequence: u32,
+}
+
+impl Listener {
+    fn run(mut self, queue: &Receiver<Job>, tasks: &Sender<Task>) {
+        for job in queue {
+            let task = match job {
+                Job::Copied(program) => match self.take(program, now_ms()) {
+                    Some(copy) => Task::Record(copy),
+                    None => continue,
+                },
+                Job::PasteNext => Task::PasteNext,
+                Job::Settings(settings) => {
+                    self.settings = settings.clone();
+                    Task::Settings(settings)
+                }
+                Job::Stop => Task::Stop,
+            };
+            let ends = matches!(task, Task::Stop);
+            if tasks.send(task).is_err() || ends {
+                return;
+            }
+        }
+    }
+
+    /// What was copied, unless it is not to be recorded.
+    fn take(&mut self, program: Option<PathBuf>, time: i64) -> Option<Copied> {
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if sequence == self.sequence || clipboard::is_ours() {
+            return None;
+        }
+        self.sequence = sequence;
+        let is_excluded = |path: &PathBuf| self.settings.excludes(path);
+        if self.settings.paused || program.as_ref().is_some_and(is_excluded) {
+            return None;
+        }
+        Some(Copied {
+            content: clipboard::read().ok()?,
+            program,
+            time,
+        })
     }
 }
 
@@ -75,23 +149,29 @@ struct Pending {
     sequence: u32,
 }
 
+impl Pending {
+    /// Whether the pasted entry still is on the clipboard.
+    fn is_there(&self) -> bool {
+        self.sequence == unsafe { GetClipboardSequenceNumber() }
+    }
+}
+
 struct Worker {
     home: Home,
     settings: Settings,
     window: HWND,
     round: Round,
     pending: Option<Pending>,
-    sequence: u32,
 }
 
 impl Worker {
-    fn run(mut self, queue: &Receiver<Job>) {
+    fn run(mut self, queue: &Receiver<Task>) {
         loop {
-            let job = match &self.pending {
+            let task = match &self.pending {
                 Some(pending) => {
                     match queue.recv_timeout(pending.due.saturating_duration_since(Instant::now()))
                     {
-                        Ok(job) => job,
+                        Ok(task) => task,
                         Err(RecvTimeoutError::Timeout) => {
                             self.restore();
                             win::trim_memory();
@@ -101,16 +181,16 @@ impl Worker {
                     }
                 }
                 None => match queue.recv() {
-                    Ok(job) => job,
+                    Ok(task) => task,
                     Err(_) => return,
                 },
             };
             // A failed copy or paste must not stop later ones.
-            let _ = match job {
-                Job::Copied(program) => self.record(program.as_deref(), now_ms()),
-                Job::PasteNext => self.paste_next(),
-                Job::Settings(settings) => self.apply(settings),
-                Job::Stop => {
+            let _ = match task {
+                Task::Record(copy) => self.record(copy),
+                Task::PasteNext => self.paste_next(),
+                Task::Settings(settings) => self.apply(settings),
+                Task::Stop => {
                     self.restore();
                     return;
                 }
@@ -132,22 +212,15 @@ impl Worker {
         store.enforce(self.settings.limit())
     }
 
-    fn record(&mut self, program: Option<&Path>, now: i64) -> Result<()> {
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence == self.sequence || clipboard::is_ours() {
-            return Ok(());
-        }
-        self.sequence = sequence;
+    fn record(&mut self, copy: Copied) -> Result<()> {
         // The user copied something new, which now is what Ctrl+V has to paste.
         self.pending = None;
-        if self.settings.paused || program.is_some_and(|path| self.settings.excludes(path)) {
-            return Ok(());
-        }
-        let mut content = clipboard::read()?;
+        let (mut content, now) = (copy.content, copy.time);
         content.read_picture_file(self.settings.limit());
         let Some(entry) = content.into_entry()? else {
             return Ok(());
         };
+        let program = copy.program.as_deref();
         let name = program.map(win::program_name);
         let source = program.zip(name.as_deref());
         let (_lock, mut store) = self.open()?;
@@ -183,7 +256,8 @@ impl Worker {
         let Some((content, progress)) = self.next_content()? else {
             return Ok(());
         };
-        let original = match self.pending.take() {
+        // Something newer may be there that is not recorded.
+        let original = match self.pending.take().filter(Pending::is_there) {
             Some(pending) => pending.content,
             None => clipboard::read()?,
         };
@@ -205,7 +279,7 @@ impl Worker {
 
     fn restore(&mut self) {
         if let Some(pending) = self.pending.take()
-            && pending.sequence == unsafe { GetClipboardSequenceNumber() }
+            && pending.is_there()
         {
             let _ = clipboard::write(self.window, &pending.content);
         }
@@ -223,6 +297,7 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::win::{initialize_com, test_dir, with_private_clipboard};
+    use std::path::Path;
 
     fn text(text: &str) -> Content {
         Content {
@@ -256,6 +331,12 @@ mod tests {
             window,
             round: Round::default(),
             pending: None,
+        }
+    }
+
+    fn listener() -> Listener {
+        Listener {
+            settings: Settings::default(),
             sequence: 0,
         }
     }
@@ -263,21 +344,22 @@ mod tests {
     #[test]
     fn records_copies_with_source_but_not_its_own_or_excluded_ones() {
         with_private_clipboard(|window| {
-            let mut worker = worker("recorder", window);
-            worker.settings.excluded = vec!["C:\\secret.exe".into()];
-            let notepad = Path::new("C:\\Windows\\notepad.exe");
+            let (mut listener, mut worker) = (listener(), worker("recorder", window));
+            listener.settings.excluded = vec!["C:\\secret.exe".into()];
+            let notepad = || Some("C:\\Windows\\notepad.exe".into());
             copy("one");
-            worker.record(Some(notepad), 1000).unwrap();
-            worker.record(Some(notepad), 1001).unwrap();
+            let copied = listener.take(notepad(), 1000).unwrap();
+            // Announced twice.
+            assert!(listener.take(notepad(), 1001).is_none());
+            worker.record(copied).unwrap();
             clipboard::write(window, &text("ours")).unwrap();
-            worker.record(None, 2000).unwrap();
+            assert!(listener.take(None, 2000).is_none());
             copy("hidden");
-            worker
-                .record(Some(Path::new("c:\\SECRET.exe")), 3000)
-                .unwrap();
-            worker.settings.paused = true;
+            let secret = Some("c:\\SECRET.exe".into());
+            assert!(listener.take(secret, 3000).is_none());
+            listener.settings.paused = true;
             copy("paused");
-            worker.record(Some(notepad), 4000).unwrap();
+            assert!(listener.take(notepad(), 4000).is_none());
 
             let (_lock, store) = worker.open().unwrap();
             let entries = store.entries().unwrap();
@@ -289,13 +371,56 @@ mod tests {
     }
 
     #[test]
+    fn copies_keep_their_source_however_long_recording_takes() {
+        with_private_clipboard(|window| {
+            let (mut listener, mut worker) = (listener(), worker("recorder-busy", window));
+            let mut waiting = Vec::new();
+            for (index, name) in ["one", "two"].iter().enumerate() {
+                copy(name);
+                let program = Some(format!("C:\\{name}.exe").into());
+                waiting.extend(listener.take(program, now_ms() + index as i64));
+            }
+            for copied in waiting {
+                worker.record(copied).unwrap();
+            }
+            let (_lock, store) = worker.open().unwrap();
+            let sources = store.sources().unwrap();
+            let entries = store.entries().unwrap();
+            let recorded: Vec<_> = entries
+                .iter()
+                .map(|entry| (&*entry.preview, &*sources[&entry.source.unwrap()].path))
+                .collect();
+            let path = |path| Path::new(path);
+            assert_eq!(
+                recorded,
+                [("two", path("C:\\two.exe")), ("one", path("C:\\one.exe"))]
+            );
+        });
+    }
+
+    #[test]
+    fn the_threads_pass_everything_on_and_end() {
+        with_private_clipboard(|window| {
+            initialize_com();
+            let home = Home::new(&test_dir("recorder-threads"));
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
+            copy("last");
+            recorder.send(Job::Copied(None));
+            recorder.stop();
+            let store = Store::open(&home.data()).unwrap();
+            assert_eq!(store.entries().unwrap()[0].preview, "last");
+        });
+    }
+
+    #[test]
     fn sequence_skips_deleted_entries_and_repeats() {
         with_private_clipboard(|window| {
-            let mut worker = worker("recorder-sequence", window);
+            let (mut listener, mut worker) = (listener(), worker("recorder-sequence", window));
             let start = now_ms();
             for (index, content) in ["a", "b", "a", "c"].iter().enumerate() {
                 copy(content);
-                worker.record(None, start + index as i64 * 1000).unwrap();
+                let copied = listener.take(None, start + index as i64 * 1000);
+                worker.record(copied.unwrap()).unwrap();
             }
             let doomed = {
                 let (_lock, mut store) = worker.open().unwrap();

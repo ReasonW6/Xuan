@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::canvas::{Align, Bitmap, Canvas, Rect, rect};
-use super::edit::{Command, Editor, can_change};
+use super::edit::{Command, Editor};
 use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
 use super::icons::Icon;
@@ -182,6 +182,10 @@ pub struct App {
     loaded_icons: Vec<(PathBuf, Option<Pixels>)>,
     /// The same for pictures in the list.
     pub loaded_pictures: Vec<(i64, Pixels)>,
+    /// Picture files that have been read, for their entries.
+    read_pictures: Vec<(i64, PictureFile)>,
+    /// The picture that is being read to change it, and the page on which the user wanted that.
+    pub opening: Option<(i64, View)>,
     /// The selection moved with the keyboard and has to be scrolled into view.
     pub reveal_selection: bool,
     /// Entries that disappear for good when the undo message does.
@@ -272,6 +276,8 @@ impl App {
             tip_visible: false,
             loaded_icons: Vec::new(),
             loaded_pictures: Vec::new(),
+            read_pictures: Vec::new(),
+            opening: None,
             reveal_selection: false,
             deleted: Vec::new(),
             source_icons: HashMap::new(),
@@ -570,10 +576,29 @@ impl App {
 
     // ---- input ----
 
+    /// Whether an event means the lines of a text that was changed after they were drawn.
+    pub fn needs_lines_for(&self, event: &Event) -> bool {
+        let moves = match event {
+            Event::Key(press) => matches!(
+                press.key,
+                VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END
+            ),
+            Event::MouseDown(..) => true,
+            _ => false,
+        };
+        moves && self.view == View::Edit && self.editor.as_ref().is_some_and(Editor::lacks_lines)
+    }
+
     pub fn handle(&mut self, event: Event) {
         let was_dirty = std::mem::replace(&mut self.dirty, true);
         if self.closing {
             return;
+        }
+        if matches!(
+            event,
+            Event::Key(_) | Event::MouseDown(..) | Event::RightClick(..)
+        ) {
+            self.opening = None;
         }
         match event {
             Event::MouseMove(x, y) => {
@@ -768,13 +793,13 @@ impl App {
         else {
             return;
         };
-        let unit = layout.unit_at(x - left, y - top);
+        let place = layout.place_at(x - left, y - top);
         if let Some(field) = self.field(focus) {
-            field.click(unit, select);
+            field.click(place.unit, select);
         }
         // Dragging out of the visible part scrolls.
         if let Some(editor) = self.editor.as_mut().filter(|_| focus == Focus::Content) {
-            editor.reveal_caret();
+            editor.caret_placed(place);
         }
     }
 
@@ -1022,8 +1047,8 @@ impl App {
                 }
             }
             VK_E if control => {
-                if let Some(entry) = self.selected_entry().filter(|entry| can_change(entry)) {
-                    self.perform(Action::Change(entry.id));
+                if let Some(id) = selected {
+                    self.perform(Action::Change(id));
                 }
             }
             VK_D if control => {
@@ -1093,7 +1118,16 @@ impl App {
                 let Some(field) = self.focus.and_then(|focus| self.field(focus)) else {
                     return;
                 };
-                let text = Some(field.selected_text()).filter(|text| !text.is_empty());
+                let text = field.selected_text();
+                let text = match self
+                    .editor
+                    .as_ref()
+                    .filter(|_| self.focus == Some(Focus::Content))
+                {
+                    Some(editor) => editor.stored(text),
+                    None => text,
+                };
+                let text = Some(text).filter(|text| !text.is_empty());
                 if text.is_some() {
                     let content = Content {
                         text,
@@ -1133,7 +1167,8 @@ impl App {
             Action::PastePlain(id) => self.paste(id, true),
             Action::OpenPreview(id) => {
                 if let Some(entry) = self.entry(id).cloned() {
-                    self.preview = Preview::load(&self.store, &entry).ok();
+                    let missing = self.files_missing(&entry);
+                    self.preview = Preview::load(&self.store, &entry, missing).ok();
                     if self.preview.is_some() {
                         self.set_focus(None);
                         self.view = View::Preview;
@@ -1466,7 +1501,14 @@ impl App {
                     self.loaded_pictures
                         .extend(pixels.map(|pixels| (id, pixels)));
                 }
-                Loaded::PictureFile(id, picture) => self.take_picture(id, picture),
+                Loaded::PictureFile(id, picture) => self.read_pictures.push((id, picture)),
+                Loaded::View(id, picture) => {
+                    let preview = self.preview.as_mut().filter(|preview| preview.entry == id);
+                    if let (Some(preview), Some((pixels, length))) = (preview, picture) {
+                        preview.picture_loaded(pixels, length);
+                    }
+                }
+                Loaded::Open(id, picture) => self.picture_opened(id, picture),
                 Loaded::MissingFiles(id, missing) => {
                     self.missing.insert(id, missing);
                 }
@@ -1478,12 +1520,55 @@ impl App {
         }
     }
 
-    /// A picture that was copied as a file has been read.
+    /// Gives entries the pictures that have been read from their files.
+    pub fn take_pictures(&mut self) {
+        // That can make two entries one. If one of them was deleted and may still come back, the
+        // other one would be lost with it.
+        if self.deleted.is_empty() {
+            for (id, picture) in std::mem::take(&mut self.read_pictures) {
+                self.take_picture(id, picture);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// An entry became one with another. What the user does with it goes on with that one.
+    fn follow(&mut self, gone: i64, kept: i64) {
+        self.forget(gone);
+        let selected = self
+            .shown
+            .get(self.selected)
+            .map(|index| &mut self.entries[*index].id);
+        let editor = self.editor.as_mut().map(|editor| &mut editor.entry);
+        let preview = self.preview.as_mut().map(|preview| &mut preview.entry);
+        let opening = self.opening.as_mut().map(|(id, _)| id);
+        let new_group = match self.dialog.as_mut().map(|dialog| &mut dialog.kind) {
+            Some(DialogKind::NewGroup(Some(id))) => Some(id),
+            _ => None,
+        };
+        for id in [selected, editor, preview, opening, new_group]
+            .into_iter()
+            .flatten()
+        {
+            if *id == gone {
+                *id = kept;
+            }
+        }
+        let menu = self.menu.as_ref();
+        if menu.is_some_and(|menu| menu.owner == Some(gone)) {
+            self.close_menu();
+        }
+    }
+
     fn take_picture(&mut self, id: i64, picture: PictureFile) {
         let result = match picture {
             PictureFile::Entry(entry) => {
                 let limit = self.settings.limit();
-                self.store.replace(id, &entry, limit).map(|_| ())
+                self.store.complete(id, &entry, limit).map(|kept| {
+                    if let Some(kept) = kept.filter(|kept| *kept != id) {
+                        self.follow(id, kept);
+                    }
+                })
             }
             PictureFile::Thumbnail(size, file) => self.store.set_thumbnail(id, size, &file),
             PictureFile::Unreadable => Err("".into()),

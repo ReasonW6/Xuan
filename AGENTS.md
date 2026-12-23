@@ -1,0 +1,69 @@
+# AGENTS.md
+
+本文件为在此仓库中工作的编码代理（Claude Code、Codex 等）提供指引。
+
+Xuan 是 Windows 11 的剪贴板历史工具：Rust 2024 + `windows` crate，直接用 Win32、Direct2D 和 DirectWrite 绘制，没有 WebView，也没有界面框架。
+
+- 行为以 [docs/spec.md](docs/spec.md) 为准，改动行为时同步更新它，以及 [README.md](README.md) 的功能列表和快捷键表。
+- 术语以 [GLOSSARY.md](GLOSSARY.md) 为准，界面文字和文档不使用其中 _Avoid_ 的说法。
+- 架构决策在 [docs/adr](docs/adr)。
+
+## 命令
+
+```powershell
+cargo test                              # 全部测试
+cargo test menus_never_cover            # 名称包含这段文字的测试
+cargo clippy --all-targets              # 应当没有警告
+cargo fmt
+.\installer\build.ps1                   # 发布构建并生成 dist\xuan-<版本>-setup.exe；makensis 不在 PATH 中时加 -MakeNsis <路径>
+```
+
+需要 MSVC 工具链和 Windows SDK（`build.rs` 用资源编译器嵌入图标和清单）。版本号在 `Cargo.toml` 和 `Cargo.lock` 中，安装包从 `Cargo.toml` 读取。
+
+### 单独运行面板
+
+不带参数启动时，如果已经有一个 Xuan 在后台运行，新进程只会叫它打开面板，看到的不是刚编译的版本。要看开发中的面板，直接启动面板进程，并指向单独的文件夹：
+
+```powershell
+.\target\debug\xuan.exe --panel --install=<测试文件夹> --trace=<日志文件>
+```
+
+- 历史和设置在 `<测试文件夹>\data`，不影响已安装版本的数据。但设置中的 `Win+V`、开机启动和管理员模式改的是真实的系统设置。
+- `--trace` 记录启动各阶段的耗时，并让面板在失去焦点时保持打开。
+- 这样启动的面板会取得键盘焦点；在其中单击条目会真的写入系统剪贴板。
+
+## 架构
+
+### 进程
+
+同一个 `xuan.exe` 按参数扮演不同角色（`arguments.rs`、`main.rs`）：
+
+- **后台进程**（`daemon.rs`）常驻，负责快捷键、托盘和启动面板。`recorder.rs` 有两个线程：一个在收到通知后立即取出剪贴板内容，另一个依次完成记录和顺序粘贴，这样耗时的图片不会让下一次复制丢失。内存占用是主要目标（见 spec），因此不要在这里加载面板用的 Direct3D 和 Direct2D，光标旁的提示用 GDI 绘制（`hint.rs`），做完一项工作后用 `win::trim_memory` 归还内存。
+- **面板进程**（`--panel`，`ui/`）每次唤出时新建，关闭即退出，用 WARP 软件渲染。原因和实测数据见 [ADR 0002](docs/adr/0002-panel-process-software-rendering.md)。启动速度是主要目标：`ui::run` 把慢的步骤并行，并在取得焦点之前先显示首帧。
+- 管理员模式下，后台进程是 `C:\Program Files\Xuan Admin` 中的副本，由计划任务启动，`--install` 指回安装目录。因此程序所在的文件夹和安装目录不一定相同，查找数据要用 `Arguments::home()`，见 [ADR 0003](docs/adr/0003-protected-copy-for-admin-mode.md)。
+
+进程之间没有共享状态，只通过数据库和窗口消息（`system.rs` 顶部的常量）配合：后台写入历史后向面板发 `REFRESH`，面板保存设置后向后台发 `RELOAD`。打开数据库或搬动数据文件夹时持有 `STORE_LOCK`。
+
+### 历史
+
+`clipboard::Content` 是剪贴板内容的原样，`into_entry` 把它变成 `store::NewEntry`，`Content::load` 再从历史还原用于粘贴。
+
+- `Kind` 是条目的类型，`Format` 是它的各份数据（`payload` 表）。两者的数值写在数据库里，只能新增，不能改动已有的值。
+- 复制内容、来源、分组名等都用 `crypt.rs` 加密后存入，密钥由 DPAPI 保护，所以不能用 SQL 搜索内容；搜索在面板的内存中进行。
+- 是否合并由 `identity` 的带密钥指纹决定（`entry.hash`，唯一）。
+- 数据库没有迁移机制，表结构只有 `CREATE TABLE IF NOT EXISTS`。
+
+### 面板
+
+- 窗口过程只把消息放进 `EVENTS` 队列，随后由 `App::handle` 依次处理，避免 Windows 回调时重入。
+- 界面是即时模式：`App::draw` 每帧重新画出全部内容，控件在绘制时用 `on_click(区域, Action)` 登记自己可以点击的位置，后画的在上层。没有控件树，状态都在 `App` 中。`App` 的方法按页面分在 `list.rs`、`preview.rs`、`edit.rs`、`options.rs` 和 `overlay.rs`。
+- 动画值按名称保存在 `Motion` 中，绘制时取当前值；没有动画也没有变化时不绘制。
+- 界面坐标是与缩放无关的像素。`scale` 只用于换算窗口大小、对齐到实际像素，以及按显示大小准备图片。
+- 读取磁盘、网络路径或系统图标等慢操作交给 `loader.rs` 的线程，结果以 `Loaded` 返回。返回时条目可能已被修改、删除或合并，使用前要检查。
+- 条目看起来像什么（代码、颜色、链接、图片等）由 `look.rs` 判断，比 `Kind` 更细。
+
+## 约定
+
+- 代码、注释和提交信息用英文，界面文字、错误信息和文档用中文。
+- 注释说明原因或不明显的约束。测试名是完整的陈述，如 `menus_never_cover_their_button`。
+- 测试接触剪贴板时用 `win::with_private_clipboard`，需要文件夹时用 `win::test_dir`，不要碰用户的剪贴板和历史。

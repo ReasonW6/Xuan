@@ -6,10 +6,11 @@ use windows::Win32::Graphics::Gdi::{HBITMAP, HPALETTE};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPVARIANT};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STATSTG, STGM_READ,
+    STGM_SHARE_DENY_NONE, STREAM_SEEK_SET,
 };
-use windows::Win32::UI::Shell::SHCreateMemStream;
-use windows::core::{Interface, w};
+use windows::Win32::UI::Shell::{SHCreateMemStream, SHCreateStreamOnFileEx};
+use windows::core::{HSTRING, Interface, w};
 
 use crate::win::Result;
 
@@ -39,41 +40,88 @@ pub struct Pixels {
     pub data: Vec<u8>,
 }
 
+/// A picture file, in memory or on a disk. From a disk, only the parts that are needed are read.
+pub trait File {
+    fn stream(&self) -> Result<IStream>;
+}
+
+impl File for [u8] {
+    fn stream(&self) -> Result<IStream> {
+        Ok(unsafe { SHCreateMemStream(Some(self)) }.ok_or("内存不足")?)
+    }
+}
+
+impl File for Vec<u8> {
+    fn stream(&self) -> Result<IStream> {
+        self.as_slice().stream()
+    }
+}
+
+impl File for Path {
+    fn stream(&self) -> Result<IStream> {
+        let mode = (STGM_READ | STGM_SHARE_DENY_NONE).0;
+        let path = HSTRING::from(self.as_os_str());
+        Ok(unsafe { SHCreateStreamOnFileEx(&path, mode, 0, false, None)? })
+    }
+}
+
 fn factory() -> Result<IWICImagingFactory> {
     Ok(unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? })
 }
 
-fn open(factory: &IWICImagingFactory, file: &[u8]) -> Result<IWICBitmapSource> {
+fn open(factory: &IWICImagingFactory, file: &(impl File + ?Sized)) -> Result<IWICBitmapSource> {
+    upright(factory, &first_frame(factory, file)?)
+}
+
+fn first_frame(
+    factory: &IWICImagingFactory,
+    file: &(impl File + ?Sized),
+) -> Result<IWICBitmapFrameDecode> {
     unsafe {
-        let stream = SHCreateMemStream(Some(file)).ok_or("内存不足")?;
         let decoder = factory.CreateDecoderFromStream(
-            &stream,
+            &file.stream()?,
             std::ptr::null(),
             WICDecodeMetadataCacheOnDemand,
         )?;
-        upright(factory, &decoder.GetFrame(0)?)
+        if decoder.GetContainerFormat()? != GUID_ContainerFormatIco {
+            return Ok(decoder.GetFrame(0)?);
+        }
+        // Icons contain the same picture in several sizes, often beginning with the smallest.
+        let frames = (0..decoder.GetFrameCount()?).filter_map(|index| decoder.GetFrame(index).ok());
+        let area = |frame: &IWICBitmapFrameDecode| {
+            let (mut width, mut height) = (0, 0);
+            let _ = frame.GetSize(&mut width, &mut height);
+            width as u64 * height as u64
+        };
+        Ok(frames.max_by_key(area).ok_or("图片尺寸不受支持")?)
     }
 }
 
-/// Cameras do not turn their pictures but note how to do that.
-unsafe fn upright(
-    factory: &IWICImagingFactory,
-    frame: &IWICBitmapFrameDecode,
-) -> Result<IWICBitmapSource> {
+/// How a camera noted that its picture has to be turned.
+fn orientation(frame: &IWICBitmapFrameDecode) -> u16 {
     unsafe {
         let mut note = PROPVARIANT::default();
-        let orientation = frame
+        frame
             .GetMetadataQueryReader()
             .and_then(|reader| {
                 reader.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut note)?;
                 u16::try_from(&note)
             })
-            .unwrap_or(1);
+            .unwrap_or(1)
+    }
+}
+
+/// Turns the picture of a camera as it noted.
+fn upright(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> Result<IWICBitmapSource> {
+    unsafe {
         // Flips before it turns.
         let flip_and = |turn: WICBitmapTransformOptions| {
             WICBitmapTransformOptions(turn.0 | WICBitmapTransformFlipHorizontal.0)
         };
-        let turn = match orientation {
+        let turn = match orientation(frame) {
             2 => WICBitmapTransformFlipHorizontal,
             3 => WICBitmapTransformRotate180,
             4 => WICBitmapTransformFlipVertical,
@@ -111,17 +159,21 @@ fn read(source: &IWICBitmapSource, format: *const windows::core::GUID) -> Result
 }
 
 /// Decodes any image file format Windows knows.
-pub fn decode(file: &[u8]) -> Result<Pixels> {
+pub fn decode(file: &(impl File + ?Sized)) -> Result<Pixels> {
     read(&open(&factory()?, file)?, &GUID_WICPixelFormat32bppBGRA)
 }
 
 /// Like [`decode`], with colors premultiplied by alpha as Direct2D expects.
-pub fn decode_premultiplied(file: &[u8]) -> Result<Pixels> {
+pub fn decode_premultiplied(file: &(impl File + ?Sized)) -> Result<Pixels> {
     read(&open(&factory()?, file)?, &GUID_WICPixelFormat32bppPBGRA)
 }
 
 /// Scales an image to `size` pixels and cuts `area` (left, top, width, height) out of it.
-pub fn resize(file: &[u8], size: (u32, u32), area: (u32, u32, u32, u32)) -> Result<Pixels> {
+pub fn resize(
+    file: &(impl File + ?Sized),
+    size: (u32, u32),
+    area: (u32, u32, u32, u32),
+) -> Result<Pixels> {
     let factory = factory()?;
     let source = open(&factory, file)?;
     unsafe {
@@ -173,15 +225,14 @@ pub fn thumbnail(pixels: &Pixels) -> Result<Vec<u8>> {
     shrink(&factory, &bitmap(&factory, pixels)?)
 }
 
-/// The size of an image file and its [`thumbnail`].
-pub fn thumbnail_of_file(file: &[u8]) -> Result<((u32, u32), Vec<u8>)> {
-    let factory = factory()?;
-    let source = open(&factory, file)?;
-    Ok((size(&source)?, shrink(&factory, &source)?))
-}
-
-pub fn size_of_file(file: &[u8]) -> Result<(u32, u32)> {
-    size(&open(&factory()?, file)?)
+/// The size of the picture in a file, which is known without decoding it.
+pub fn size_of(file: &(impl File + ?Sized)) -> Result<(u32, u32)> {
+    let frame = first_frame(&factory()?, file)?;
+    let (width, height) = size(&frame.cast()?)?;
+    Ok(match orientation(&frame) {
+        5..=8 => (height, width),
+        _ => (width, height),
+    })
 }
 
 fn size(source: &IWICBitmapSource) -> Result<(u32, u32)> {
@@ -388,13 +439,8 @@ mod tests {
             height: 100,
             data: vec![128; 1424 * 100 * 4],
         };
-        let file = encode_png(&large).unwrap();
-        let (size, small) = thumbnail_of_file(&file).unwrap();
-        assert_eq!(size, (1424, 100));
-        for small in [small, thumbnail(&large).unwrap()] {
-            let small = decode(&small).unwrap();
-            assert_eq!((small.width, small.height), (712, 50));
-        }
+        let small = decode(&thumbnail(&large).unwrap()).unwrap();
+        assert_eq!((small.width, small.height), (712, 50));
         let same = decode(&thumbnail(&sample()).unwrap()).unwrap();
         assert_eq!((same.width, same.height), (3, 2));
     }
@@ -470,8 +516,10 @@ mod tests {
             (7, true, true),
             (8, false, true),
         ] {
-            let photo = decode(&photo(orientation)).unwrap();
+            let file = photo(orientation);
+            let photo = decode(&file).unwrap();
             let size = if orientation < 5 { (32, 16) } else { (16, 32) };
+            assert_eq!(size_of(&file).unwrap(), size, "{orientation}");
             assert_eq!((photo.width, photo.height), size, "{orientation}");
             let x = if right { photo.width - 4 } else { 3 };
             let y = if bottom { photo.height - 4 } else { 3 };
@@ -479,6 +527,18 @@ mod tests {
             let [blue, _, red] = photo.data[at..at + 3].try_into().unwrap();
             assert!(red > 200 && blue < 80, "{orientation}: {red} {blue}");
         }
+    }
+
+    #[test]
+    fn icons_are_read_in_their_largest_size() {
+        initialize_com();
+        let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets\\xuan.ico");
+        let file = std::fs::read(&icon).unwrap();
+        assert_eq!(size_of(&file).unwrap(), (256, 256));
+        // The same from memory and from the disk.
+        assert_eq!(size_of(icon.as_path()).unwrap(), (256, 256));
+        let (memory, disk) = (decode(&file).unwrap(), decode(icon.as_path()).unwrap());
+        assert!(memory.width == 256 && memory.data == disk.data);
     }
 
     #[test]

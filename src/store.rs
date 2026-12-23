@@ -74,6 +74,8 @@ pub enum Format {
     Thumbnail = 5,
     /// A picture that was copied as a file, for when that file is gone.
     Original = 6,
+    /// Tells whether the file of a [`Png`](Self::Png) was changed since it was copied.
+    Stamp = 7,
 }
 
 /// Something that was copied, ready to be recorded.
@@ -234,41 +236,53 @@ impl Store {
             )
             .optional()?;
         if let Some(same) = same {
-            for sql in [
-                "UPDATE entry SET (favorite, time) =
-                     (SELECT max(entry.favorite, favorite), max(entry.time, time)
-                      FROM entry AS same WHERE same.id = ?2)
-                 WHERE id = ?1",
-                "INSERT OR IGNORE INTO member (category, entry)
-                 SELECT category, ?1 FROM member WHERE entry = ?2 AND ?1 IN (SELECT id FROM entry)",
-                "DELETE FROM entry WHERE id = ?2 AND ?1 IN (SELECT id FROM entry)",
-            ] {
-                transaction.execute(sql, [id, same])?;
-            }
+            merge(&transaction, same, id)?;
         }
-        let changed = transaction.execute(
-            "UPDATE OR IGNORE entry SET kind = ?2, hash = ?3, size = ?4, length = ?5, width = ?6,
-                 height = ?7, rich = ?8, preview = ?9
-             WHERE id = ?1",
-            params![
-                id,
-                entry.kind as i64,
-                sealed.hash.as_slice(),
-                sealed.size,
-                entry.length as i64,
-                entry.width,
-                entry.height,
-                sealed.rich,
-                sealed.preview
-            ],
-        )?;
-        if changed == 0 {
+        if !update(&transaction, id, entry, &sealed)? {
             return Ok(false);
         }
-        write_payloads(&transaction, id, &sealed.payloads)?;
         transaction.commit()?;
-        self.enforce(limit)?;
+        self.enforce_but_keep(Some(id), limit)?;
         Ok(true)
+    }
+
+    /// Adds the picture to an entry that was only a file so far. If the history has this picture
+    /// already, that entry takes over the star and groups of this one. Returns the entry with the
+    /// picture, or `None` if the file entry is gone or was changed meanwhile.
+    pub fn complete(&mut self, id: i64, entry: &NewEntry, limit: Limit) -> Result<Option<i64>> {
+        let sealed = self.seal(entry)?;
+        let sql = format!("SELECT {TEMPORARY} FROM entry WHERE id = ?1 AND kind = ?2");
+        let file = params![id, Kind::Files as i64];
+        let is_temporary: Option<bool> = self
+            .database
+            .query_row(&sql, file, |row| row.get(0))
+            .optional()?;
+        let Some(is_temporary) = is_temporary else {
+            return Ok(None);
+        };
+        // Looking at an entry is no reason to delete others.
+        if is_temporary && self.usage()?.bytes + sealed.size > limit.bytes {
+            let mut payloads = entry.payloads.iter();
+            if let Some((_, file)) = payloads.find(|(format, _)| *format == Format::Thumbnail) {
+                self.set_thumbnail(id, (entry.width, entry.height), file)?;
+            }
+            return Ok(Some(id));
+        }
+        let transaction = self.database.transaction()?;
+        let same: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM entry WHERE hash = ?1 AND id <> ?2",
+                params![sealed.hash.as_slice(), id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(same) = same {
+            merge(&transaction, id, same)?;
+        } else {
+            update(&transaction, id, entry, &sealed)?;
+        }
+        transaction.commit()?;
+        Ok(Some(same.unwrap_or(id)))
     }
 
     fn seal(&self, entry: &NewEntry) -> Result<Sealed> {
@@ -314,11 +328,18 @@ impl Store {
 
     /// Deletes the oldest temporary entries until both limits hold.
     pub fn enforce(&mut self, limit: Limit) -> Result<()> {
+        self.enforce_but_keep(None, limit)
+    }
+
+    /// An entry that was just changed may be the oldest one, but must not vanish because of that.
+    fn enforce_but_keep(&mut self, changed: Option<i64>, limit: Limit) -> Result<()> {
         let mut doomed = Vec::new();
         {
-            let sql = format!("SELECT id, size FROM entry WHERE {TEMPORARY} ORDER BY time DESC");
+            let sql = format!(
+                "SELECT id, size FROM entry WHERE {TEMPORARY} ORDER BY id IS ?1 DESC, time DESC"
+            );
             let mut statement = self.database.prepare(&sql)?;
-            let mut rows = statement.query([])?;
+            let mut rows = statement.query([changed])?;
             let (mut count, mut bytes, mut full) = (0, 0, false);
             while let Some(row) = rows.next()? {
                 count += 1;
@@ -588,6 +609,46 @@ impl Store {
     }
 }
 
+/// Moves the star, groups and place of an entry to the one with the same content and deletes it.
+fn merge(transaction: &Transaction, gone: i64, kept: i64) -> Result<()> {
+    for sql in [
+        "UPDATE entry SET (favorite, time) =
+             (SELECT max(entry.favorite, favorite), max(entry.time, time)
+              FROM entry AS gone WHERE gone.id = ?1)
+         WHERE id = ?2",
+        "INSERT OR IGNORE INTO member (category, entry)
+         SELECT category, ?2 FROM member WHERE entry = ?1 AND ?2 IN (SELECT id FROM entry)",
+        "DELETE FROM entry WHERE id = ?1 AND ?2 IN (SELECT id FROM entry)",
+    ] {
+        transaction.execute(sql, [gone, kept])?;
+    }
+    Ok(())
+}
+
+/// Returns `false` if the entry is gone.
+fn update(transaction: &Transaction, id: i64, entry: &NewEntry, sealed: &Sealed) -> Result<bool> {
+    let changed = transaction.execute(
+        "UPDATE OR IGNORE entry SET kind = ?2, hash = ?3, size = ?4, length = ?5, width = ?6,
+             height = ?7, rich = ?8, preview = ?9
+         WHERE id = ?1",
+        params![
+            id,
+            entry.kind as i64,
+            sealed.hash.as_slice(),
+            sealed.size,
+            entry.length as i64,
+            entry.width,
+            entry.height,
+            sealed.rich,
+            sealed.preview
+        ],
+    )?;
+    if changed > 0 {
+        write_payloads(transaction, id, &sealed.payloads)?;
+    }
+    Ok(changed > 0)
+}
+
 fn write_payloads(
     transaction: &Transaction,
     entry: i64,
@@ -747,12 +808,100 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_entry_is_not_deleted_for_its_new_size() {
+        let mut store = Store::open(&test_dir("store-replace-limit")).unwrap();
+        let limit = Limit {
+            count: 500,
+            bytes: 3000,
+        };
+        let old = store.add(&text("old"), None, 1, limit).unwrap().unwrap();
+        store.add(&text("a"), None, 2, limit).unwrap();
+        let large = "b".repeat(1500);
+        store.add(&text(&large), None, 3, limit).unwrap();
+        // The changed entry is the oldest one, and there is no room for all of them any more.
+        assert!(store.replace(old, &text(&"x".repeat(2000)), limit).unwrap());
+        let left: Vec<_> = store.entries().unwrap().iter().map(|e| e.id).collect();
+        assert!(left.contains(&old) && left.len() == 1, "{left:?}");
+        assert!(store.usage().unwrap().bytes <= limit.bytes);
+    }
+
+    fn file(path: &str) -> NewEntry {
+        NewEntry {
+            kind: Kind::Files,
+            ..text(path)
+        }
+    }
+
+    fn picture(path: &str, content: &str) -> NewEntry {
+        NewEntry {
+            kind: Kind::Image,
+            identity: content.into(),
+            width: 30,
+            height: 20,
+            payloads: vec![
+                (Format::Original, content.into()),
+                (Format::Thumbnail, b"small".to_vec()),
+                (Format::Files, path.into()),
+            ],
+            ..text(path)
+        }
+    }
+
+    #[test]
+    fn a_file_gets_its_picture_only_while_it_is_that_file() {
+        let mut store = Store::open(&test_dir("store-complete")).unwrap();
+        let id = store.add(&file("a"), None, 1, LIMIT).unwrap().unwrap();
+        let read = picture("a", "picture");
+        assert_eq!(store.complete(id, &read, LIMIT).unwrap(), Some(id));
+        assert_eq!(store.entries().unwrap()[0].kind, Kind::Image);
+        // Changed by the user before the file was read once more.
+        store.replace(id, &picture("", "changed"), LIMIT).unwrap();
+        assert_eq!(store.complete(id, &read, LIMIT).unwrap(), None);
+        let kept = store.payload(id, Format::Original).unwrap();
+        assert_eq!(kept.as_deref(), Some(b"changed".as_slice()));
+
+        // The picture was copied again meanwhile. That entry stays and gets everything.
+        let old = store.add(&file("b"), None, 2, LIMIT).unwrap().unwrap();
+        store.set_favorite(old, true).unwrap();
+        let group = store.add_group("一").unwrap();
+        store.set_member(group, old, true).unwrap();
+        let new = store.add(&read, None, 3, LIMIT).unwrap().unwrap();
+        let again = picture("b", "picture");
+        assert_eq!(store.complete(old, &again, LIMIT).unwrap(), Some(new));
+        let entries = store.entries().unwrap();
+        assert_eq!((entries.len(), entries[0].id), (2, new));
+        assert!(entries[0].favorite && entries[0].groups == [group]);
+        assert_eq!(store.complete(old, &again, LIMIT).unwrap(), None);
+    }
+
+    #[test]
+    fn looking_at_a_file_deletes_nothing() {
+        let mut store = Store::open(&test_dir("store-complete-limit")).unwrap();
+        let limit = Limit {
+            count: 500,
+            bytes: 3000,
+        };
+        let id = store.add(&file("a"), None, 1, limit).unwrap().unwrap();
+        store.add(&text(&"b".repeat(1500)), None, 2, limit).unwrap();
+        let large = picture("a", &"p".repeat(2000));
+        assert_eq!(store.complete(id, &large, limit).unwrap(), Some(id));
+        let entries = store.entries().unwrap();
+        assert_eq!((entries.len(), entries[1].kind), (2, Kind::Files));
+        // It is shown anyway.
+        assert_eq!((entries[1].width, entries[1].height), (30, 20));
+        assert!(store.payload(id, Format::Thumbnail).unwrap().is_some());
+        // Kept entries take no space from the others.
+        let kept = store.add(&file("c"), None, 3, limit).unwrap().unwrap();
+        store.set_favorite(kept, true).unwrap();
+        let large = picture("c", &"q".repeat(2000));
+        assert_eq!(store.complete(kept, &large, limit).unwrap(), Some(kept));
+        assert!(store.payload(kept, Format::Original).unwrap().is_some());
+    }
+
+    #[test]
     fn pictures_of_files_are_kept_until_the_next_copy() {
         let mut store = Store::open(&test_dir("store-thumbnail")).unwrap();
-        let files = NewEntry {
-            kind: Kind::Files,
-            ..text("C:\\a.png")
-        };
+        let files = file("C:\\a.png");
         let id = store.add(&files, None, 1, LIMIT).unwrap().unwrap();
         let before = store.usage().unwrap().bytes;
         store.set_thumbnail(id, (30, 20), b"picture").unwrap();

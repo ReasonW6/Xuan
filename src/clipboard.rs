@@ -1,14 +1,15 @@
 //! Reading from and writing to the system clipboard.
 
-use std::os::windows::fs::MetadataExt;
+use std::fs::OpenOptions;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_FLAGS_AND_ATTRIBUTES, GetDriveTypeW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, GetDriveTypeW,
 };
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
@@ -60,6 +61,52 @@ pub struct Content {
     pub cut: bool,
     /// What is in the only file, if that is a picture.
     pub original: Option<Vec<u8>>,
+    /// How that file was when it was copied together with its picture.
+    pub stamp: Option<Stamp>,
+}
+
+/// Size and time of a file, which differ after it was changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stamp {
+    length: u64,
+    /// Seconds and nanoseconds since 1970.
+    modified: (u64, u32),
+}
+
+impl Stamp {
+    fn of(file: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(file).ok()?;
+        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self {
+            length: metadata.len(),
+            modified: (modified.as_secs(), modified.subsec_nanos()),
+        })
+    }
+
+    fn age(self) -> Duration {
+        let (seconds, rest) = self.modified;
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH + Duration::new(seconds, rest))
+            .unwrap_or_default()
+    }
+
+    fn bytes(self) -> Vec<u8> {
+        let (seconds, rest) = self.modified;
+        let parts = [self.length, seconds, rest.into()];
+        parts.into_iter().flat_map(u64::to_le_bytes).collect()
+    }
+}
+
+/// Why the content of a picture file is not kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refusal {
+    /// Too many bytes or pixels.
+    TooLarge,
+    OnNetwork,
+    /// Reading the file would download it first.
+    InCloud,
+    /// Gone, not finished, or no picture that Windows knows.
+    Unreadable,
 }
 
 struct OpenedClipboard;
@@ -256,14 +303,17 @@ impl Content {
         }
     }
 
-    /// Reads a copied picture file. Many of them are temporary and would soon be missing.
+    /// Looks at a copied picture file. Many of them are temporary and would soon be missing, so
+    /// their content is read unless the program provided the picture as well.
     pub fn read_picture_file(&mut self, limit: Limit) {
+        let Some(file) = self.picture_file() else {
+            return;
+        };
         if self.png.is_none() && self.dib.is_none() {
-            // One picture must not push everything else out of the history.
-            let most = MAX_ORIGINAL.min(limit.bytes / 8);
-            self.original = self
-                .picture_file()
-                .and_then(|file| read_picture(file, most as u64));
+            self.original = read_picture(file, limit).ok();
+        } else {
+            let finished = (!is_in_cloud(file)).then(|| finished(file)).flatten();
+            self.stamp = finished.or_else(|| Stamp::of(file));
         }
     }
 
@@ -285,6 +335,8 @@ impl Content {
             if let Ok(Some(mut entry)) = picture {
                 entry.preview = preview;
                 entry.payloads.push((Format::Files, list.into_bytes()));
+                let stamp = self.stamp.map(|stamp| (Format::Stamp, stamp.bytes()));
+                entry.payloads.extend(stamp);
                 return Ok(Some(entry));
             }
             return Ok(Some(NewEntry {
@@ -346,15 +398,25 @@ impl Content {
             content.rtf = store.payload(entry, Format::Rtf)?;
         }
         content.png = store.payload(entry, Format::Png)?;
+        // Programs may have used the same name for another picture meanwhile.
         if let Some(original) = store.payload(entry, Format::Original)? {
-            // Programs may have used the same name for another picture meanwhile.
-            let is_same = |file: &PathBuf| std::fs::read(file).is_ok_and(|data| data == original);
+            let is_same = |file: &PathBuf| {
+                Stamp::of(file).is_some_and(|stamp| stamp.length == original.len() as u64)
+                    && std::fs::read(file).is_ok_and(|data| data == original)
+            };
             if !content.files.iter().all(is_same) {
                 content.files.clear();
                 content.png = Some(image::to_png(original)?);
             }
-        } else if content.png.is_some() && content.has_missing_files() {
-            content.files.clear();
+        } else if content.png.is_some() && !content.files.is_empty() {
+            let copied = store.payload(entry, Format::Stamp)?;
+            let is_same = |file: &PathBuf| match &copied {
+                Some(copied) => Stamp::of(file).is_some_and(|stamp| stamp.bytes() == *copied),
+                None => exists(file),
+            };
+            if !content.files.iter().all(is_same) {
+                content.files.clear();
+            }
         }
         let empty = content.text.is_none() && content.files.is_empty() && content.png.is_none();
         Ok((!empty).then_some(content))
@@ -398,37 +460,74 @@ fn entry_of_pixels(pixels: Pixels, file: (Format, Vec<u8>)) -> Result<NewEntry> 
     })
 }
 
-/// The content of a picture file, unless it is too large or would first have to be downloaded.
-fn read_picture(path: &Path, most: u64) -> Option<Vec<u8>> {
-    const NOT_HERE: FILE_FLAGS_AND_ATTRIBUTES = FILE_FLAGS_AND_ATTRIBUTES(
-        FILE_ATTRIBUTE_OFFLINE.0
-            | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
-            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0,
-    );
-    const DRIVE_REMOTE: u32 = 4;
-    let root = HSTRING::from(path.ancestors().last()?.as_os_str());
-    if root.starts_with(&[b'\\' as u16; 2]) || unsafe { GetDriveTypeW(&root) } == DRIVE_REMOTE {
-        return None;
+/// The content of a picture file for the history.
+pub fn read_picture(path: &Path, limit: Limit) -> std::result::Result<Vec<u8>, Refusal> {
+    // One picture must not push everything else out of the history.
+    let most = MAX_ORIGINAL.min(limit.bytes / 8) as u64;
+    if is_on_network(path) {
+        return Err(Refusal::OnNetwork);
     }
-    // The program that copied the file may still be writing it.
-    for _ in 0..5 {
-        let metadata = std::fs::metadata(path).ok()?;
-        if metadata.len() > most || metadata.file_attributes() & NOT_HERE.0 != 0 {
-            return None;
+    if is_in_cloud(path) {
+        return Err(Refusal::InCloud);
+    }
+    let is_large = |stamp: Stamp| stamp.length > most;
+    if Stamp::of(path).is_some_and(is_large) {
+        return Err(Refusal::TooLarge);
+    }
+    let stamp = finished(path).ok_or(Refusal::Unreadable)?;
+    if is_large(stamp) {
+        return Err(Refusal::TooLarge);
+    }
+    let file = std::fs::read(path).map_err(|_| Refusal::Unreadable)?;
+    if Stamp::of(path) != Some(stamp) {
+        return Err(Refusal::Unreadable);
+    }
+    let size = image::size_of(&file).map_err(|_| Refusal::Unreadable)?;
+    if is_too_large(size) {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(file)
+}
+
+/// Whether a picture has too many pixels to have all of them in memory.
+pub fn is_too_large((width, height): (u32, u32)) -> bool {
+    width as u64 * height as u64 > MAX_PIXELS
+}
+
+pub fn is_on_network(path: &Path) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    let root = path.ancestors().last().unwrap_or(path);
+    let root = HSTRING::from(root.as_os_str());
+    root.starts_with(&[b'\\' as u16; 2]) || unsafe { GetDriveTypeW(&root) } == DRIVE_REMOTE
+}
+
+fn is_in_cloud(path: &Path) -> bool {
+    let absent = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.file_attributes() & absent.0 != 0)
+}
+
+/// Waits a little for the program that copied a file to finish it. A picture of which only the
+/// beginning was written looks complete, so its content does not tell.
+fn finished(path: &Path) -> Option<Stamp> {
+    let is_written = || {
+        let others = FILE_SHARE_READ | FILE_SHARE_DELETE;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(others.0)
+            .open(path);
+        file.is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32))
+    };
+    let mut before = None;
+    for _ in 0..20 {
+        let stamp = Stamp::of(path)?;
+        let rests = stamp.age() > Duration::from_secs(5) || before == Some(stamp);
+        if rests && !is_written() {
+            return Some(stamp);
         }
-        if let Ok(file) = std::fs::read(path)
-            && let Ok((width, height)) = image::size_of_file(&file)
-        {
-            return (width as u64 * height as u64 <= MAX_PIXELS).then_some(file);
-        }
-        let age = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.elapsed().ok());
-        if age.is_some_and(|age| age > Duration::from_secs(5)) {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(60));
+        before = Some(stamp);
+        std::thread::sleep(Duration::from_millis(100));
     }
     None
 }
@@ -566,6 +665,17 @@ pub mod tests {
             let loaded = Content::load(&store, id, false).unwrap().unwrap();
             assert!(loaded.files.is_empty() && loaded.png == copied.png);
 
+            // Screenshot tools use the same name again and again.
+            std::fs::write(&file, b"first").unwrap();
+            let mut content = copied.clone();
+            content.read_picture_file(LIMIT);
+            let entry = content.into_entry().unwrap().unwrap();
+            assert_eq!(store.add(&entry, None, 2, LIMIT).unwrap(), Some(id));
+            let files = || Content::load(&store, id, false).unwrap().unwrap().files;
+            assert_eq!(files(), std::slice::from_ref(&file));
+            std::fs::write(&file, b"another").unwrap();
+            assert!(files().is_empty());
+
             // A picture that cannot be read does not keep the file out of the history.
             let broken = Content {
                 png: Some(b"broken".to_vec()),
@@ -624,12 +734,7 @@ pub mod tests {
         let read = |name: &str, data: &[u8], bytes: i64| {
             let file = directory.join(name);
             std::fs::write(&file, data).unwrap();
-            let mut content = Content {
-                files: vec![file],
-                ..Default::default()
-            };
-            content.read_picture_file(Limit { count: 9, bytes });
-            content.original.is_some()
+            read_picture(&file, Limit { count: 9, bytes }).map(|file| file == data)
         };
         let pixels = Pixels {
             width: 1,
@@ -637,10 +742,51 @@ pub mod tests {
             data: vec![0; 4],
         };
         let png = image::encode_png(&pixels).unwrap();
-        assert!(read("a.png", &png, 1 << 20));
-        assert!(!read("a.png", &png, 80));
-        assert!(!read("a.txt", &png, 1 << 20));
-        assert!(!read("broken.png", b"broken", 1 << 20));
+        assert_eq!(read("a.png", &png, 1 << 20), Ok(true));
+        assert_eq!(read("a.png", &png, 80), Err(Refusal::TooLarge));
+        let broken = read("broken.png", b"broken", 1 << 20);
+        assert_eq!(broken, Err(Refusal::Unreadable));
+        let gone = read_picture(&directory.join("gone.png"), LIMIT);
+        assert_eq!(gone, Err(Refusal::Unreadable));
+        let share = read_picture(Path::new("\\\\server\\share\\a.png"), LIMIT);
+        assert_eq!(share, Err(Refusal::OnNetwork));
+        let mut text = Content {
+            files: vec![directory.join("a.txt")],
+            ..Default::default()
+        };
+        std::fs::write(&text.files[0], &png).unwrap();
+        text.read_picture_file(LIMIT);
+        assert!(text.original.is_none());
+    }
+
+    #[test]
+    fn pictures_are_read_when_they_are_complete() {
+        initialize_com();
+        let file = test_dir("clipboard-picture-slow").join("a.png");
+        let pixels = Pixels {
+            width: 40,
+            height: 40,
+            data: (0..40 * 40 * 4)
+                .map(|index| (index * 7 % 251) as u8)
+                .collect(),
+        };
+        let png = image::encode_png(&pixels).unwrap();
+        let (start, rest) = png.split_at(png.len() / 2);
+        // The size is known from the start of the file already.
+        assert_eq!(image::size_of(start).unwrap(), (40, 40));
+        let mut writer = std::fs::File::create(&file).unwrap();
+        std::thread::scope(|scope| {
+            use std::io::Write;
+            writer.write_all(start).unwrap();
+            let reader = scope.spawn(|| {
+                initialize_com();
+                read_picture(&file, LIMIT)
+            });
+            std::thread::sleep(Duration::from_millis(350));
+            writer.write_all(rest).unwrap();
+            drop(writer);
+            assert_eq!(reader.join().unwrap(), Ok(png.clone()));
+        });
     }
 
     #[test]
