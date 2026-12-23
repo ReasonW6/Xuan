@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use super::app::{Action, App, Focus};
 use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Rect, Style, rect};
+use super::edit::can_change;
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
 use super::list::{describe_time, file_name, local_time};
-use super::look::{Look, is_code};
+use super::look::{Look, has_files, is_code};
 use super::motion::SMOOTH;
 use super::widgets::Button;
 use crate::clipboard::exists;
@@ -25,8 +26,8 @@ enum Body {
     Text(Document, Option<Layout>),
     Code(String, Option<Layout>),
     Color(Color),
-    /// The picture as a file, and decoded for the size of the panel.
-    Image(Vec<u8>, Option<Bitmap>),
+    /// The picture as a file, its size, and decoded for the size of the panel.
+    Image(Vec<u8>, (u32, u32), Option<Bitmap>),
     Files(Vec<(PathBuf, bool)>),
 }
 
@@ -42,6 +43,15 @@ impl Preview {
     pub fn load(store: &Store, entry: &Entry) -> Result<Self> {
         let payload = |format| store.payload(entry.id, format);
         let text = |data: Vec<u8>| String::from_utf8_lossy(&data).into_owned();
+        // Pictures that are too large for the history are read from their file.
+        if entry.kind == Kind::Files
+            && Look::of(entry) == Look::Image
+            && let Ok(file) = std::fs::read(&entry.preview)
+            && let Ok(size) = image::size_of_file(&file)
+        {
+            let (body, details) = Self::image(file, size);
+            return Ok(Self::new(entry.id, body, details));
+        }
         let (body, details) = match entry.kind {
             Kind::Text | Kind::Link => {
                 let plain = payload(Format::Text)?.map(text).unwrap_or_default();
@@ -68,12 +78,8 @@ impl Preview {
                 }
             }
             Kind::Image => {
-                let file = payload(Format::Png)?.unwrap_or_default();
-                let size = format_size(file.len() as i64);
-                (
-                    Body::Image(file, None),
-                    format!("{}×{}，{size}", entry.width, entry.height),
-                )
+                let file = store.picture(entry.id)?.unwrap_or_default();
+                Self::image(file, (entry.width, entry.height))
             }
             Kind::Files => {
                 let list = payload(Format::Files)?.map(text).unwrap_or_default();
@@ -90,6 +96,11 @@ impl Preview {
             }
         };
         Ok(Self::new(entry.id, body, details))
+    }
+
+    fn image(file: Vec<u8>, size: (u32, u32)) -> (Body, String) {
+        let details = format!("{}×{}，{}", size.0, size.1, format_size(file.len() as i64));
+        (Body::Image(file, size, None), details)
     }
 
     fn new(entry: i64, body: Body, details: String) -> Self {
@@ -176,8 +187,9 @@ impl App {
                 preview.height = 0.0;
                 self.draw_color(canvas, *color);
             }
-            Body::Image(file, picture) => {
-                let (size, height) = self.picture_size(&entry);
+            Body::Image(file, size, picture) => {
+                let size = self.picture_size(*size, 1.0);
+                let height = size[1] + 28.0;
                 let pixels = size.map(|length| (length * self.scale).round() as u32);
                 // Decoding takes too long for every step while the panel changes its size.
                 let fits = picture.as_ref().is_some_and(|picture| {
@@ -228,25 +240,24 @@ impl App {
         self.finish_preview(canvas, &entry, preview, scroll, clip);
     }
 
-    /// Size of a picture on the sheet and height of the content.
-    fn picture_size(&self, entry: &Entry) -> ([f32; 2], f32) {
+    /// Size of a picture on the sheet. It is enlarged up to `largest` times.
+    pub fn picture_size(&self, (width, height): (u32, u32), largest: f32) -> [f32; 2] {
         let space = (
             self.frame.sheet().width - 28.0,
             self.frame.sheet().height - 28.0,
         );
         let (width, height) = (
-            entry.width.max(1) as f32 / self.scale,
-            entry.height.max(1) as f32 / self.scale,
+            width.max(1) as f32 / self.scale,
+            height.max(1) as f32 / self.scale,
         );
-        let across = (space.0 / width).min(1.0);
+        let across = (space.0 / width).min(largest);
         // Long screenshots stay readable and scroll instead of shrinking to a strip.
         let factor = if height > 2.2 * width {
             across.min(MAX_PICTURE / self.scale / height)
         } else {
             across.min(space.1 / height)
         };
-        let size = [width * factor, height * factor].map(|length| length.max(1.0));
-        (size, size[1] + 28.0)
+        [width * factor, height * factor].map(|length| length.max(1.0))
     }
 
     /// Everything around the sheet.
@@ -290,9 +301,20 @@ impl App {
             32.0,
         );
         self.draw_star(canvas, star, entry.id, entry.favorite);
-        let more = star.offset(-34.0, 0.0);
-        let menu = Action::EntryMenu(entry.id);
-        self.draw_icon_button(canvas, "preview", more, Icon::More, "更多", menu);
+        let id = entry.id;
+        let mut buttons = vec![
+            (Icon::More, "更多", Action::EntryMenu(id)),
+            (Icon::Delete, "删除", Action::Delete(id)),
+        ];
+        if can_change(entry) {
+            buttons.push((Icon::Change, "修改", Action::Change(id)));
+        }
+        let mut start = star.x;
+        for (icon, tip, action) in buttons {
+            start -= 34.0;
+            let area = rect(start, star.y, star.width, star.height);
+            self.draw_icon_button(canvas, "preview", area, icon, tip, action);
+        }
         let source = entry.source.and_then(|id| self.sources.get(&id));
         let title = source.map_or_else(|| "预览".to_owned(), |source| source.name.clone());
         let mut x = back.right() + 6.0;
@@ -300,7 +322,7 @@ impl App {
             canvas.bitmap(&icon, rect(x, self.frame.header().y + 8.0, 24.0, 24.0), 0.0);
             x += 34.0;
         }
-        let space = more.x - 6.0 - x;
+        let space = start - 6.0 - x;
         canvas.text(
             &title,
             Style::Medium,
@@ -308,11 +330,7 @@ impl App {
             Align::Start,
             theme.text,
         );
-        let time = describe_time(
-            local_time(entry.time),
-            local_time(now_ms()),
-            now_ms() - entry.time,
-        );
+        let time = describe_time(local_time(entry.time), local_time(now_ms()));
         canvas.text(
             &time,
             Style::Caption,
@@ -331,7 +349,7 @@ impl App {
         self.draw_button(canvas, paste, "粘贴", Button::Primary, action);
         let other = match entry.kind {
             Kind::Link => Some(("打开链接", Action::OpenLink(entry.id))),
-            Kind::Files => Some(("打开位置", Action::ShowInFolder(entry.id))),
+            _ if has_files(entry) => Some(("打开位置", Action::ShowInFolder(entry.id))),
             _ if entry.rich => Some(("纯文本粘贴", Action::PastePlain(entry.id))),
             _ => None,
         };

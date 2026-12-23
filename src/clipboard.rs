@@ -1,22 +1,28 @@
 //! Reading from and writing to the system clipboard.
 
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_FLAGS_AND_ATTRIBUTES, GetDriveTypeW,
+};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::core::{HSTRING, w};
 
-use crate::image;
-use crate::store::{Format, Kind, NewEntry, PREVIEW_LENGTH, Store};
+use crate::image::{self, Pixels};
+use crate::store::{Format, Kind, Limit, NewEntry, PREVIEW_LENGTH, Store};
 use crate::win::Result;
 
-const THUMBNAIL_WIDTH: u32 = 712;
-const THUMBNAIL_HEIGHT: u32 = 320;
+/// Picture files with more bytes or pixels are only remembered by their path.
+const MAX_ORIGINAL: i64 = 32 << 20;
+const MAX_PIXELS: u64 = 64 << 20;
 
 struct Formats {
     html: u32,
@@ -48,9 +54,12 @@ pub struct Content {
     pub rtf: Option<Vec<u8>>,
     pub png: Option<Vec<u8>>,
     pub dib: Option<Vec<u8>>,
+    /// Together with a picture, this is the file that contains it.
     pub files: Vec<PathBuf>,
     /// The files were cut, so pasting moves them.
     pub cut: bool,
+    /// What is in the only file, if that is a picture.
+    pub original: Option<Vec<u8>>,
 }
 
 struct OpenedClipboard;
@@ -140,6 +149,10 @@ pub fn read() -> Result<Content> {
         }
     }
     if !content.files.is_empty() {
+        // Some programs provide the picture together with its file.
+        if content.picture_file().is_some() {
+            (content.png, content.dib) = picture(&clipboard);
+        }
         return Ok(content);
     }
     content.text = clipboard.data(CF_UNICODETEXT.0 as u32).map(|data| {
@@ -159,11 +172,16 @@ pub fn read() -> Result<Content> {
         content.rtf = clipboard.data(formats.rtf).map(until_zero);
         return Ok(content);
     }
-    content.png = clipboard.data(formats.png);
-    if content.png.is_none() {
-        content.dib = clipboard.data(CF_DIB.0 as u32);
-    }
+    (content.png, content.dib) = picture(&clipboard);
     Ok(content)
+}
+
+/// A picture as PNG or, if there is none, as a bitmap.
+fn picture(clipboard: &OpenedClipboard) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    match clipboard.data(formats().png) {
+        None => (None, clipboard.data(CF_DIB.0 as u32)),
+        png => (png, None),
+    }
 }
 
 fn until_zero(mut data: Vec<u8>) -> Vec<u8> {
@@ -231,6 +249,24 @@ fn drop_files(files: &[PathBuf]) -> Vec<u8> {
 }
 
 impl Content {
+    fn picture_file(&self) -> Option<&Path> {
+        match &self.files[..] {
+            [file] if image::is_picture(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Reads a copied picture file. Many of them are temporary and would soon be missing.
+    pub fn read_picture_file(&mut self, limit: Limit) {
+        if self.png.is_none() && self.dib.is_none() {
+            // One picture must not push everything else out of the history.
+            let most = MAX_ORIGINAL.min(limit.bytes / 8);
+            self.original = self
+                .picture_file()
+                .and_then(|file| read_picture(file, most as u64));
+        }
+    }
+
     /// Prepares the content for the history. `None` if there is nothing worth recording.
     pub fn into_entry(self) -> Result<Option<NewEntry>> {
         if !self.files.is_empty() {
@@ -240,10 +276,21 @@ impl Content {
                 .map(|path| path.to_string_lossy())
                 .collect();
             let list = lines.join("\n");
+            let preview = lines[..lines.len().min(20)].join("\n");
+            let picture = match self.original {
+                Some(file) => original_entry(file).map(Some),
+                None => picture_entry(self.png, self.dib),
+            };
+            // If the picture is not readable, the file still is worth recording.
+            if let Ok(Some(mut entry)) = picture {
+                entry.preview = preview;
+                entry.payloads.push((Format::Files, list.into_bytes()));
+                return Ok(Some(entry));
+            }
             return Ok(Some(NewEntry {
                 kind: Kind::Files,
                 identity: identity("files", list.to_lowercase().into_bytes()),
-                preview: lines[..lines.len().min(20)].join("\n"),
+                preview,
                 length: self.files.len(),
                 width: 0,
                 height: 0,
@@ -269,27 +316,7 @@ impl Content {
                 payloads,
             }));
         }
-        let file = match (&self.png, &self.dib) {
-            (Some(png), _) => png.clone(),
-            (None, Some(dib)) => image::bmp_from_dib(dib).ok_or("无法识别的图片")?,
-            (None, None) => return Ok(None),
-        };
-        let pixels = image::decode(&file)?;
-        let png = match self.png {
-            Some(png) => png,
-            None => image::encode_png(&pixels)?,
-        };
-        let thumbnail = image::thumbnail(&pixels, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)?;
-        let (width, height) = (pixels.width, pixels.height);
-        Ok(Some(NewEntry {
-            kind: Kind::Image,
-            identity: identity(&format!("image {width}x{height}"), pixels.data),
-            preview: String::new(),
-            length: 0,
-            width,
-            height,
-            payloads: vec![(Format::Png, png), (Format::Thumbnail, thumbnail)],
-        }))
+        picture_entry(self.png, self.dib)
     }
 
     /// Loads an entry for pasting. `None` if the entry no longer exists.
@@ -319,6 +346,16 @@ impl Content {
             content.rtf = store.payload(entry, Format::Rtf)?;
         }
         content.png = store.payload(entry, Format::Png)?;
+        if let Some(original) = store.payload(entry, Format::Original)? {
+            // Programs may have used the same name for another picture meanwhile.
+            let is_same = |file: &PathBuf| std::fs::read(file).is_ok_and(|data| data == original);
+            if !content.files.iter().all(is_same) {
+                content.files.clear();
+                content.png = Some(image::to_png(original)?);
+            }
+        } else if content.png.is_some() && content.has_missing_files() {
+            content.files.clear();
+        }
         let empty = content.text.is_none() && content.files.is_empty() && content.png.is_none();
         Ok((!empty).then_some(content))
     }
@@ -327,6 +364,73 @@ impl Content {
     pub fn has_missing_files(&self) -> bool {
         self.files.iter().any(|file| !exists(file))
     }
+}
+
+fn picture_entry(png: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> Result<Option<NewEntry>> {
+    let file = match (&png, &dib) {
+        (Some(png), _) => png.clone(),
+        (None, Some(dib)) => image::bmp_from_dib(dib).ok_or("无法识别的图片")?,
+        (None, None) => return Ok(None),
+    };
+    let pixels = image::decode(&file)?;
+    let png = match png {
+        Some(png) => png,
+        None => image::encode_png(&pixels)?,
+    };
+    entry_of_pixels(pixels, (Format::Png, png)).map(Some)
+}
+
+fn original_entry(file: Vec<u8>) -> Result<NewEntry> {
+    entry_of_pixels(image::decode(&file)?, (Format::Original, file))
+}
+
+fn entry_of_pixels(pixels: Pixels, file: (Format, Vec<u8>)) -> Result<NewEntry> {
+    let thumbnail = image::thumbnail(&pixels)?;
+    let (width, height) = (pixels.width, pixels.height);
+    Ok(NewEntry {
+        kind: Kind::Image,
+        identity: identity(&format!("image {width}x{height}"), pixels.data),
+        preview: String::new(),
+        length: 0,
+        width,
+        height,
+        payloads: vec![file, (Format::Thumbnail, thumbnail)],
+    })
+}
+
+/// The content of a picture file, unless it is too large or would first have to be downloaded.
+fn read_picture(path: &Path, most: u64) -> Option<Vec<u8>> {
+    const NOT_HERE: FILE_FLAGS_AND_ATTRIBUTES = FILE_FLAGS_AND_ATTRIBUTES(
+        FILE_ATTRIBUTE_OFFLINE.0
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0,
+    );
+    const DRIVE_REMOTE: u32 = 4;
+    let root = HSTRING::from(path.ancestors().last()?.as_os_str());
+    if root.starts_with(&[b'\\' as u16; 2]) || unsafe { GetDriveTypeW(&root) } == DRIVE_REMOTE {
+        return None;
+    }
+    // The program that copied the file may still be writing it.
+    for _ in 0..5 {
+        let metadata = std::fs::metadata(path).ok()?;
+        if metadata.len() > most || metadata.file_attributes() & NOT_HERE.0 != 0 {
+            return None;
+        }
+        if let Ok(file) = std::fs::read(path)
+            && let Ok((width, height)) = image::size_of_file(&file)
+        {
+            return (width as u64 * height as u64 <= MAX_PIXELS).then_some(file);
+        }
+        let age = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.elapsed().ok());
+        if age.is_some_and(|age| age > Duration::from_secs(5)) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    None
 }
 
 pub fn exists(file: &Path) -> bool {
@@ -355,10 +459,9 @@ fn is_link(text: &str) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::image::Pixels;
     use crate::win::{initialize_com, test_dir, with_private_clipboard};
 
-    const LIMIT: crate::store::Limit = crate::store::Limit {
+    const LIMIT: Limit = Limit {
         count: 500,
         bytes: 1 << 30,
     };
@@ -430,6 +533,114 @@ pub mod tests {
             pixels.data
         });
         assert_eq!(result.len(), 16);
+    }
+
+    #[test]
+    fn pictures_copied_with_their_file_outlive_it() {
+        let directory = test_dir("clipboard-picture-file");
+        let file = directory.join("shot.png");
+        with_private_clipboard(move |window| {
+            initialize_com();
+            let pixels = Pixels {
+                width: 2,
+                height: 1,
+                data: vec![1, 2, 3, 255, 4, 5, 6, 255],
+            };
+            let png = image::encode_png(&pixels).unwrap();
+            std::fs::write(&file, &png).unwrap();
+            let copied = Content {
+                png: Some(png),
+                files: vec![file.clone()],
+                ..Default::default()
+            };
+            write(window, &copied).unwrap();
+            let entry = read().unwrap().into_entry().unwrap().unwrap();
+            assert_eq!((entry.kind, entry.width), (Kind::Image, 2));
+            assert_eq!(entry.preview, file.to_string_lossy());
+
+            let mut store = Store::open(&directory.join("data")).unwrap();
+            let id = store.add(&entry, None, 1, LIMIT).unwrap().unwrap();
+            let loaded = Content::load(&store, id, false).unwrap().unwrap();
+            assert_eq!(loaded, copied);
+            std::fs::remove_file(&file).unwrap();
+            let loaded = Content::load(&store, id, false).unwrap().unwrap();
+            assert!(loaded.files.is_empty() && loaded.png == copied.png);
+
+            // A picture that cannot be read does not keep the file out of the history.
+            let broken = Content {
+                png: Some(b"broken".to_vec()),
+                files: vec![file],
+                ..Default::default()
+            };
+            assert_eq!(broken.into_entry().unwrap().unwrap().kind, Kind::Files);
+        });
+    }
+
+    #[test]
+    fn copied_picture_files_outlive_the_file() {
+        initialize_com();
+        let directory = test_dir("clipboard-picture-only");
+        let file = directory.join("临时.png");
+        let picture = |shade: u8| {
+            let pixels = Pixels {
+                width: 2,
+                height: 1,
+                data: vec![shade, 2, 3, 255, 4, 5, 6, 255],
+            };
+            image::encode_png(&pixels).unwrap()
+        };
+        let mut store = Store::open(&directory.join("data")).unwrap();
+        let mut copy = |shade: u8, time: i64| {
+            std::fs::write(&file, picture(shade)).unwrap();
+            let mut content = Content {
+                files: vec![file.clone()],
+                ..Default::default()
+            };
+            content.read_picture_file(LIMIT);
+            let entry = content.into_entry().unwrap().unwrap();
+            assert_eq!(entry.kind, Kind::Image);
+            store.add(&entry, None, time, LIMIT).unwrap().unwrap()
+        };
+        // Both have the same name, but are different pictures.
+        let (first, second) = (copy(10, 1), copy(90, 2));
+        assert_ne!(first, second);
+        let load = |id| Content::load(&store, id, false).unwrap().unwrap();
+        // While the file is there, it is pasted as it was copied.
+        assert_eq!((load(second).files.len(), load(second).png), (1, None));
+        assert_eq!(
+            (load(first).files.len(), load(first).png),
+            (0, Some(picture(10)))
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(load(second).png, Some(picture(90)));
+        assert!(!load(second).has_missing_files());
+        assert_eq!(store.picture(first).unwrap(), Some(picture(10)));
+    }
+
+    #[test]
+    fn only_small_pictures_are_read() {
+        initialize_com();
+        let directory = test_dir("clipboard-picture-size");
+        let read = |name: &str, data: &[u8], bytes: i64| {
+            let file = directory.join(name);
+            std::fs::write(&file, data).unwrap();
+            let mut content = Content {
+                files: vec![file],
+                ..Default::default()
+            };
+            content.read_picture_file(Limit { count: 9, bytes });
+            content.original.is_some()
+        };
+        let pixels = Pixels {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+        };
+        let png = image::encode_png(&pixels).unwrap();
+        assert!(read("a.png", &png, 1 << 20));
+        assert!(!read("a.png", &png, 80));
+        assert!(!read("a.txt", &png, 1 << 20));
+        assert!(!read("broken.png", b"broken", 1 << 20));
     }
 
     #[test]

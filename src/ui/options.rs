@@ -15,8 +15,9 @@ use super::field::Field;
 use super::icons::Icon;
 use super::loader::{Done, Request};
 use super::motion::SMOOTH;
-use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
+use super::overlay::{Dialog, DialogKind, MenuItem};
 use super::preview::format_size;
+use super::sample;
 use super::widgets::{Button, MARGIN, Tab};
 use crate::settings::{Material, PanelSize, Settings, Shortcut, Theme};
 use crate::store::{self, Store};
@@ -44,13 +45,14 @@ const PAGES: [(&str, Page); 4] = [
 ];
 
 /// Keys that work in the panel and what they do.
-const KEYS: [(&[&str], &str); 8] = [
+const KEYS: [(&[&str], &str); 9] = [
     (&["↑", "↓"], "选择"),
     (&["←", "→"], "切换类型和分组"),
     (&["Enter"], "粘贴"),
     (&["Shift", "Enter"], "粘贴为纯文本"),
     (&["Ctrl", "1～9"], "粘贴第几条"),
     (&["Tab"], "预览"),
+    (&["Ctrl", "E"], "修改"),
     (&["Ctrl", "D"], "收藏"),
     (&["Delete"], "删除"),
 ];
@@ -294,8 +296,13 @@ impl App {
             let line = rect(inner.x, y, inner.width, 20.0);
             canvas.text(text, Style::LabelMedium, line, Align::Start, theme.text);
         };
-        heading(canvas, sheet.y + 13.0, "主题");
+        // Three choices side by side, each with a picture of it.
         let width = (inner.width - 2.0 * 12.0) / 3.0;
+        let card = |index: usize, y: f32| {
+            let x = inner.x + (width + 12.0) * index as f32;
+            rect(x, y, width, 78.0)
+        };
+        heading(canvas, sheet.y + 13.0, "主题");
         for (index, (label, choice)) in [
             ("浅色", Theme::Light),
             ("深色", Theme::Dark),
@@ -304,49 +311,35 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let area = rect(
-                inner.x + (width + 12.0) * index as f32,
-                sheet.y + 42.0,
-                width,
-                78.0,
-            );
-            let target = rect(area.x, area.y, area.width, 114.0);
-            let hover = self.hover(canvas, ("theme", index), target);
-            let chosen = self.settings.theme == choice;
-            let chosen = self.motion.toggle(("theme", index), chosen, SMOOTH);
+            let area = card(index, sheet.y + 42.0);
             draw_miniature(canvas, area, choice == Theme::Dark);
             if choice == Theme::System {
                 let half = area.width / 2.0;
                 let half = rect(area.x + half, area.y, half, area.height);
                 canvas.clip(half, |canvas| draw_miniature(canvas, area, true));
             }
-            canvas.stroke(area, 7.0, theme.outline.fade(1.2), 1.0);
-            let ring = area.inset(-3.0);
-            let resting = theme.text.alpha(0.14 * hover * (1.0 - chosen));
-            canvas.stroke(ring, 10.0, resting, 1.5);
-            canvas.stroke(ring, 10.0, theme.icon.fade(chosen), 2.0);
-            let color = theme
-                .secondary
-                .mix(theme.text, hover)
-                .mix(theme.accent, chosen);
-            let line = rect(area.x, area.bottom() + 11.0, width, 20.0);
-            canvas.text(label, Style::Label, line, Align::Center, color);
-            self.on_click(canvas, target, Action::Option(Choice::Theme(choice)));
+            let chosen = self.settings.theme == choice;
+            self.draw_card(canvas, area, label, chosen, Choice::Theme(choice));
         }
 
-        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 184.0);
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 258.0);
         heading(canvas, sheet.y + 13.0, "背景材质");
-        let materials = [
+        for (index, (label, choice)) in [
             ("云母", Material::Mica),
             ("云母 Alt", Material::MicaAlt),
             ("亚克力", Material::Acrylic),
-        ];
-        let labels =
-            materials.map(|(name, material)| (name, Action::Option(Choice::Material(material))));
-        let area = rect(inner.x, sheet.y + 41.0, inner.width, 36.0);
-        self.draw_segments(canvas, area, &labels, self.settings.material as usize);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let area = card(index, sheet.y + 42.0);
+            let samples = &mut self.samples;
+            sample::draw(canvas, samples, area, choice, &self.settings, &theme);
+            let chosen = self.settings.material == choice;
+            self.draw_card(canvas, area, label, chosen, Choice::Material(choice));
+        }
 
-        let y = sheet.y + 94.0;
+        let y = sheet.y + 168.0;
         heading(canvas, y, "着色浓度");
         let tint = self.settings.tint();
         let percent = format!("{:.0}%", tint * 100.0);
@@ -370,6 +363,33 @@ impl App {
             self.draw_button(canvas, area, "恢复默认", Button::Plain, action);
         }
         sheet.bottom()
+    }
+
+    /// Everything around the picture of a choice: its name and whether it is the chosen one.
+    fn draw_card(
+        &mut self,
+        canvas: &mut Canvas,
+        area: Rect,
+        label: &str,
+        chosen: bool,
+        choice: Choice,
+    ) {
+        let theme = self.theme;
+        let target = rect(area.x, area.y, area.width, 114.0);
+        let hover = self.hover(canvas, ("card", label), target);
+        let chosen = self.motion.toggle(("card", label), chosen, SMOOTH);
+        canvas.stroke(area, 7.0, theme.outline.fade(1.2), 1.0);
+        let ring = area.inset(-3.0);
+        let resting = theme.text.alpha(0.14 * hover * (1.0 - chosen));
+        canvas.stroke(ring, 10.0, resting, 1.5);
+        canvas.stroke(ring, 10.0, theme.icon.fade(chosen), 2.0);
+        let color = theme
+            .secondary
+            .mix(theme.text, hover)
+            .mix(theme.accent, chosen);
+        let line = rect(area.x, area.bottom() + 11.0, area.width, 20.0);
+        canvas.text(label, Style::Label, line, Align::Center, color);
+        self.on_click(canvas, target, Action::Option(choice));
     }
 
     fn draw_shortcuts(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
@@ -647,7 +667,8 @@ impl App {
                 }
                 let browse = Action::Option(Choice::BrowseExcluded);
                 items.push(MenuItem::new("选择其他程序…", browse));
-                self.menu = Some(Menu::new(self.mouse.unwrap_or_default(), None, items));
+                let anchor = self.anchor_of(&Action::Option(Choice::AddExcluded));
+                self.open_menu(anchor, Align::End, None, items);
             }
             Choice::Exclude(path) => {
                 self.settings.excluded.push(path);

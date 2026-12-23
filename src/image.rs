@@ -1,17 +1,38 @@
 //! Image conversion through the Windows Imaging Component. COM must be initialized.
 
+use std::path::Path;
+
 use windows::Win32::Graphics::Gdi::{HBITMAP, HPALETTE};
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPVARIANT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
-use windows::core::Interface;
+use windows::core::{Interface, w};
 
 use crate::win::Result;
 
+const THUMBNAIL_WIDTH: u32 = 712;
+const THUMBNAIL_HEIGHT: u32 = 320;
+
+/// Endings of files that Windows can show as a picture. Some of them need an extension from the
+/// store, without which they are shown like other files.
+const PICTURES: [&str; 15] = [
+    "png", "jpg", "jpeg", "jpe", "jfif", "bmp", "dib", "gif", "webp", "tif", "tiff", "ico", "heic",
+    "heif", "avif",
+];
+
+/// Whether a file is a picture, judging by its name.
+pub fn is_picture(path: &Path) -> bool {
+    path.extension().is_some_and(|ending| {
+        let ending = ending.to_string_lossy().to_lowercase();
+        PICTURES.contains(&ending.as_str())
+    })
+}
+
 /// Pixels in blue, green, red, alpha order without padding between rows.
+#[derive(Clone)]
 pub struct Pixels {
     pub width: u32,
     pub height: u32,
@@ -30,7 +51,43 @@ fn open(factory: &IWICImagingFactory, file: &[u8]) -> Result<IWICBitmapSource> {
             std::ptr::null(),
             WICDecodeMetadataCacheOnDemand,
         )?;
-        Ok(decoder.GetFrame(0)?.cast()?)
+        upright(factory, &decoder.GetFrame(0)?)
+    }
+}
+
+/// Cameras do not turn their pictures but note how to do that.
+unsafe fn upright(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> Result<IWICBitmapSource> {
+    unsafe {
+        let mut note = PROPVARIANT::default();
+        let orientation = frame
+            .GetMetadataQueryReader()
+            .and_then(|reader| {
+                reader.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut note)?;
+                u16::try_from(&note)
+            })
+            .unwrap_or(1);
+        // Flips before it turns.
+        let flip_and = |turn: WICBitmapTransformOptions| {
+            WICBitmapTransformOptions(turn.0 | WICBitmapTransformFlipHorizontal.0)
+        };
+        let turn = match orientation {
+            2 => WICBitmapTransformFlipHorizontal,
+            3 => WICBitmapTransformRotate180,
+            4 => WICBitmapTransformFlipVertical,
+            5 => flip_and(WICBitmapTransformRotate270),
+            6 => WICBitmapTransformRotate90,
+            7 => flip_and(WICBitmapTransformRotate90),
+            8 => WICBitmapTransformRotate270,
+            _ => return Ok(frame.cast()?),
+        };
+        // Turning reads the picture in columns, for which it would be decoded again and again.
+        let whole = factory.CreateBitmapFromSource(frame, WICBitmapCacheOnLoad)?;
+        let turned = factory.CreateBitmapFlipRotator()?;
+        turned.Initialize(&whole, turn)?;
+        Ok(turned.cast()?)
     }
 }
 
@@ -85,28 +142,72 @@ pub fn resize(file: &[u8], size: (u32, u32), area: (u32, u32, u32, u32)) -> Resu
     }
 }
 
+/// Scales pixels for Direct2D.
+pub fn scale(pixels: &Pixels, (width, height): (u32, u32)) -> Result<Pixels> {
+    let factory = factory()?;
+    unsafe {
+        let source = bitmap(&factory, pixels)?;
+        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source)?;
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
+        read(&scaler.cast()?, &GUID_WICPixelFormat32bppPBGRA)
+    }
+}
+
+/// Turns an image file of any format into a PNG.
+pub fn to_png(file: Vec<u8>) -> Result<Vec<u8>> {
+    if file.starts_with(b"\x89PNG") {
+        return Ok(file);
+    }
+    encode_png(&decode(&file)?)
+}
+
 pub fn encode_png(pixels: &Pixels) -> Result<Vec<u8>> {
     let factory = factory()?;
     encode(&factory, &bitmap(&factory, pixels)?)
 }
 
-/// A PNG that fits into the given size; smaller images keep theirs.
-pub fn thumbnail(pixels: &Pixels, max_width: u32, max_height: u32) -> Result<Vec<u8>> {
+/// A PNG for the list; small images keep their size.
+pub fn thumbnail(pixels: &Pixels) -> Result<Vec<u8>> {
     let factory = factory()?;
-    let bitmap = bitmap(&factory, pixels)?;
-    let scale = (max_width as f64 / pixels.width as f64)
-        .min(max_height as f64 / pixels.height as f64)
+    shrink(&factory, &bitmap(&factory, pixels)?)
+}
+
+/// The size of an image file and its [`thumbnail`].
+pub fn thumbnail_of_file(file: &[u8]) -> Result<((u32, u32), Vec<u8>)> {
+    let factory = factory()?;
+    let source = open(&factory, file)?;
+    Ok((size(&source)?, shrink(&factory, &source)?))
+}
+
+pub fn size_of_file(file: &[u8]) -> Result<(u32, u32)> {
+    size(&open(&factory()?, file)?)
+}
+
+fn size(source: &IWICBitmapSource) -> Result<(u32, u32)> {
+    let (mut width, mut height) = (0, 0);
+    unsafe { source.GetSize(&mut width, &mut height)? };
+    if width == 0 || height == 0 {
+        return Err("图片尺寸不受支持".into());
+    }
+    Ok((width, height))
+}
+
+fn shrink(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Vec<u8>> {
+    let (width, height) = size(source)?;
+    let scale = (THUMBNAIL_WIDTH as f64 / width as f64)
+        .min(THUMBNAIL_HEIGHT as f64 / height as f64)
         .min(1.0);
-    let size = |length: u32| ((length as f64 * scale).round() as u32).max(1);
+    let scaled = |length: u32| ((length as f64 * scale).round() as u32).max(1);
     unsafe {
         let scaler = factory.CreateBitmapScaler()?;
         scaler.Initialize(
-            &bitmap,
-            size(pixels.width),
-            size(pixels.height),
+            source,
+            scaled(width),
+            scaled(height),
             WICBitmapInterpolationModeFant,
         )?;
-        encode(&factory, &scaler.cast()?)
+        encode(factory, &scaler.cast()?)
     }
 }
 
@@ -283,13 +384,110 @@ mod tests {
     fn thumbnails_shrink_but_never_grow() {
         initialize_com();
         let large = Pixels {
-            width: 400,
+            width: 1424,
             height: 100,
-            data: vec![128; 400 * 100 * 4],
+            data: vec![128; 1424 * 100 * 4],
         };
-        let small = decode(&thumbnail(&large, 200, 200).unwrap()).unwrap();
-        assert_eq!((small.width, small.height), (200, 50));
-        let same = decode(&thumbnail(&sample(), 200, 200).unwrap()).unwrap();
+        let file = encode_png(&large).unwrap();
+        let (size, small) = thumbnail_of_file(&file).unwrap();
+        assert_eq!(size, (1424, 100));
+        for small in [small, thumbnail(&large).unwrap()] {
+            let small = decode(&small).unwrap();
+            assert_eq!((small.width, small.height), (712, 50));
+        }
+        let same = decode(&thumbnail(&sample()).unwrap()).unwrap();
         assert_eq!((same.width, same.height), (3, 2));
+    }
+
+    #[test]
+    fn scaled_pixels_are_premultiplied() {
+        initialize_com();
+        let pixels = Pixels {
+            width: 2,
+            height: 2,
+            data: [200, 100, 50, 0].repeat(4),
+        };
+        let scaled = scale(&pixels, (4, 1)).unwrap();
+        assert_eq!((scaled.width, scaled.height), (4, 1));
+        assert_eq!(scaled.data, [0; 16]);
+    }
+
+    /// A JPEG with one red corner that says how it has to be turned.
+    fn photo(orientation: u16) -> Vec<u8> {
+        let (width, height) = (32u32, 16u32);
+        let mut pixels = Pixels {
+            width,
+            height,
+            data: [255, 255, 255, 255].repeat((width * height) as usize),
+        };
+        for y in 0..8 {
+            for x in 0..8 {
+                let at = ((y * width + x) * 4) as usize;
+                pixels.data[at..at + 3].copy_from_slice(&[0, 0, 255]);
+            }
+        }
+        let factory = factory().unwrap();
+        let source = bitmap(&factory, &pixels).unwrap();
+        let jpeg = unsafe {
+            let source = WICConvertBitmapSource(&GUID_WICPixelFormat24bppBGR, &source).unwrap();
+            let stream = CreateStreamOnHGlobal(Default::default(), true).unwrap();
+            let encoder = factory
+                .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+                .unwrap();
+            encoder
+                .Initialize(&stream, WICBitmapEncoderNoCache)
+                .unwrap();
+            let mut frame = None;
+            encoder
+                .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                .unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            frame.WriteSource(&source, std::ptr::null()).unwrap();
+            frame.Commit().unwrap();
+            encoder.Commit().unwrap();
+            read_stream(&stream).unwrap()
+        };
+        // The note goes in a segment of its own right behind the start of the file.
+        let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01".to_vec();
+        exif.extend(orientation.to_be_bytes());
+        exif.extend([0; 6]);
+        let length = (exif.len() as u16 + 2).to_be_bytes();
+        [&jpeg[..2], &[0xff, 0xe1], &length, &exif, &jpeg[2..]].concat()
+    }
+
+    #[test]
+    fn photos_are_turned_as_the_camera_noted() {
+        initialize_com();
+        // Where the corner at the top left ends up: right or left, bottom or top.
+        for (orientation, right, bottom) in [
+            (1, false, false),
+            (2, true, false),
+            (3, true, true),
+            (4, false, true),
+            (5, false, false),
+            (6, true, false),
+            (7, true, true),
+            (8, false, true),
+        ] {
+            let photo = decode(&photo(orientation)).unwrap();
+            let size = if orientation < 5 { (32, 16) } else { (16, 32) };
+            assert_eq!((photo.width, photo.height), size, "{orientation}");
+            let x = if right { photo.width - 4 } else { 3 };
+            let y = if bottom { photo.height - 4 } else { 3 };
+            let at = ((y * photo.width + x) * 4) as usize;
+            let [blue, _, red] = photo.data[at..at + 3].try_into().unwrap();
+            assert!(red > 200 && blue < 80, "{orientation}: {red} {blue}");
+        }
+    }
+
+    #[test]
+    fn pictures_are_recognized_by_their_ending() {
+        for name in ["a.png", "C:\\图\\b.JPG", "c.tar.webp"] {
+            assert!(is_picture(Path::new(name)), "{name}");
+        }
+        for name in ["a.txt", "png", "D:\\a.png\\b", "a.png.zip"] {
+            assert!(!is_picture(Path::new(name)), "{name}");
+        }
     }
 }

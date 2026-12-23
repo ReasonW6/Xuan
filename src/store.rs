@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::crypt::Key;
 use crate::win::Result;
@@ -72,6 +72,8 @@ pub enum Format {
     Files = 4,
     /// Small version of an image for the list.
     Thumbnail = 5,
+    /// A picture that was copied as a file, for when that file is gone.
+    Original = 6,
 }
 
 /// Something that was copied, ready to be recorded.
@@ -82,6 +84,7 @@ pub struct NewEntry {
     pub preview: String,
     /// Characters of text or number of files.
     pub length: usize,
+    /// Zero for everything without a picture, and for files until their picture was read.
     pub width: u32,
     pub height: u32,
     pub payloads: Vec<(Format, Vec<u8>)>,
@@ -98,7 +101,8 @@ pub struct Entry {
     pub width: u32,
     pub height: u32,
     pub rich: bool,
-    /// Beginning of the text, or the file paths separated by line breaks.
+    /// Beginning of the text, or the file paths separated by line breaks. Pictures that were
+    /// copied as a file as well have its path here.
     pub preview: String,
     pub groups: Vec<i64>,
 }
@@ -128,6 +132,15 @@ pub struct Usage {
 pub struct Limit {
     pub count: i64,
     pub bytes: i64,
+}
+
+/// An entry as it is written: encrypted, and with the space it takes.
+struct Sealed {
+    hash: [u8; 32],
+    preview: Vec<u8>,
+    payloads: Vec<(Format, Vec<u8>)>,
+    size: i64,
+    rich: bool,
 }
 
 pub struct Store {
@@ -166,21 +179,10 @@ impl Store {
         now: i64,
         limit: Limit,
     ) -> Result<Option<i64>> {
-        let sealed = entry
-            .payloads
-            .iter()
-            .map(|(format, data)| Ok((*format, self.key.encrypt(data)?)))
-            .collect::<Result<Vec<_>>>()?;
-        let size: i64 = sealed.iter().map(|(_, data)| data.len() as i64).sum();
-        if size > limit.bytes {
+        let sealed = self.seal(entry)?;
+        if sealed.size > limit.bytes {
             return Ok(None);
         }
-        let hash = self.key.fingerprint(&entry.identity)?;
-        let preview = self.key.encrypt(entry.preview.as_bytes())?;
-        let rich = entry
-            .payloads
-            .iter()
-            .any(|(format, _)| matches!(format, Format::Html | Format::Rtf));
         let source = source
             .map(|(path, name)| self.source_id(path, name))
             .transpose()?;
@@ -198,28 +200,116 @@ impl Store {
              RETURNING id",
             params![
                 entry.kind as i64,
-                hash.as_slice(),
+                sealed.hash.as_slice(),
                 time,
                 source,
-                size,
+                sealed.size,
                 entry.length as i64,
                 entry.width,
                 entry.height,
-                rich,
-                preview
+                sealed.rich,
+                sealed.preview
             ],
             |row| row.get(0),
         )?;
-        transaction.execute("DELETE FROM payload WHERE entry = ?1", [id])?;
-        for (format, data) in &sealed {
-            transaction.execute(
-                "INSERT INTO payload (entry, format, data) VALUES (?1, ?2, ?3)",
-                params![id, *format as i64, data],
-            )?;
-        }
+        write_payloads(&transaction, id, &sealed.payloads)?;
         transaction.commit()?;
         self.enforce(limit)?;
         Ok(Some(id))
+    }
+
+    /// Gives an entry new content. It keeps its place, source, star and groups. If another entry
+    /// already has this content, both become one. Returns `false` if the entry is gone.
+    pub fn replace(&mut self, id: i64, entry: &NewEntry, limit: Limit) -> Result<bool> {
+        let sealed = self.seal(entry)?;
+        if sealed.size > limit.bytes {
+            return Err("内容超过了历史的占用上限".into());
+        }
+        let transaction = self.database.transaction()?;
+        let same: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM entry WHERE hash = ?1 AND id <> ?2",
+                params![sealed.hash.as_slice(), id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(same) = same {
+            for sql in [
+                "UPDATE entry SET (favorite, time) =
+                     (SELECT max(entry.favorite, favorite), max(entry.time, time)
+                      FROM entry AS same WHERE same.id = ?2)
+                 WHERE id = ?1",
+                "INSERT OR IGNORE INTO member (category, entry)
+                 SELECT category, ?1 FROM member WHERE entry = ?2 AND ?1 IN (SELECT id FROM entry)",
+                "DELETE FROM entry WHERE id = ?2 AND ?1 IN (SELECT id FROM entry)",
+            ] {
+                transaction.execute(sql, [id, same])?;
+            }
+        }
+        let changed = transaction.execute(
+            "UPDATE OR IGNORE entry SET kind = ?2, hash = ?3, size = ?4, length = ?5, width = ?6,
+                 height = ?7, rich = ?8, preview = ?9
+             WHERE id = ?1",
+            params![
+                id,
+                entry.kind as i64,
+                sealed.hash.as_slice(),
+                sealed.size,
+                entry.length as i64,
+                entry.width,
+                entry.height,
+                sealed.rich,
+                sealed.preview
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        write_payloads(&transaction, id, &sealed.payloads)?;
+        transaction.commit()?;
+        self.enforce(limit)?;
+        Ok(true)
+    }
+
+    fn seal(&self, entry: &NewEntry) -> Result<Sealed> {
+        let payloads = entry
+            .payloads
+            .iter()
+            .map(|(format, data)| Ok((*format, self.key.encrypt(data)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Sealed {
+            hash: self.key.fingerprint(&entry.identity)?,
+            preview: self.key.encrypt(entry.preview.as_bytes())?,
+            size: payloads.iter().map(|(_, data)| data.len() as i64).sum(),
+            rich: entry
+                .payloads
+                .iter()
+                .any(|(format, _)| matches!(format, Format::Html | Format::Rtf)),
+            payloads,
+        })
+    }
+
+    /// Keeps what a copied picture file looks like. Copying the file again forgets it.
+    pub fn set_thumbnail(
+        &mut self,
+        id: i64,
+        (width, height): (u32, u32),
+        file: &[u8],
+    ) -> Result<()> {
+        let data = self.key.encrypt(file)?;
+        let transaction = self.database.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE entry SET width = ?2, height = ?3, size = size + ?4
+             WHERE id = ?1 AND kind = ?5 AND width = 0",
+            params![id, width, height, data.len() as i64, Kind::Files as i64],
+        )?;
+        if changed > 0 {
+            transaction.execute(
+                "INSERT OR REPLACE INTO payload (entry, format, data) VALUES (?1, ?2, ?3)",
+                params![id, Format::Thumbnail as i64, data],
+            )?;
+        }
+        Ok(transaction.commit()?)
     }
 
     /// Deletes the oldest temporary entries until both limits hold.
@@ -324,6 +414,14 @@ impl Store {
             )
             .optional()?;
         sealed.map(|data| self.key.decrypt(&data)).transpose()
+    }
+
+    /// The complete picture of an entry as a file.
+    pub fn picture(&self, entry: i64) -> Result<Option<Vec<u8>>> {
+        match self.payload(entry, Format::Png)? {
+            None => self.payload(entry, Format::Original),
+            png => Ok(png),
+        }
     }
 
     pub fn set_favorite(&self, entry: i64, favorite: bool) -> Result<()> {
@@ -490,6 +588,21 @@ impl Store {
     }
 }
 
+fn write_payloads(
+    transaction: &Transaction,
+    entry: i64,
+    payloads: &[(Format, Vec<u8>)],
+) -> Result<()> {
+    transaction.execute("DELETE FROM payload WHERE entry = ?1", [entry])?;
+    for (format, data) in payloads {
+        transaction.execute(
+            "INSERT INTO payload (entry, format, data) VALUES (?1, ?2, ?3)",
+            params![entry, *format as i64, data],
+        )?;
+    }
+    Ok(())
+}
+
 /// Whether there is a history in `directory`.
 pub fn exists(directory: &Path) -> bool {
     directory.join(DATABASE).exists()
@@ -595,6 +708,63 @@ mod tests {
         assert!(entry.favorite && !entry.rich);
         assert_eq!(store.sources().unwrap()[&entry.source.unwrap()].name, "Two");
         assert!(store.payload(entry.id, Format::Html).unwrap().is_none());
+    }
+
+    #[test]
+    fn changed_entries_keep_their_place_star_and_groups() {
+        let mut store = Store::open(&test_dir("store-replace")).unwrap();
+        let mut rich = text("a");
+        rich.payloads.push((Format::Html, b"<b>a</b>".to_vec()));
+        let source = Some((Path::new("one.exe"), "One"));
+        let id = store.add(&rich, source, 1, LIMIT).unwrap().unwrap();
+        let same = store.add(&text("c"), None, 2, LIMIT).unwrap().unwrap();
+        store.add(&text("b"), None, 3, LIMIT).unwrap();
+        let (one, two) = (
+            store.add_group("一").unwrap(),
+            store.add_group("二").unwrap(),
+        );
+        store.set_member(one, id, true).unwrap();
+        store.set_member(two, same, true).unwrap();
+        store.set_favorite(same, true).unwrap();
+
+        assert!(store.replace(id, &text("a2"), LIMIT).unwrap());
+        assert_eq!(previews(&store), ["b", "c", "a2"]);
+        assert!(store.payload(id, Format::Html).unwrap().is_none());
+
+        // The same content is there already, so both become one.
+        assert!(store.replace(id, &text("c"), LIMIT).unwrap());
+        assert_eq!(previews(&store), ["b", "c"]);
+        let entry = store.entries().unwrap().remove(1);
+        assert_eq!((entry.id, entry.time), (id, 2));
+        assert!(entry.favorite && !entry.rich && entry.source.is_some());
+        assert_eq!(entry.groups.len(), 2);
+        // Saving without a change is no conflict with itself.
+        assert!(store.replace(id, &text("c"), LIMIT).unwrap());
+
+        store.delete(&[id]).unwrap();
+        assert!(!store.replace(id, &text("b"), LIMIT).unwrap());
+        assert_eq!(previews(&store), ["b"]);
+    }
+
+    #[test]
+    fn pictures_of_files_are_kept_until_the_next_copy() {
+        let mut store = Store::open(&test_dir("store-thumbnail")).unwrap();
+        let files = NewEntry {
+            kind: Kind::Files,
+            ..text("C:\\a.png")
+        };
+        let id = store.add(&files, None, 1, LIMIT).unwrap().unwrap();
+        let before = store.usage().unwrap().bytes;
+        store.set_thumbnail(id, (30, 20), b"picture").unwrap();
+        store.set_thumbnail(id, (60, 40), b"late").unwrap();
+        let entry = store.entries().unwrap().remove(0);
+        assert_eq!((entry.width, entry.height), (30, 20));
+        let kept = store.payload(id, Format::Thumbnail).unwrap();
+        assert_eq!(kept.as_deref(), Some(b"picture".as_slice()));
+        assert!(store.usage().unwrap().bytes > before);
+        store.add(&files, None, 2, LIMIT).unwrap();
+        assert_eq!(store.entries().unwrap()[0].width, 0);
+        assert!(store.payload(id, Format::Thumbnail).unwrap().is_none());
     }
 
     #[test]

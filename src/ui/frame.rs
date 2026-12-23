@@ -142,6 +142,47 @@ fn dragged(area: RECT, edges: (i32, i32), (dx, dy): (i32, i32), minimum: (i32, i
     }
 }
 
+/// The panel with enough room for a picture, around the same middle. Without need it stays as it
+/// is.
+fn grown(before: RECT, work: RECT, picture: (u32, u32), around: (i32, i32)) -> RECT {
+    let (width, height) = (before.right - before.left, before.bottom - before.top);
+    // Some of the screen stays visible around the panel.
+    let most = |length: i32| (length as f32 * 0.84) as i32;
+    let (most_width, most_height) = (
+        most(work.right - work.left).max(width),
+        most(work.bottom - work.top).max(height),
+    );
+    let (across, down) = (picture.0.max(1) as f32, picture.1.max(1) as f32);
+    let fits = |space: i32, around: i32, length: f32| ((space - around) as f32 / length).min(1.0);
+    let across_factor = fits(most_width, around.0, across);
+    // Long pictures scroll.
+    let factor = if down > 2.2 * across {
+        across_factor
+    } else {
+        across_factor.min(fits(most_height, around.1, down))
+    };
+    let needed = |length: f32, around: i32| (length * factor).ceil() as i32 + around;
+    let width = needed(across, around.0).clamp(width, most_width);
+    let height = needed(down, around.1).clamp(height, most_height);
+    let place = |from: i32, to: i32, length: i32, start: i32, end: i32| {
+        let middle = (from + to) / 2;
+        (middle - length / 2).min(end - length).max(start)
+    };
+    let (left, top) = (
+        place(before.left, before.right, width, work.left, work.right),
+        place(before.top, before.bottom, height, work.top, work.bottom),
+    );
+    if (width, height) == (before.right - before.left, before.bottom - before.top) {
+        return before;
+    }
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
 fn mouse_on_screen() -> POINT {
     let mut mouse = POINT::default();
     unsafe {
@@ -204,6 +245,9 @@ impl App {
     pub fn finish_drag(&mut self) {
         match self.drag.take() {
             Some(Drag::Tint) => self.save_settings(),
+            Some(Drag::Sketch) => self.finish_gesture(),
+            // A panel that grew for a picture is not as large as the user wants it to be.
+            Some(Drag::Window(_)) if self.has_grown() => {}
             Some(Drag::Window(drag)) if drag.edges != (0, 0) => {
                 self.keep_size(changed_size(
                     self.settings.panel_size,
@@ -213,6 +257,41 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn has_grown(&self) -> bool {
+        let editor = self.editor.as_ref();
+        editor.is_some_and(|editor| editor.before.is_some())
+    }
+
+    /// Whether the mouse is changing the size at the moment.
+    pub fn resizes(&self) -> bool {
+        matches!(&self.drag, Some(Drag::Window(drag)) if drag.edges != (0, 0))
+    }
+
+    /// Makes room for changing a picture, as far as the screen allows. Returns where the panel was
+    /// before if it changed.
+    pub fn grow_for(&mut self, picture: (u32, u32)) -> Option<RECT> {
+        let before = self.window_area();
+        let work = work_area(unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) });
+        let sheet = self.frame.sheet();
+        let around = (
+            ((self.frame.width - sheet.width + 28.0) * self.scale) as i32,
+            ((self.frame.height - sheet.height + 28.0) * self.scale) as i32,
+        );
+        let area = grown(before, work, picture, around);
+        if area == before {
+            return None;
+        }
+        self.place_window(area);
+        Some(before)
+    }
+
+    /// Undoes [`grow_for`](Self::grow_for).
+    pub fn shrink_to(&mut self, before: RECT) {
+        self.place_window(before);
+        // Some may have been made for the large panel.
+        self.pictures.clear();
     }
 
     /// The next panel gets this size.
@@ -291,7 +370,7 @@ impl App {
         };
         match edges {
             (0, 0) if self.over_text() => IDC_IBEAM,
-            (0, 0) => IDC_ARROW,
+            (0, 0) => self.editor_cursor().unwrap_or(IDC_ARROW),
             (0, _) => IDC_SIZENS,
             (_, 0) => IDC_SIZEWE,
             (x, y) if x == y => IDC_SIZENWSE,
@@ -346,6 +425,26 @@ mod tests {
         assert_eq!(size(frame(520.0, 1024.0)), (520, 1200));
         assert_eq!(size(frame(600.0, 1024.0)), (600, 1200));
         assert_eq!(size(frame(520.0, 800.0)), (520, 800));
+    }
+
+    #[test]
+    fn the_panel_grows_for_pictures() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let grown = |picture| grown(AREA, work, picture, (52, 162));
+        assert_eq!(grown((200, 100)), AREA);
+        let wide = grown((1920, 1080));
+        assert!(wide.right - wide.left > 1200 && wide.bottom - wide.top <= 873);
+        assert!(wide.left >= 0 && wide.top >= 0 && wide.right <= 1920 && wide.bottom <= 1040);
+        // The picture fits exactly.
+        let factor = (wide.right - wide.left - 52) as f32 / 1920.0;
+        assert!(((wide.bottom - wide.top - 162) as f32 - 1080.0 * factor).abs() < 3.0);
+        let long = grown((700, 9000));
+        assert_eq!((long.right - long.left, long.bottom - long.top), (752, 873));
     }
 
     #[test]

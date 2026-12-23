@@ -10,15 +10,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, KillTimer, SW_HIDE, SetTimer, ShowWindow,
 };
 
-use super::canvas::{Bitmap, Canvas, Rect};
+use super::canvas::{Align, Bitmap, Canvas, Rect, rect};
+use super::edit::{Command, Editor, can_change};
 use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
+use super::icons::Icon;
 use super::list::Row;
-use super::loader::{Done, Loaded, Loader, Request};
+use super::loader::{Done, Loaded, Loader, PictureFile, Request};
+use super::look::{has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH};
 use super::options::{Choice, Options};
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
 use super::preview::Preview;
+use super::sample::Samples;
 use super::theme::Theme;
 use super::widgets::Tip;
 use super::{Event, KeyPress, TIMER_TIP, apply_material};
@@ -34,6 +38,7 @@ use crate::{image, paste, system, win};
 pub enum View {
     List,
     Preview,
+    Edit,
     Settings,
     Welcome,
 }
@@ -54,6 +59,8 @@ pub enum Filter {
 pub enum Focus {
     Search,
     Dialog,
+    /// The text of an entry that is being changed.
+    Content,
     MaxCount,
     MaxSpace,
 }
@@ -63,6 +70,9 @@ pub enum Action {
     Paste(i64),
     PastePlain(i64),
     OpenPreview(i64),
+    /// Opens the page on which an entry can be changed.
+    Change(i64),
+    Editor(Command),
     ToggleFavorite(i64),
     EntryMenu(i64),
     Delete(i64),
@@ -96,6 +106,8 @@ pub enum Drag {
     /// Mouse and scroll position when the drag began.
     Scrollbar(f32, f32),
     Tint,
+    /// Draws on a picture or crops it.
+    Sketch,
     Window(WindowDrag),
 }
 
@@ -149,8 +161,16 @@ pub struct App {
     full_text: HashMap<i64, String>,
 
     pub preview: Option<Preview>,
+    /// Also while its page moves out.
+    pub editor: Option<Editor>,
     pub options: Options,
+    /// Pictures of the materials, made when the settings are opened.
+    pub samples: Option<Samples>,
     pub menu: Option<Menu>,
+    /// The last menu while it fades out.
+    pub leaving_menu: Option<Menu>,
+    /// Counts all menus.
+    pub menus: u32,
     pub dialog: Option<Dialog>,
     pub toast: Option<Toast>,
     /// Text of the last message and whether it could be undone, while it moves out.
@@ -172,6 +192,9 @@ pub struct App {
     pub pictures: HashMap<i64, Option<super::canvas::Bitmap>>,
     pub missing: HashMap<i64, bool>,
     pub requested: HashSet<i64>,
+    /// Entries whose picture file is being read, and those where that failed.
+    pub examined: HashSet<i64>,
+    pub unreadable: HashSet<i64>,
 
     pub mouse: Option<(f32, f32)>,
     pub hits: Vec<(Rect, Action)>,
@@ -179,8 +202,8 @@ pub struct App {
     pub drag: Option<Drag>,
     pub focus: Option<Focus>,
     pub text_areas: Vec<(Focus, Rect)>,
-    /// Horizontal positions of text in the fields, for clicks.
-    pub text_layouts: Vec<(Focus, super::canvas::Layout, f32)>,
+    /// Text in the fields and where it begins, for clicks.
+    pub text_layouts: Vec<(Focus, super::canvas::Layout, (f32, f32))>,
     pub caret: Option<Rect>,
     pub caret_visible: bool,
     /// Area that can be seen and clicked, in window coordinates.
@@ -236,8 +259,12 @@ impl App {
             arrangement: 0,
             full_text: HashMap::new(),
             preview: None,
+            editor: None,
             options: Options::new(&settings),
+            samples: None,
             menu: None,
+            leaving_menu: None,
+            menus: 0,
             dialog: None,
             toast: None,
             last_toast: None,
@@ -252,6 +279,8 @@ impl App {
             pictures: HashMap::new(),
             missing: HashMap::new(),
             requested: HashSet::new(),
+            examined: HashSet::new(),
+            unreadable: HashSet::new(),
             mouse: None,
             hits: Vec::new(),
             pressed: None,
@@ -297,6 +326,15 @@ impl App {
         Ok(())
     }
 
+    /// Drops what is known about an entry whose content has changed.
+    pub fn forget(&mut self, id: i64) {
+        self.pictures.remove(&id);
+        self.full_text.remove(&id);
+        self.missing.remove(&id);
+        self.requested.remove(&id);
+        self.unreadable.remove(&id);
+    }
+
     pub fn entry(&self, id: i64) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.id == id)
     }
@@ -323,8 +361,8 @@ impl App {
                 Filter::All => true,
                 Filter::Text => entry.kind == Kind::Text,
                 Filter::Links => entry.kind == Kind::Link,
-                Filter::Images => entry.kind == Kind::Image,
-                Filter::Files => entry.kind == Kind::Files,
+                Filter::Images => is_picture(entry),
+                Filter::Files => entry.kind == Kind::Files && !is_picture(entry),
                 Filter::Favorites => entry.favorite,
                 Filter::Group(group) => entry.groups.contains(&group),
             };
@@ -497,6 +535,7 @@ impl App {
             canvas.opacity = open * ((page - 0.2) / 0.8).max(0.0);
             match self.page {
                 View::Preview => self.draw_preview(canvas),
+                View::Edit => self.draw_editor(canvas),
                 View::Settings => self.draw_options(canvas),
                 View::Welcome => self.draw_welcome(canvas),
                 View::List => {}
@@ -613,7 +652,16 @@ impl App {
                 }
                 self.tip_visible = self.tip.is_some();
             }
-            Event::Close => self.close(),
+            Event::Close => self.close_or_ask(),
+        }
+    }
+
+    /// Closes the panel unless that would throw changes away.
+    fn close_or_ask(&mut self) {
+        if self.view == View::Edit {
+            self.leave_editor(true);
+        } else {
+            self.close();
         }
     }
 
@@ -651,7 +699,7 @@ impl App {
             .collect()
     }
 
-    fn action_at(&self, x: f32, y: f32) -> Option<Action> {
+    pub fn action_at(&self, x: f32, y: f32) -> Option<Action> {
         self.hits
             .iter()
             .rev()
@@ -676,7 +724,11 @@ impl App {
             Some(Action::Edit(focus)) => {
                 self.set_focus(Some(focus));
                 self.drag = Some(Drag::Text(focus));
-                self.place_caret(focus, x, is_down(VK_SHIFT));
+                self.place_caret(focus, (x, y), is_down(VK_SHIFT));
+            }
+            Some(Action::Editor(Command::Surface)) => {
+                self.drag = Some(Drag::Sketch);
+                self.begin_gesture(x, y);
             }
             Some(Action::Scrollbar) => self.drag = Some(Drag::Scrollbar(y, self.current_scroll())),
             Some(Action::Option(Choice::Tint)) => {
@@ -694,7 +746,8 @@ impl App {
 
     fn drag_to(&mut self, x: f32, y: f32) {
         match self.drag {
-            Some(Drag::Text(focus)) => self.place_caret(focus, x, true),
+            Some(Drag::Text(focus)) => self.place_caret(focus, (x, y), true),
+            Some(Drag::Sketch) => self.drag_gesture(x, y),
             Some(Drag::Scrollbar(from, scroll)) => {
                 let ratio = self.scroll_ratio();
                 self.set_scroll(scroll + (y - from) * ratio);
@@ -708,24 +761,38 @@ impl App {
         }
     }
 
-    fn place_caret(&mut self, focus: Focus, x: f32, select: bool) {
+    fn place_caret(&mut self, focus: Focus, (x, y): (f32, f32), select: bool) {
         self.caret_visible = true;
-        let Some((_, layout, left)) = self.text_layouts.iter().find(|(owner, ..)| *owner == focus)
+        let Some((_, layout, (left, top))) =
+            self.text_layouts.iter().find(|(owner, ..)| *owner == focus)
         else {
             return;
         };
-        let unit = layout.unit_at(x - left, 1.0);
+        let unit = layout.unit_at(x - left, y - top);
         if let Some(field) = self.field(focus) {
             field.click(unit, select);
+        }
+        // Dragging out of the visible part scrolls.
+        if let Some(editor) = self.editor.as_mut().filter(|_| focus == Focus::Content) {
+            editor.reveal_caret();
         }
     }
 
     fn right_click(&mut self, x: f32, y: f32) {
         self.mouse = Some((x, y));
-        self.menu = None;
+        self.close_menu();
         match self.action_at(x, y) {
-            Some(Action::Paste(id) | Action::EntryMenu(id) | Action::ToggleFavorite(id)) => {
-                self.open_entry_menu(id, (x, y));
+            Some(
+                Action::Paste(id)
+                | Action::EntryMenu(id)
+                | Action::ToggleFavorite(id)
+                | Action::OpenPreview(id)
+                | Action::Change(id)
+                | Action::Delete(id),
+            ) => {
+                // The mouse pointer itself takes some room.
+                let pointer = rect(x - 2.0, y - 4.0, 4.0, 8.0);
+                self.open_entry_menu(id, pointer, Align::Start);
             }
             Some(Action::GroupsMenu) => self.open_groups_menu(),
             _ => {}
@@ -747,6 +814,7 @@ impl App {
         match (self.view, &self.preview) {
             (View::Preview, Some(preview)) => preview.scroll,
             (View::Settings, _) => self.options.scroll,
+            (View::Edit, _) => self.editor.as_ref().map_or(0.0, |editor| editor.scroll),
             _ => self.scroll,
         }
     }
@@ -756,6 +824,11 @@ impl App {
         match (self.view, &mut self.preview) {
             (View::Preview, Some(preview)) => preview.scroll = scroll,
             (View::Settings, _) => self.options.scroll = scroll,
+            (View::Edit, _) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.scroll = scroll;
+                }
+            }
             _ => self.scroll = scroll,
         }
     }
@@ -765,6 +838,10 @@ impl App {
         let (content, visible) = match (self.view, &self.preview) {
             (View::Preview, Some(preview)) => (preview.height, self.frame.sheet().height),
             (View::Settings, _) => (self.options.height, self.frame.list().height),
+            (View::Edit, _) => {
+                let height = self.editor.as_ref().map_or(0.0, |editor| editor.height);
+                (height, self.frame.sheet().height)
+            }
             _ => (self.estimated_height(), self.frame.list().height),
         };
         (content / visible.max(1.0)).max(1.0)
@@ -774,8 +851,18 @@ impl App {
         match focus {
             Focus::Search => Some(&mut self.search),
             Focus::Dialog => self.dialog.as_mut()?.field.as_mut(),
+            Focus::Content => self.editor.as_mut()?.field(),
             Focus::MaxCount => Some(&mut self.options.max_count),
             Focus::MaxSpace => Some(&mut self.options.max_space),
+        }
+    }
+
+    /// What has the focus on the current page without a click.
+    pub fn page_focus(&self) -> Option<Focus> {
+        match self.view {
+            View::List => Some(Focus::Search),
+            View::Edit if self.editor.as_ref().is_some_and(Editor::is_text) => Some(Focus::Content),
+            _ => None,
         }
     }
 
@@ -790,7 +877,7 @@ impl App {
         self.caret_visible = true;
     }
 
-    fn edit(&mut self, change: impl FnOnce(&mut Field) -> Edit) {
+    pub fn edit(&mut self, change: impl FnOnce(&mut Field) -> Edit) {
         let Some(focus) = self.focus else { return };
         // Typing while a menu is open or a shortcut is recorded is not meant for the field.
         if (self.menu.is_some() && focus == Focus::Search) || self.options.recording.is_some() {
@@ -799,8 +886,12 @@ impl App {
         let Some(field) = self.field(focus) else {
             return;
         };
+        let before = (focus == Focus::Content).then(|| field.clone());
         let edit = change(field);
         self.caret_visible = true;
+        if let (Some(before), Some(editor)) = (before, &mut self.editor) {
+            editor.field_changed(before, edit);
+        }
         if edit == Edit::Changed && focus == Focus::Search {
             self.selected = 0;
             self.scroll = 0.0;
@@ -812,7 +903,7 @@ impl App {
     fn key(&mut self, press: KeyPress) {
         let KeyPress { key, .. } = press;
         if press.alt && key == VK_F4 {
-            return self.close();
+            return self.close_or_ask();
         }
         if self.options.recording.is_some() {
             return self.record_shortcut(press);
@@ -842,6 +933,7 @@ impl App {
         } = press;
         match (self.view, key) {
             (View::List, _) => self.list_key(press),
+            (View::Edit, _) => self.editor_key(press),
             (_, VK_ESCAPE) => {
                 let from_list = self.view == View::Preview || !self.arguments.settings;
                 if self.view == View::Welcome || !from_list {
@@ -854,6 +946,12 @@ impl App {
             }
             (View::Preview, VK_TAB | VK_BACK) => {
                 self.perform(Action::Back);
+                true
+            }
+            (View::Preview, VK_E) if press.control => {
+                if let Some(id) = self.preview.as_ref().map(|preview| preview.entry) {
+                    self.perform(Action::Change(id));
+                }
                 true
             }
             (View::Preview, VK_RETURN) if !repeated => {
@@ -921,6 +1019,11 @@ impl App {
             VK_TAB => {
                 if let Some(id) = selected {
                     self.perform(Action::OpenPreview(id));
+                }
+            }
+            VK_E if control => {
+                if let Some(entry) = self.selected_entry().filter(|entry| can_change(entry)) {
+                    self.perform(Action::Change(entry.id));
                 }
             }
             VK_D if control => {
@@ -1018,7 +1121,7 @@ impl App {
     pub fn perform(&mut self, action: Action) {
         let keep_menu = matches!(action, Action::ToggleMember(..) | Action::Nothing);
         if !keep_menu {
-            self.menu = None;
+            self.close_menu();
         }
         match action {
             Action::Nothing
@@ -1037,6 +1140,8 @@ impl App {
                     }
                 }
             }
+            Action::Change(id) => self.open_editor(id),
+            Action::Editor(command) => self.edit_command(command),
             Action::ToggleFavorite(id) => {
                 let favorite = self.entry(id).is_some_and(|entry| !entry.favorite);
                 let result = self
@@ -1046,10 +1151,8 @@ impl App {
                 self.report(result);
             }
             Action::EntryMenu(id) => {
-                let at = self
-                    .mouse
-                    .unwrap_or((self.frame.width - 40.0, self.frame.list().y));
-                self.open_entry_menu(id, at);
+                let anchor = self.anchor_of(&Action::EntryMenu(id));
+                self.open_entry_menu(id, anchor, Align::End);
             }
             Action::Delete(id) => {
                 self.delete_for_good();
@@ -1127,11 +1230,15 @@ impl App {
                 let file = self
                     .entry(id)
                     .and_then(|entry| entry.preview.lines().next().map(PathBuf::from));
-                if let Some(file) = file {
-                    system::show_in_folder(&file);
-                    self.close();
+                match file {
+                    Some(file) if clipboard::exists(&file) => {
+                        system::show_in_folder(&file);
+                        self.close();
+                    }
+                    _ => self.notify("原文件已移动或删除"),
                 }
             }
+            Action::Back if self.view == View::Edit => self.leave_editor(false),
             Action::Back => {
                 self.set_focus(Some(Focus::Search));
                 self.view = View::List;
@@ -1189,62 +1296,65 @@ impl App {
             .map_or_else(String::new, |group| group.name.clone())
     }
 
-    fn open_entry_menu(&mut self, id: i64, at: (f32, f32)) {
-        if let Some(index) = self
-            .shown
-            .iter()
-            .position(|index| self.entries[*index].id == id)
-        {
+    pub fn select_entry(&mut self, id: i64) {
+        let mut shown = self.shown.iter();
+        if let Some(index) = shown.position(|index| self.entries[*index].id == id) {
             self.selected = index;
         }
-        self.menu = Some(Menu::new(at, Some(id), self.entry_menu(id)));
+    }
+
+    /// The button of an action, for the menu that it opens.
+    pub fn anchor_of(&self, action: &Action) -> Rect {
+        let mut hits = self.hits.iter().rev();
+        hits.find(|(_, other)| other == action)
+            .map(|(area, _)| *area)
+            .unwrap_or(rect(
+                self.frame.width - 40.0,
+                self.frame.list().y,
+                26.0,
+                0.0,
+            ))
+    }
+
+    fn open_entry_menu(&mut self, id: i64, anchor: Rect, align: Align) {
+        self.select_entry(id);
+        let items = self.entry_menu(id);
+        self.open_menu(anchor, align, Some(id), items);
     }
 
     fn open_menu_with_keyboard(&mut self) {
         let Some(id) = self.selected_entry().map(|entry| entry.id) else {
             return;
         };
-        let y = self
-            .rows
-            .get(self.selected)
-            .map_or(self.frame.list().y, |row| {
-                self.frame.list().y + row.top - self.scroll + 30.0
-            });
-        self.open_entry_menu(id, (120.0, y));
+        let anchor = self.anchor_of(&Action::EntryMenu(id));
+        self.open_entry_menu(id, anchor, Align::End);
+        self.menu_key(VK_DOWN);
     }
 
     fn entry_menu(&self, id: i64) -> Vec<MenuItem> {
         let Some(entry) = self.entry(id) else {
             return Vec::new();
         };
-        let mut items = vec![MenuItem::new("粘贴", Action::Paste(id)).hint("Enter")];
-        if entry.rich || entry.kind == Kind::Files {
+        // What has a button of its own is not in the menu.
+        let paste = MenuItem::new("粘贴", Action::Paste(id));
+        let mut items = vec![paste.icon(Icon::Paste).hint("Enter")];
+        if entry.rich || has_files(entry) {
             let label = if entry.rich {
                 "粘贴为纯文本"
             } else {
                 "粘贴路径"
             };
-            items.push(MenuItem::new(label, Action::PastePlain(id)).hint("Shift+Enter"));
+            let plain = MenuItem::new(label, Action::PastePlain(id));
+            items.push(plain.icon(Icon::PlainText).hint("Shift+Enter"));
         }
-        if self.view == View::List {
-            items.push(MenuItem::new("预览", Action::OpenPreview(id)).hint("Tab"));
+        if entry.kind == Kind::Link {
+            let open = MenuItem::new("打开链接", Action::OpenLink(id));
+            items.push(open.icon(Icon::Open));
         }
-        match entry.kind {
-            Kind::Link => {
-                items.push(MenuItem::new("打开链接", Action::OpenLink(id)));
-            }
-            Kind::Files => {
-                let action = Action::ShowInFolder(id);
-                items.push(MenuItem::new("打开所在位置", action));
-            }
-            _ => {}
+        if has_files(entry) {
+            let show = MenuItem::new("打开所在位置", Action::ShowInFolder(id));
+            items.push(show.icon(Icon::Folder));
         }
-        let label = if entry.favorite {
-            "取消收藏"
-        } else {
-            "收藏"
-        };
-        items.push(MenuItem::new(label, Action::ToggleFavorite(id)).hint("Ctrl+D"));
         items.push(MenuItem::separator());
         if !self.groups.is_empty() {
             items.push(MenuItem::title("加入分组"));
@@ -1252,16 +1362,10 @@ impl App {
         for group in &self.groups {
             let member = entry.groups.contains(&group.id);
             let action = Action::ToggleMember(group.id, id);
-            items.push(MenuItem::new(&group.name, action).checked(member));
+            items.push(MenuItem::new(&group.name, action).switch(member));
         }
-        let action = Action::NewGroup(Some(id));
-        items.push(MenuItem::new("加入新分组…", action));
-        items.push(MenuItem::separator());
-        items.push(
-            MenuItem::new("删除", Action::Delete(id))
-                .hint("Delete")
-                .danger(),
-        );
+        let new = MenuItem::new("加入新分组…", Action::NewGroup(Some(id)));
+        items.push(new.icon(Icon::Add));
         items
     }
 
@@ -1276,21 +1380,23 @@ impl App {
                 .filter(|entry| entry.groups.contains(&group.id))
                 .count();
             let action = Action::Show(Filter::Group(group.id));
-            let item = MenuItem::new(&group.name, action).checked(chosen);
+            let icon = if chosen { Icon::Check } else { Icon::Folder };
+            let item = MenuItem::new(&group.name, action).icon(icon).chosen(chosen);
             items.push(item.hint(count.to_string()));
         }
         if !items.is_empty() {
             items.push(MenuItem::separator());
         }
-        items.push(MenuItem::new("新建分组…", Action::NewGroup(None)));
+        let new = MenuItem::new("新建分组…", Action::NewGroup(None));
+        items.push(new.icon(Icon::Add));
         if let Filter::Group(group) = self.filter {
-            let rename = Action::RenameGroup(group);
-            items.push(MenuItem::new("重命名当前分组…", rename));
-            let delete = Action::DeleteGroup(group);
-            items.push(MenuItem::new("删除当前分组…", delete).danger());
+            let rename = MenuItem::new("重命名当前分组…", Action::RenameGroup(group));
+            items.push(rename.icon(Icon::Change));
+            let delete = MenuItem::new("删除当前分组…", Action::DeleteGroup(group));
+            items.push(delete.icon(Icon::Delete).danger());
         }
-        let at = (self.frame.width, self.frame.tabs().bottom() + 6.0);
-        self.menu = Some(Menu::new(at, None, items));
+        let anchor = self.anchor_of(&Action::GroupsMenu);
+        self.open_menu(anchor, Align::End, None, items);
     }
 
     pub fn open_dialog(&mut self, dialog: Dialog) {
@@ -1301,7 +1407,7 @@ impl App {
 
     pub fn close_dialog(&mut self) {
         self.dialog = None;
-        self.set_focus((self.view == View::List).then_some(Focus::Search));
+        self.set_focus(self.page_focus());
     }
 
     fn confirm_dialog(&mut self) {
@@ -1334,6 +1440,7 @@ impl App {
             }
             DialogKind::ClearHistory => self.store.clear(),
             DialogKind::RestartExplorer(take) => return self.switch_win_v(take),
+            DialogKind::DiscardChanges(close) => return self.discard_changes(close),
         };
         let result = result.and_then(|()| self.load());
         self.report(result);
@@ -1359,6 +1466,7 @@ impl App {
                     self.loaded_pictures
                         .extend(pixels.map(|pixels| (id, pixels)));
                 }
+                Loaded::PictureFile(id, picture) => self.take_picture(id, picture),
                 Loaded::MissingFiles(id, missing) => {
                     self.missing.insert(id, missing);
                 }
@@ -1367,6 +1475,25 @@ impl App {
                     self.admin_mode_changed(enabled, result)
                 }
             }
+        }
+    }
+
+    /// A picture that was copied as a file has been read.
+    fn take_picture(&mut self, id: i64, picture: PictureFile) {
+        let result = match picture {
+            PictureFile::Entry(entry) => {
+                let limit = self.settings.limit();
+                self.store.replace(id, &entry, limit).map(|_| ())
+            }
+            PictureFile::Thumbnail(size, file) => self.store.set_thumbnail(id, size, &file),
+            PictureFile::Unreadable => Err("".into()),
+        };
+        self.forget(id);
+        self.examined.remove(&id);
+        // The first visible entry stays in place while others get higher.
+        self.anchor_scroll();
+        if result.and_then(|()| self.load()).is_err() {
+            self.unreadable.insert(id);
         }
     }
 

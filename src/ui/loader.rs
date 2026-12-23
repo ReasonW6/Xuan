@@ -12,19 +12,40 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
 use super::LOADED;
-use crate::clipboard::exists;
+use crate::clipboard::{Content, exists};
 use crate::image::{self, Pixels};
+use crate::store::{Kind, Limit, NewEntry};
 use crate::win::{Result, initialize_com};
 
 const ICON_SIZE: i32 = 96;
+/// Pictures are shown larger than icons.
+const PICTURE_SIZE: i32 = 256;
+
+/// Where a complete picture is.
+pub enum Original {
+    Data(Vec<u8>),
+    File(PathBuf),
+}
+
+impl Original {
+    fn resize(self, size: (u32, u32), area: (u32, u32, u32, u32)) -> Result<Pixels> {
+        let file = match self {
+            Self::Data(file) => file,
+            Self::File(path) => std::fs::read(path)?,
+        };
+        image::resize(&file, size, area)
+    }
+}
 
 pub enum Request {
     /// Icon of the program with this source id.
     SourceIcon(i64, PathBuf),
     /// Icon or thumbnail of a file.
     FileIcon(PathBuf),
-    /// Part of the picture of an entry: its file, the size to scale it to and the area to keep.
-    Picture(i64, Vec<u8>, (u32, u32), (u32, u32, u32, u32)),
+    /// Part of the picture of an entry: the size to scale it to and the area to keep.
+    Picture(i64, Original, (u32, u32), (u32, u32, u32, u32)),
+    /// The picture file that an entry consists of, which is not in the history yet.
+    PictureFile(i64, PathBuf, Limit),
     /// Which files of an entry no longer exist.
     MissingFiles(i64, Vec<PathBuf>),
     /// Anything else that takes long; the result is passed on.
@@ -36,11 +57,41 @@ pub enum Done {
     AdminMode(bool, Result<()>),
 }
 
+pub enum PictureFile {
+    /// The whole picture for the history.
+    Entry(NewEntry),
+    /// Only size and small version of a picture that is too large.
+    Thumbnail((u32, u32), Vec<u8>),
+    Unreadable,
+}
+
+impl PictureFile {
+    fn read(path: PathBuf, limit: Limit) -> Self {
+        let mut content = Content {
+            files: vec![path.clone()],
+            ..Default::default()
+        };
+        content.read_picture_file(limit);
+        if content.original.is_some()
+            && let Ok(Some(entry)) = content.into_entry()
+            && entry.kind == Kind::Image
+        {
+            return Self::Entry(entry);
+        }
+        let file = std::fs::read(path).ok();
+        match file.map(|file| image::thumbnail_of_file(&file)) {
+            Some(Ok((size, thumbnail))) => Self::Thumbnail(size, thumbnail),
+            _ => Self::Unreadable,
+        }
+    }
+}
+
 pub enum Loaded {
     /// The icon as pixels to draw and as a file to keep.
     SourceIcon(i64, Option<(Pixels, Vec<u8>)>),
     FileIcon(PathBuf, Option<Pixels>),
     Picture(i64, Option<Pixels>),
+    PictureFile(i64, PictureFile),
     MissingFiles(i64, bool),
     Task(Done),
 }
@@ -64,8 +115,11 @@ impl Loader {
                         let pixels = icon(&path, false).ok().map(|(pixels, _)| pixels);
                         Loaded::FileIcon(path, pixels)
                     }
-                    Request::Picture(id, file, size, area) => {
-                        Loaded::Picture(id, image::resize(&file, size, area).ok())
+                    Request::Picture(id, original, size, area) => {
+                        Loaded::Picture(id, original.resize(size, area).ok())
+                    }
+                    Request::PictureFile(id, path, limit) => {
+                        Loaded::PictureFile(id, PictureFile::read(path, limit))
                     }
                     Request::MissingFiles(id, files) => {
                         Loaded::MissingFiles(id, !files.iter().all(|file| exists(file)))
@@ -97,18 +151,18 @@ fn icon(path: &Path, icon_only: bool) -> Result<(Pixels, Vec<u8>)> {
     unsafe {
         let item: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-        let flags = if icon_only {
-            SIIGBF_ICONONLY
+        let (flags, length) = if icon_only {
+            (SIIGBF_ICONONLY, ICON_SIZE)
+        } else if image::is_picture(path) {
+            (SIIGBF_RESIZETOFIT, PICTURE_SIZE)
         } else {
-            SIIGBF_RESIZETOFIT
+            (SIIGBF_RESIZETOFIT, ICON_SIZE)
         };
-        let bitmap = item.GetImage(
-            SIZE {
-                cx: ICON_SIZE,
-                cy: ICON_SIZE,
-            },
-            flags,
-        )?;
+        let size = SIZE {
+            cx: length,
+            cy: length,
+        };
+        let bitmap = item.GetImage(size, flags)?;
         let result = image::from_shell_bitmap(bitmap);
         let _ = DeleteObject(bitmap.into());
         result

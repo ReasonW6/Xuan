@@ -251,6 +251,7 @@ pub struct Canvas {
     inks: Vec<ID2D1SolidColorBrush>,
     /// Icons have clean cut ends and sharp corners.
     pen: ID2D1StrokeStyle,
+    round_pen: ID2D1StrokeStyle,
     icons: HashMap<Icon, ID2D1PathGeometry>,
     shadows: HashMap<(u32, u32), Shadow>,
     fades: Option<[Bitmap; 2]>,
@@ -340,6 +341,12 @@ impl Canvas {
             };
             let factory: &ID2D1Factory = &d2d;
             let pen = factory.CreateStrokeStyle(&stroke, None)?;
+            let stroke = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                ..Default::default()
+            };
+            let round_pen = factory.CreateStrokeStyle(&stroke, None)?;
 
             let composition: IDCompositionDevice = DCompositionCreateDevice(&device)?;
             let target = composition.CreateTargetForHwnd(window, true)?;
@@ -363,6 +370,7 @@ impl Canvas {
                 brush,
                 inks,
                 pen,
+                round_pen,
                 icons: HashMap::new(),
                 shadows: HashMap::new(),
                 fades: None,
@@ -569,6 +577,22 @@ impl Canvas {
             self.context
                 .DrawRoundedRectangle(&shape, self.with_color(color), width, None)
         };
+    }
+
+    /// A line through all points with round ends and corners. Only looks right if it is opaque.
+    pub fn line(&self, points: &[(f32, f32)], width: f32, color: Color) {
+        let point = |(x, y): (f32, f32)| Vector2 { x, y };
+        let brush = self.with_color(color);
+        for index in 0..points.len().max(2) - 1 {
+            let Some(from) = points.get(index) else {
+                return;
+            };
+            let to = points.get(index + 1).unwrap_or(from);
+            unsafe {
+                self.context
+                    .DrawLine(point(*from), point(*to), brush, width, &self.round_pen);
+            }
+        }
     }
 
     pub fn clip(&mut self, area: Rect, draw: impl FnOnce(&mut Self)) {
@@ -808,6 +832,25 @@ impl Canvas {
 
     /// Draws a picture that fills `area` and may be distorted, with rounded corners.
     pub fn bitmap(&self, bitmap: &Bitmap, area: Rect, radius: f32) {
+        self.part(bitmap, area, area, radius);
+    }
+
+    /// Draws the middle of a picture so that it fills `area` without being distorted.
+    pub fn cover(&self, bitmap: &Bitmap, area: Rect, radius: f32) {
+        let size = unsafe { bitmap.GetSize() };
+        let factor = (area.width / size.width).max(area.height / size.height);
+        let (width, height) = (size.width * factor, size.height * factor);
+        let whole = rect(
+            area.x + (area.width - width) / 2.0,
+            area.y + (area.height - height) / 2.0,
+            width,
+            height,
+        );
+        self.part(bitmap, whole, area, radius);
+    }
+
+    /// Draws the part `visible` of a picture that covers `area`.
+    fn part(&self, bitmap: &Bitmap, area: Rect, visible: Rect, radius: f32) {
         unsafe {
             let size = bitmap.GetSize();
             let (x, y) = (area.width / size.width, area.height / size.height);
@@ -835,7 +878,7 @@ impl Canvas {
                 return;
             };
             let shape = D2D1_ROUNDED_RECT {
-                rect: area.d2d(),
+                rect: visible.d2d(),
                 radiusX: radius,
                 radiusY: radius,
             };
@@ -1080,11 +1123,88 @@ impl Layout {
                 .inner
                 .HitTestPoint(x, y, &mut trailing, &mut inside, &mut metrics);
         }
-        let after = if trailing.as_bool() {
-            metrics.length
+        let unit = metrics.textPosition as usize;
+        let after = unit + metrics.length as usize;
+        // At the end of a line, the position after its last character is in the next one.
+        let is_next_line = || self.position(after).1 > metrics.top + metrics.height / 2.0;
+        if !trailing.as_bool() || is_next_line() {
+            unit
         } else {
-            0
+            after
+        }
+    }
+
+    /// The areas that a range of text covers, one or more for each line. In UTF-16 units.
+    pub fn areas(&self, from: usize, to: usize) -> Vec<Rect> {
+        let (start, length) = (from as u32, to.saturating_sub(from) as u32);
+        let mut count = 0;
+        unsafe {
+            // Fails because there is no room for the result, but tells how much is needed.
+            let _ = self
+                .inner
+                .HitTestTextRange(start, length, 0.0, 0.0, None, &mut count);
+            let mut metrics = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
+            let _ = self.inner.HitTestTextRange(
+                start,
+                length,
+                0.0,
+                0.0,
+                Some(&mut metrics),
+                &mut count,
+            );
+            metrics
+                .iter()
+                .map(|area| rect(area.left, area.top, area.width, area.height))
+                .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(text: &str, width: f32) -> Layout {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let format = text_format(&write, text_family(&write), Style::Body).unwrap();
+            let inner = write
+                .CreateTextLayout(&units, &format, width, f32::MAX)
+                .unwrap();
+            Layout {
+                inner,
+                width,
+                height: 0.0,
+            }
+        }
+    }
+
+    #[test]
+    fn positions_in_lines_are_found() {
+        let layout = layout("ab\n\ncd\n", 200.0);
+        let line = Style::Body.line_height();
+        // Lines begin a fraction of a pixel above their number.
+        let place = |unit| {
+            let (x, y) = layout.position(unit);
+            (x, (y / line).round())
         };
-        (metrics.textPosition + after) as usize
+        assert_eq!([place(0), place(3)], [(0.0, 0.0), (0.0, 1.0)]);
+        // Behind the last line break is one more line.
+        assert_eq!(place(7), (0.0, 3.0));
+        let at = |x: f32, row: f32| layout.unit_at(x, (row + 0.5) * line);
+        // To the right of a line is its end and not the start of the next one.
+        assert_eq!([at(150.0, 0.0), at(150.0, 1.0), at(150.0, 2.0)], [2, 3, 6]);
+        assert_eq!([at(0.0, 0.0), at(0.0, 2.0), at(0.0, 3.0)], [0, 4, 7]);
+        assert_eq!(layout.areas(0, 5).len(), 3);
+        assert!(layout.areas(2, 2).len() <= 1);
+    }
+
+    #[test]
+    fn wrapped_lines_end_before_the_next_one() {
+        let layout = layout("一二三四五六七八", 60.0);
+        let line = Style::Body.line_height();
+        let end = layout.unit_at(f32::MAX, line / 2.0);
+        assert!(end > 0 && layout.position(end).1.abs() < 1.0);
     }
 }

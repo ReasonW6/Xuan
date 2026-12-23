@@ -1,6 +1,9 @@
 //! Recognizes what an entry is, so that each sort of content can look like itself.
 
+use std::path::Path;
+
 use super::canvas::{Color, Ink};
+use crate::image;
 use crate::store::{Entry, Kind};
 
 /// Lines of code that an entry shows in the list.
@@ -15,14 +18,39 @@ pub enum Look {
     /// The site and the rest of the address.
     Link(String, String),
     Image,
+    /// Several files that are pictures.
+    Images,
     File,
     Files,
+}
+
+/// Whether the files of an entry are all pictures.
+fn has_picture_files(entry: &Entry) -> bool {
+    let mut files = entry.preview.lines();
+    entry.kind == Kind::Files && files.all(|file| image::is_picture(Path::new(file)))
+}
+
+/// Whether an entry was copied as files, even if one of them is a picture in the history now.
+pub fn has_files(entry: &Entry) -> bool {
+    entry.kind == Kind::Files || (entry.kind == Kind::Image && !entry.preview.is_empty())
+}
+
+/// Whether an entry belongs to the pictures, no matter whether it was copied as one or as a file.
+pub fn is_picture(entry: &Entry) -> bool {
+    entry.kind == Kind::Image || has_picture_files(entry)
 }
 
 impl Look {
     pub fn of(entry: &Entry) -> Self {
         match entry.kind {
             Kind::Image => Self::Image,
+            Kind::Files if has_picture_files(entry) => {
+                if entry.length == 1 {
+                    Self::Image
+                } else {
+                    Self::Images
+                }
+            }
             Kind::Files if entry.length == 1 => Self::File,
             Kind::Files => Self::Files,
             Kind::Link => {
@@ -332,6 +360,29 @@ pub fn highlight(code: &str) -> Vec<(usize, usize, Ink)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_files_look_like_pictures() {
+        let look = |files: &str| {
+            Look::of(&Entry {
+                id: 1,
+                kind: Kind::Files,
+                time: 0,
+                source: None,
+                favorite: false,
+                length: files.lines().count(),
+                width: 0,
+                height: 0,
+                rich: false,
+                preview: files.to_owned(),
+                groups: Vec::new(),
+            })
+        };
+        assert_eq!(look("C:\\a.png"), Look::Image);
+        assert_eq!(look("C:\\a.png\nC:\\b.JPG"), Look::Images);
+        assert_eq!(look("C:\\a.png\nC:\\b.txt"), Look::Files);
+        assert_eq!(look("C:\\a.txt"), Look::File);
+    }
 
     #[test]
     fn text_is_shown_without_gaps() {

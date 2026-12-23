@@ -1,4 +1,4 @@
-//! A single-line text field with selection and input method support.
+//! A text field with selection and input method support.
 
 /// What a key did to the field.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,6 +29,8 @@ pub struct Field {
     pub composition: String,
     /// First half of a character that arrives in two messages.
     surrogate: Option<u16>,
+    /// Keeps line breaks and tabs.
+    has_lines: bool,
 }
 
 impl Field {
@@ -41,6 +43,26 @@ impl Field {
             anchor: end,
             ..Default::default()
         }
+    }
+
+    /// A field for text of several lines. All line breaks become single characters.
+    pub fn with_lines(text: &str) -> Self {
+        Self {
+            has_lines: true,
+            ..Self::with_text(&text.replace("\r\n", "\n").replace('\r', "\n"))
+        }
+    }
+
+    /// Number of characters.
+    pub fn length(&self) -> usize {
+        self.characters.len()
+    }
+
+    /// Whether there is a space or a line break before the caret.
+    pub fn follows_space(&self) -> bool {
+        self.characters[..self.cursor]
+            .last()
+            .is_some_and(|character| character.is_whitespace())
     }
 
     pub fn text(&self) -> String {
@@ -190,17 +212,19 @@ impl Field {
     }
 
     pub fn insert(&mut self, text: &str) -> Edit {
-        // One line only: line breaks and tabs become spaces.
+        let has_lines = self.has_lines;
+        let text = text.replace("\r\n", "\n");
         let clean: Vec<char> = text
             .chars()
-            .map(|character| {
-                if character.is_whitespace() {
-                    ' '
-                } else {
-                    character
-                }
+            .map(|character| match character {
+                '\r' if has_lines => '\n',
+                // In a single line, line breaks and tabs become spaces.
+                _ if !has_lines && character.is_whitespace() => ' ',
+                _ => character,
             })
-            .filter(|character| !character.is_control())
+            .filter(|character| {
+                !character.is_control() || (has_lines && "\n\t".contains(*character))
+            })
             .collect();
         if clean.is_empty() {
             return Edit::Ignored;
@@ -255,6 +279,18 @@ mod tests {
         field.click(2, false);
         field.key(Key::Backspace, false, false);
         assert_eq!(field.text(), "a");
+    }
+
+    #[test]
+    fn long_texts_keep_their_lines() {
+        let mut field = Field::with_lines("a\r\nb\rc");
+        assert_eq!(field.text(), "a\nb\nc");
+        assert!(!field.follows_space());
+        field.insert("\r\n\t\u{7}d");
+        assert_eq!((field.text().as_str(), field.length()), ("a\nb\nc\n\td", 8));
+        let mut line = Field::default();
+        line.insert("a\r\nb\tc");
+        assert_eq!(line.text(), "a b c");
     }
 
     #[test]

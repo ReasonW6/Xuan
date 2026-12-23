@@ -20,6 +20,23 @@ pub enum Icon {
     Check,
     Image,
     File,
+    Delete,
+    /// A pencil.
+    Change,
+    Undo,
+    Redo,
+    Paste,
+    PlainText,
+    /// Opens something outside of the panel.
+    Open,
+    Folder,
+    Add,
+    Crop,
+    Turn,
+    Pen,
+    Arrow,
+    Frame,
+    Mosaic,
 }
 
 impl Icon {
@@ -64,6 +81,27 @@ impl Icon {
             }
             // A page whose corner is folded over.
             Self::File => "M5 2.5 H12.8 V9.2 H19 V21.5 H5 Z M14.4 2.7 L18.8 7.6 H14.4 Z",
+            Self::Delete => {
+                "M3.8 6.4 H20.2 M9 6.4 V3.4 H15 V6.4 M5.9 6.4 L6.9 20.6 H17.1 L18.1 6.4 \
+                 M10 10.4 V16.6 M14 10.4 V16.6"
+            }
+            Self::Change => "M4 20 L5 15.4 L16.2 4.2 L19.8 7.8 L8.6 19 Z M13.4 7 L17 10.6",
+            Self::Undo => "M8.6 4.6 L4 9.2 L8.6 13.8 M4 9.2 H14.4 A5 5 0 0 1 14.4 19.2 H8.6",
+            Self::Redo => "M15.4 4.6 L20 9.2 L15.4 13.8 M20 9.2 H9.6 A5 5 0 0 0 9.6 19.2 H15.4",
+            Self::Paste => "M8.4 4.8 H5 V20.8 H19 V4.8 H15.6 M8.6 3 H15.4 V7 H8.6 Z",
+            Self::PlainText => "M5 8.4 V4.8 H19 V8.4 M12 4.8 V19.6 M9 19.6 H15",
+            Self::Open => "M10.4 5 H4.6 V19.4 H19 V13.6 M14 4.4 H19.6 V10 M19.6 4.4 L11.2 12.8",
+            Self::Folder => "M3 5 H9.6 L11.8 8 H21 V19 H3 Z",
+            Self::Add => "M12 4.8 V19.2 M4.8 12 H19.2",
+            Self::Crop => "M7 2.4 V17 H21.6 M2.4 7 H17 V21.6",
+            Self::Turn => "M18.93 8 A8 8 0 1 0 20 12 M19.6 3 V8.4 H14.2",
+            Self::Pen => "M3.4 17.4 C6.4 5.4 10.6 4.4 10.6 11 C10.6 18.8 15.2 19.6 20.6 7.4",
+            Self::Arrow => "M4.6 19.4 L19 5 M9.4 5 H19 V14.6",
+            Self::Frame => "M3.6 5.2 H20.4 V18.8 H3.6 Z",
+            Self::Mosaic => {
+                "M3.6 3.6 H9.2 V9.2 H3.6 Z M14.8 3.6 H20.4 V9.2 H14.8 Z M9.2 9.2 H14.8 V14.8 H9.2 Z \
+                 M3.6 14.8 H9.2 V20.4 H3.6 Z M14.8 14.8 H20.4 V20.4 H14.8 Z"
+            }
         }
     }
 
@@ -71,7 +109,7 @@ impl Icon {
     pub fn is_solid(self) -> bool {
         matches!(
             self,
-            Self::Settings | Self::Preview | Self::More | Self::Image | Self::File
+            Self::Settings | Self::Preview | Self::More | Self::Image | Self::File | Self::Mosaic
         )
     }
 }

@@ -83,9 +83,10 @@ impl App {
         // Long text scrolls so that the caret stays visible.
         let start = inner.x - (caret - inner.width + 2.0).max(0.0);
         let (x, y) = canvas.offset();
-        self.text_layouts.push((focus, layout.clone(), start + x));
         let height = Style::Body.line_height();
         let line = rect(start, inner.y + (inner.height - height) / 2.0, 0.0, height);
+        self.text_layouts
+            .push((focus, layout.clone(), (start + x, line.y + y)));
         canvas.clip(
             rect(inner.x - 1.0, inner.y, inner.width + 3.0, inner.height),
             |canvas| {
@@ -155,9 +156,18 @@ impl App {
     ) {
         let theme = self.theme;
         let hover = self.hover(canvas, ("icon", icon, name), area);
+        // A button stays lit as long as its menu is open.
+        let owner = self.menu.as_ref().and_then(|menu| menu.owner);
+        let is_open = owner.is_some_and(|id| action == Action::EntryMenu(id));
+        let hover = if is_open { 1.0 } else { hover };
         self.explain(canvas, area, tip);
-        canvas.fill(area, 7.0, theme.control_hover.fade(hover));
-        canvas.icon(icon, 16.0, area, theme.icon.mix(theme.accent, hover));
+        let (fill, color) = if icon == Icon::Delete {
+            (theme.danger.alpha(0.12), theme.danger)
+        } else {
+            (theme.control_hover, theme.accent)
+        };
+        canvas.fill(area, 7.0, fill.fade(hover));
+        canvas.icon(icon, 16.0, area, theme.icon.mix(color, hover));
         self.on_click(canvas, area, action);
     }
 
@@ -286,45 +296,6 @@ impl App {
         let knob = rect(x, y, 2.0 * radius, 2.0 * radius);
         canvas.fill(knob, radius, theme.primary);
         self.on_click(canvas, around, action);
-    }
-
-    /// Choices next to each other, with a highlight that glides to the chosen one.
-    pub fn draw_segments(
-        &mut self,
-        canvas: &mut Canvas,
-        area: Rect,
-        labels: &[(&str, Action)],
-        chosen: usize,
-    ) {
-        let theme = self.theme;
-        let width = area.width / labels.len() as f32;
-        canvas.fill(area, ROUND, theme.control);
-        let x = self.motion.follow(
-            ("segment", labels[0].0),
-            area.x + width * chosen as f32,
-            SMOOTH,
-        );
-        let highlight = rect(x, area.y, width, area.height).inset(3.0);
-        canvas.fill(highlight, 6.5, theme.raised);
-        if !theme.dark {
-            canvas.stroke(highlight, 6.5, theme.outline.fade(0.8), 1.0);
-        }
-        for (index, (label, action)) in labels.iter().enumerate() {
-            let cell = rect(area.x + width * index as f32, area.y, width, area.height);
-            let hover = self.hover(canvas, ("cell", *label), cell);
-            let covered = 1.0 - ((cell.x - x).abs() / width).min(1.0);
-            let color = theme
-                .secondary
-                .mix(theme.text, hover)
-                .mix(theme.accent, covered);
-            let style = if index == chosen {
-                Style::LabelMedium
-            } else {
-                Style::Label
-            };
-            canvas.text(label, style, cell, Align::Center, color);
-            self.on_click(canvas, cell, action.clone());
-        }
     }
 
     /// Keys side by side that end at `right`. Returns where they start.

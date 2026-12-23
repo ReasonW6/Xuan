@@ -2,6 +2,7 @@
 
 mod app;
 mod canvas;
+mod edit;
 mod field;
 mod frame;
 mod html;
@@ -13,6 +14,8 @@ mod motion;
 mod options;
 mod overlay;
 mod preview;
+mod sample;
+mod sketch;
 mod theme;
 mod widgets;
 

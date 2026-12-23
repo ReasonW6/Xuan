@@ -143,7 +143,9 @@ impl Worker {
         if self.settings.paused || program.is_some_and(|path| self.settings.excludes(path)) {
             return Ok(());
         }
-        let Some(entry) = clipboard::read()?.into_entry()? else {
+        let mut content = clipboard::read()?;
+        content.read_picture_file(self.settings.limit());
+        let Some(entry) = content.into_entry()? else {
             return Ok(());
         };
         let name = program.map(win::program_name);

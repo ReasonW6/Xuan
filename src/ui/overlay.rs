@@ -3,37 +3,41 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use super::app::{Action, App, Focus, View};
-use super::canvas::{Align, Canvas, Color, Style, rect};
+use super::canvas::{Align, Canvas, Color, Rect, Style, rect};
 use super::field::Field;
 use super::icons::Icon;
 use super::motion::{FAST, GENTLE, SMOOTH};
 use super::options::{Choice, shortcut_keys};
 use super::widgets::Button;
 
-const ITEM: f32 = 32.0;
-const TITLE: f32 = 26.0;
+const ITEM: f32 = 34.0;
+const TITLE: f32 = 27.0;
 const SEPARATOR: f32 = 11.0;
-const MENU_WIDTH: f32 = 204.0;
-const MENU_PADDING: f32 = 5.0;
+const MENU_PADDING: f32 = 6.0;
+const MENU_ROUND: f32 = 12.0;
+/// Space between a menu and what it belongs to, and between it and the edges of the panel.
+const MENU_GAP: f32 = 6.0;
+const MENU_MARGIN: f32 = 10.0;
 
 #[derive(Clone)]
 pub struct MenuItem {
     label: String,
     hint: String,
+    icon: Option<Icon>,
     /// `None` for separators and titles.
     action: Option<Action>,
     danger: bool,
-    checked: bool,
+    /// The one that is shown at the moment.
+    chosen: bool,
+    /// Can be on or off, for items that leave the menu open.
+    switch: Option<bool>,
 }
 
 impl MenuItem {
     pub fn new(label: &str, action: Action) -> Self {
         Self {
-            label: label.to_owned(),
-            hint: String::new(),
             action: Some(action),
-            danger: false,
-            checked: false,
+            ..Self::title(label)
         }
     }
 
@@ -46,9 +50,18 @@ impl MenuItem {
         Self {
             label: label.to_owned(),
             hint: String::new(),
+            icon: None,
             action: None,
             danger: false,
-            checked: false,
+            chosen: false,
+            switch: None,
+        }
+    }
+
+    pub fn icon(self, icon: Icon) -> Self {
+        Self {
+            icon: Some(icon),
+            ..self
         }
     }
 
@@ -66,8 +79,15 @@ impl MenuItem {
         }
     }
 
-    pub fn checked(self, checked: bool) -> Self {
-        Self { checked, ..self }
+    pub fn chosen(self, chosen: bool) -> Self {
+        Self { chosen, ..self }
+    }
+
+    pub fn switch(self, on: bool) -> Self {
+        Self {
+            switch: Some(on),
+            ..self
+        }
     }
 
     fn height(&self) -> f32 {
@@ -80,23 +100,56 @@ impl MenuItem {
 }
 
 pub struct Menu {
-    at: (f32, f32),
+    /// What the menu belongs to, in window coordinates. It never covers that.
+    anchor: Rect,
+    /// Which sides of menu and anchor are in line.
+    align: Align,
     pub items: Vec<MenuItem>,
     selected: Option<usize>,
+    /// The item that the highlight is on or was on last, and how often it appeared.
+    lit: (usize, u32),
+    /// Where the mouse was. It only selects something when it moves.
+    mouse: Option<(f32, f32)>,
     pub scroll: f32,
+    /// Height of what can be seen of it.
+    visible: f32,
+    /// The entry whose menu this is.
+    pub owner: Option<i64>,
     /// Tells menus apart, so each one opens with an animation.
-    owner: Option<i64>,
+    serial: u32,
 }
 
-impl Menu {
-    pub fn new(at: (f32, f32), owner: Option<i64>, items: Vec<MenuItem>) -> Self {
-        Self {
-            at,
-            items,
-            selected: None,
-            scroll: 0.0,
-            owner,
-        }
+/// Where a menu of this size goes within `page`: below the anchor, above it, or beside it. If it
+/// fits nowhere, it gets shorter.
+fn place_menu(anchor: Rect, align: Align, (width, height): (f32, f32), page: Rect) -> Rect {
+    let x = match align {
+        Align::Start => anchor.x,
+        Align::Center => anchor.x + (anchor.width - width) / 2.0,
+        Align::End => anchor.right() - width,
+    };
+    let x = x.min(page.right() - width).max(page.x);
+    let (below, above) = (anchor.bottom() + MENU_GAP, anchor.y - MENU_GAP);
+    let (under, over) = (page.bottom() - below, above - page.y);
+    if height <= under {
+        return rect(x, below, width, height);
+    }
+    if height <= over {
+        return rect(x, above - height, width, height);
+    }
+    let middle = anchor.y + anchor.height / 2.0;
+    let height = height.min(page.height);
+    let y = (middle - height / 2.0)
+        .min(page.bottom() - height)
+        .max(page.y);
+    let (before, after) = (anchor.x - MENU_GAP - width, anchor.right() + MENU_GAP);
+    if before >= page.x {
+        rect(before, y, width, height)
+    } else if after + width <= page.right() {
+        rect(after, y, width, height)
+    } else if under >= over {
+        rect(x, below, width, under)
+    } else {
+        rect(x, page.y, width, over)
     }
 }
 
@@ -109,6 +162,8 @@ pub enum DialogKind {
     ClearHistory,
     /// Whether Xuan takes Win+V or gives it back.
     RestartExplorer(bool),
+    /// Whether the panel closes then.
+    DiscardChanges(bool),
 }
 
 pub struct Dialog {
@@ -193,88 +248,206 @@ impl App {
         canvas.opacity = opacity;
     }
 
-    pub fn draw_menu(&mut self, canvas: &mut Canvas) {
-        let theme = self.theme;
-        let Some(menu) = &mut self.menu else { return };
-        let content = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
-        let height = content.min(self.frame.height - 24.0);
-        menu.scroll = menu.scroll.clamp(0.0, content - height);
-        let (at, scroll, selected, owner) = (menu.at, menu.scroll, menu.selected, menu.owner);
-        let items = menu.items.clone();
+    // ---- menus ----
 
-        let open = self.motion.approach(
-            ("menu", owner, at.0.to_bits(), at.1.to_bits()),
-            0.0,
-            1.0,
-            FAST,
-        );
-        let x = at.0.clamp(10.0, self.frame.width - MENU_WIDTH - 10.0);
-        let y = at.1.clamp(12.0, self.frame.height - height - 12.0);
-        let area = rect(x, y, MENU_WIDTH, height);
-        // A click anywhere else closes the menu.
-        self.on_click(canvas, self.frame.full(), Action::CloseMenu);
+    pub fn open_menu(
+        &mut self,
+        anchor: Rect,
+        align: Align,
+        owner: Option<i64>,
+        items: Vec<MenuItem>,
+    ) {
+        self.close_menu();
+        self.menus += 1;
+        self.menu = Some(Menu {
+            anchor,
+            align,
+            items,
+            selected: None,
+            lit: (0, 0),
+            mouse: self.mouse,
+            scroll: 0.0,
+            visible: f32::MAX,
+            owner,
+            serial: self.menus,
+        });
+    }
+
+    /// The menu stays visible while it fades out.
+    pub fn close_menu(&mut self) {
+        if let Some(menu) = self.menu.take() {
+            self.leaving_menu = Some(menu);
+        }
+    }
+
+    pub fn draw_menu(&mut self, canvas: &mut Canvas) {
+        if let Some(mut menu) = self.leaving_menu.take() {
+            let name = ("menu", menu.serial);
+            let shown = self.motion.approach(name, 0.0, 0.0, 1.3 * FAST);
+            if shown > 0.02 {
+                self.interactive = false;
+                self.draw_menu_at(canvas, &mut menu, shown);
+                self.interactive = true;
+                self.leaving_menu = Some(menu);
+            }
+        }
+        if let Some(mut menu) = self.menu.take() {
+            let name = ("menu", menu.serial);
+            let shown = self.motion.approach(name, 0.0, 1.0, SMOOTH);
+            // A click anywhere else closes the menu.
+            self.on_click(canvas, self.frame.full(), Action::CloseMenu);
+            self.draw_menu_at(canvas, &mut menu, shown);
+            self.menu = Some(menu);
+        }
+    }
+
+    /// Where a menu is with all of its items, and whether they have a column for icons.
+    fn menu_area(&self, canvas: &mut Canvas, menu: &Menu) -> (Rect, bool) {
+        let has_icons = menu
+            .items
+            .iter()
+            .any(|item| item.icon.is_some() || item.switch.is_some());
+        let mut width: f32 = 0.0;
+        for item in &menu.items {
+            let label = canvas.layout(&item.label, Style::Label, 1000.0, 1).width;
+            let hint = canvas.layout(&item.hint, Style::Caption, 1000.0, 1).width;
+            width = width.max(label + if hint > 0.0 { hint + 28.0 } else { 0.0 });
+        }
+        let around = 2.0 * (MENU_PADDING + 11.0) + if has_icons { 27.0 } else { 0.0 };
+        let width = (width + around).ceil().clamp(156.0, 252.0);
+        let height = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
+        let page = self.frame.full().inset(MENU_MARGIN);
+        let area = place_menu(menu.anchor, menu.align, (width, height), page);
+        (area, has_icons)
+    }
+
+    /// `shown` is 0 to 1 while the menu opens or closes.
+    fn draw_menu_at(&mut self, canvas: &mut Canvas, menu: &mut Menu, shown: f32) {
+        let theme = self.theme;
+        let (area, has_icons) = self.menu_area(canvas, menu);
+        let content = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
+        menu.scroll = menu.scroll.clamp(0.0, (content - area.height).max(0.0));
+        menu.visible = area.height;
         self.on_click(canvas, area, Action::Nothing);
 
         let opacity = canvas.opacity;
-        canvas.opacity *= open;
+        canvas.opacity *= (1.6 * shown).min(1.0);
         let clip = self.clip;
         self.clip = area;
-        // It grows out of the place that was clicked.
+        // It grows out of what it belongs to.
+        let middle = |start: f32, length: f32| start + length / 2.0;
         let origin = (
-            at.0.clamp(area.x, area.right()),
-            at.1.clamp(area.y, area.bottom()),
+            middle(menu.anchor.x, menu.anchor.width).clamp(area.x, area.right()),
+            middle(menu.anchor.y, menu.anchor.height).clamp(area.y, area.bottom()),
         );
-        canvas.zoom(0.96 + 0.04 * open, origin, |canvas| {
-            canvas.shadow(area.offset(0.0, 5.0), 11.0, 18.0, theme.shade);
-            canvas.fill(area, 11.0, theme.surface);
-            canvas.stroke(area, 11.0, theme.outline, 1.0);
+        canvas.zoom(0.9 + 0.1 * shown, origin, |canvas| {
+            canvas.shadow(area.offset(0.0, 6.0), MENU_ROUND, 24.0, theme.shade * 1.15);
+            canvas.fill(area, MENU_ROUND, theme.surface);
+            canvas.stroke(area, MENU_ROUND, theme.outline, 1.0);
             canvas.clip(area.inset(1.0), |canvas| {
-                let mut y = area.y + MENU_PADDING - scroll;
-                for (index, item) in items.iter().enumerate() {
-                    let row = rect(
-                        area.x + MENU_PADDING,
-                        y,
-                        area.width - 2.0 * MENU_PADDING,
-                        item.height(),
-                    );
-                    y += item.height();
-                    let Some(action) = &item.action else {
-                        if item.label.is_empty() {
-                            let line = rect(row.x + 11.0, row.y + 5.0, row.width - 22.0, 1.0);
-                            canvas.fill(line, 0.0, theme.divider);
-                        } else {
-                            let text = rect(row.x + 11.0, row.y + 4.0, row.width - 22.0, 20.0);
-                            let color = theme.tertiary;
-                            canvas.text(&item.label, Style::Caption, text, Align::Start, color);
-                        }
-                        continue;
-                    };
-                    let hover = self.hover(canvas, ("menu", index), row);
-                    let active = hover.max(f32::from(u8::from(selected == Some(index))));
-                    let (fill, color) = match (item.danger, item.checked) {
-                        (true, _) => (theme.danger.alpha(0.1), theme.danger),
-                        (_, true) => (theme.tinted, theme.accent),
-                        _ => (theme.tinted, theme.text),
-                    };
-                    canvas.fill(row, 7.0, fill.fade(active));
-                    let label = rect(row.x + 11.0, row.y, row.width - 22.0, row.height);
-                    let mut hint = 0.0;
-                    if !item.hint.is_empty() {
-                        let color = theme.tertiary;
-                        hint = canvas.text(&item.hint, Style::Caption, label, Align::End, color);
-                    } else if item.checked {
-                        hint = 14.0;
-                        let mark = rect(label.right() - hint, row.y, hint, row.height);
-                        canvas.icon(Icon::Check, hint, mark, theme.icon);
-                    }
-                    let label = rect(label.x, label.y, label.width - hint - 8.0, label.height);
-                    canvas.text(&item.label, Style::Label, label, Align::Start, color);
-                    self.on_click(canvas, row, action.clone());
-                }
+                self.draw_menu_items(canvas, menu, area, has_icons, shown);
             });
         });
         self.clip = clip;
         canvas.opacity = opacity;
+    }
+
+    fn draw_menu_items(
+        &mut self,
+        canvas: &mut Canvas,
+        menu: &mut Menu,
+        area: Rect,
+        has_icons: bool,
+        shown: f32,
+    ) {
+        let theme = self.theme;
+        let mut y = area.y + MENU_PADDING - menu.scroll;
+        let mut rows = Vec::new();
+        for item in &menu.items {
+            let width = area.width - 2.0 * MENU_PADDING;
+            rows.push(rect(area.x + MENU_PADDING, y, width, item.height()));
+            y += item.height();
+        }
+        if self.interactive && self.mouse != menu.mouse {
+            menu.mouse = self.mouse;
+            menu.selected = (0..rows.len()).find(|index| {
+                menu.items[*index].action.is_some() && self.is_over(canvas, rows[*index])
+            });
+        }
+
+        // One highlight for all items, which glides from one to the next.
+        let lit = ("menu lit", menu.serial);
+        let light = self.motion.toggle(lit, menu.selected.is_some(), FAST);
+        if let Some(selected) = menu.selected {
+            // It appears where it is needed and does not come from where it was last.
+            menu.lit = (selected, menu.lit.1 + u32::from(light < 0.1));
+        }
+        if let (Some(item), Some(row)) = (menu.items.get(menu.lit.0), rows.get(menu.lit.0)) {
+            let name = ("menu highlight", menu.serial, menu.lit.1);
+            let top = row.y - area.y + menu.scroll;
+            let top = self.motion.follow(name, top, 1.4 * FAST);
+            let highlight = rect(row.x, area.y + top - menu.scroll, row.width, row.height);
+            let color = if item.danger {
+                theme.danger.alpha(0.12)
+            } else {
+                theme.tinted
+            };
+            canvas.fill(highlight, 8.0, color.fade(light));
+        }
+
+        let opacity = canvas.opacity;
+        for (index, (item, row)) in menu.items.iter().zip(rows).enumerate() {
+            // Items appear one after another.
+            let delay = 0.05 * index.min(8) as f32;
+            canvas.opacity = opacity * ((shown - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+            let Some(action) = &item.action else {
+                if item.label.is_empty() {
+                    let line = rect(row.x + 11.0, row.y + 5.0, row.width - 22.0, 1.0);
+                    canvas.fill(line, 0.0, theme.divider);
+                } else {
+                    let text = rect(row.x + 11.0, row.y + 5.0, row.width - 22.0, 20.0);
+                    let color = theme.tertiary;
+                    canvas.text(&item.label, Style::Caption, text, Align::Start, color);
+                }
+                continue;
+            };
+            let (color, icon_color) = match (item.danger, item.chosen) {
+                (true, _) => (theme.danger, theme.danger),
+                (_, true) => (theme.accent, theme.accent),
+                _ => (theme.text, theme.icon),
+            };
+            let mut label = rect(row.x + 11.0, row.y, row.width - 22.0, row.height);
+            let column = rect(label.x, row.y + (row.height - 16.0) / 2.0, 16.0, 16.0);
+            if let Some(on) = item.switch {
+                let on = self
+                    .motion
+                    .toggle(("menu switch", menu.serial, index), on, FAST);
+                self.draw_checkbox(canvas, column, on);
+            } else if let Some(icon) = item.icon {
+                canvas.icon(icon, 16.0, column, icon_color);
+            }
+            if has_icons {
+                (label.x, label.width) = (label.x + 27.0, label.width - 27.0);
+            }
+            if !item.hint.is_empty() {
+                let color = theme.tertiary;
+                let hint = canvas.text(&item.hint, Style::Caption, label, Align::End, color);
+                label.width -= hint + 10.0;
+            }
+            canvas.text(&item.label, Style::Label, label, Align::Start, color);
+            self.on_click(canvas, row, action.clone());
+        }
+        canvas.opacity = opacity;
+    }
+
+    /// `on` is 0 to 1.
+    fn draw_checkbox(&self, canvas: &mut Canvas, area: Rect, on: f32) {
+        let theme = self.theme;
+        canvas.stroke(area, 4.5, theme.tertiary.fade(1.0 - on), 1.4);
+        canvas.fill(area, 4.5, theme.primary.fade(on));
+        if on > 0.0 {
+            canvas.icon(Icon::Check, 11.0, area, theme.on_primary.fade(on));
+        }
     }
 
     pub fn menu_key(&mut self, key: VIRTUAL_KEY) {
@@ -304,7 +477,7 @@ impl App {
                     self.perform(action);
                 }
             }
-            VK_ESCAPE | VK_LEFT => self.menu = None,
+            VK_ESCAPE | VK_LEFT => self.close_menu(),
             _ => {}
         }
         if let Some(menu) = &mut self.menu
@@ -314,7 +487,7 @@ impl App {
             menu.scroll = menu
                 .scroll
                 .min(top)
-                .max(top + ITEM + 2.0 * MENU_PADDING - (self.frame.height - 24.0));
+                .max(top + ITEM + 2.0 * MENU_PADDING - menu.visible);
         }
     }
 
@@ -469,5 +642,44 @@ impl App {
         self.view = View::List;
         self.entrance += 1;
         self.set_focus(Some(Focus::Search));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: Rect = rect(10.0, 10.0, 360.0, 540.0);
+
+    fn place(anchor: Rect, height: f32) -> Rect {
+        let area = place_menu(anchor, Align::End, (200.0, height), PAGE);
+        assert_eq!(area.intersect(&PAGE), area, "{area:?} leaves the panel");
+        let shared = area.intersect(&anchor);
+        assert_eq!(
+            shared.width * shared.height,
+            0.0,
+            "{area:?} covers {anchor:?}"
+        );
+        area
+    }
+
+    #[test]
+    fn menus_never_cover_their_button() {
+        let button = |y: f32| rect(300.0, y, 26.0, 26.0);
+        assert_eq!(
+            place(button(100.0), 200.0),
+            rect(126.0, 132.0, 200.0, 200.0)
+        );
+        assert_eq!(place(button(500.0), 200.0).bottom(), 494.0);
+        // Too high for both sides: it goes to the left.
+        assert_eq!(place(button(270.0), 400.0).right(), 294.0);
+        assert_eq!(place(button(270.0), 2000.0).height, 540.0);
+        for y in [0.0, 60.0, 200.0, 280.0, 400.0, 530.0] {
+            for x in [14.0, 100.0, 180.0, 300.0, 340.0] {
+                for height in [60.0, 250.0, 300.0, 900.0] {
+                    place(rect(x, y, 26.0, 26.0), height);
+                }
+            }
+        }
     }
 }

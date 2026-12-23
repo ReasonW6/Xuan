@@ -1,6 +1,6 @@
 //! The list page: search, filters and the entries of the history.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -8,11 +8,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 
 use super::app::{Action, App, Filter, Focus, is_down};
 use super::canvas::{Align, Bitmap, Canvas, Color, Edge, Rect, Style, rect};
+use super::edit::can_change;
 use super::icons::Icon;
+use super::loader::{Original, Request};
 use super::look::{CODE_LINES, Look};
 use super::motion::{FAST, GENTLE, SMOOTH};
 use super::widgets::Tab;
-use crate::store::Entry;
+use crate::store::{Entry, Kind};
 use crate::win::now_ms;
 
 /// Space between the panel and the surface of the selected entry.
@@ -26,19 +28,20 @@ const GAP: f32 = 2.0;
 /// Source and time below the content.
 const DETAILS: f32 = 16.0;
 const TILE: f32 = 38.0;
-const HEADING: f32 = 30.0;
 /// Height of pictures compared to the width of the list, and how high they get at most.
 const PICTURE: f32 = 132.0 / 336.0;
 const MAX_PICTURE: f32 = 320.0;
-/// Room for the buttons to the right of the details.
-const BUTTONS: f32 = 88.0;
+/// Several pictures of one entry stand side by side.
+const MOST_PICTURES: usize = 4;
+const BETWEEN_PICTURES: f32 = 4.0;
+const MAX_STRIP: f32 = 120.0;
+/// Distance between the buttons to the right of the details.
+const BUTTON: f32 = 26.0;
 
 /// Where an entry is in the list.
 pub struct Row {
     pub top: f32,
     bottom: f32,
-    /// Starts a new section with this title.
-    heading: Option<&'static str>,
 }
 
 /// How a picture is shown in the list: the size to scale it to and the part to keep, in device
@@ -55,6 +58,15 @@ impl Framing {
     /// `space` is the width of the list.
     fn new(entry: &Entry, space: f32, scale: f32) -> Self {
         let highest = (space * PICTURE).min(MAX_PICTURE);
+        if entry.width == 0 {
+            // The picture is still being read. Most screenshots get this height.
+            return Self {
+                height: highest,
+                size: (1, 1),
+                area: (0, 0, 1, 1),
+                floating: true,
+            };
+        }
         let (width, height) = (
             entry.width.max(1) as f32 / scale,
             entry.height.max(1) as f32 / scale,
@@ -94,8 +106,22 @@ impl App {
         self.frame.width - 2.0 * LEFT
     }
 
-    fn content_height(&self, canvas: &mut Canvas, entry: &Entry) -> f32 {
+    /// Pictures that Windows cannot read are shown like other files.
+    fn look(&self, entry: &Entry) -> Look {
         match Look::of(entry) {
+            Look::Image if self.unreadable.contains(&entry.id) => Look::File,
+            look => look,
+        }
+    }
+
+    /// Height of pictures that stand side by side.
+    fn strip_height(&self) -> f32 {
+        let gaps = BETWEEN_PICTURES * (MOST_PICTURES - 1) as f32;
+        ((self.text_width() - gaps) / MOST_PICTURES as f32).min(MAX_STRIP)
+    }
+
+    fn content_height(&self, canvas: &mut Canvas, entry: &Entry) -> f32 {
+        match self.look(entry) {
             Look::Text(text) => {
                 let lines = canvas.layout(&text, Style::Body, self.text_width(), 2);
                 lines.height + 5.0 + DETAILS
@@ -107,6 +133,7 @@ impl App {
             Look::Image => {
                 Framing::new(entry, self.text_width(), self.scale).height + 8.0 + DETAILS
             }
+            Look::Images => self.strip_height() + 8.0 + DETAILS,
             Look::Color(..) | Look::Link(..) | Look::File | Look::Files => TILE,
         }
     }
@@ -137,7 +164,6 @@ impl App {
 
     /// Measures entries from the top until `end` is reached.
     fn measure(&mut self, canvas: &mut Canvas, end: f32) {
-        let today = day(&local_time(now_ms()));
         loop {
             let index = self.rows.len();
             let bottom = self.measured_end();
@@ -145,19 +171,9 @@ impl App {
                 return;
             }
             let entry = &self.entries[self.shown[index]];
-            let section = section(today, day(&local_time(entry.time)));
-            let before = index.checked_sub(1).map_or("今天", |before| {
-                let time = self.entries[self.shown[before]].time;
-                self::section(today, day(&local_time(time)))
-            });
-            let heading = (section != before).then_some(section);
-            let top = bottom + GAP + if heading.is_some() { HEADING } else { 0.0 };
+            let top = bottom + GAP;
             let bottom = top + self.content_height(canvas, entry) + 2.0 * PADDING;
-            self.rows.push(Row {
-                top,
-                bottom,
-                heading,
-            });
+            self.rows.push(Row { top, bottom });
         }
     }
 
@@ -258,9 +274,8 @@ impl App {
         if std::mem::take(&mut self.reveal_selection) && !self.shown.is_empty() {
             self.measure_up_to(canvas, self.selected);
             let row = &self.rows[self.selected];
-            // Headings and the fading edges need some room.
-            let space = if row.heading.is_some() { HEADING } else { 0.0 } + 16.0;
-            let space = if self.selected == 0 { row.top } else { space };
+            // The fading edges need some room.
+            let space = if self.selected == 0 { row.top } else { 16.0 };
             self.scroll = self
                 .scroll
                 .min(row.top - space)
@@ -375,11 +390,7 @@ impl App {
         let first = self.rows.partition_point(|row| row.bottom < scroll - 260.0);
         let mut order = 0;
         for index in first..self.rows.len() {
-            let Row {
-                top,
-                bottom,
-                heading,
-            } = self.rows[index];
+            let Row { top, bottom } = self.rows[index];
             if bottom < scroll - 40.0 {
                 continue;
             }
@@ -400,16 +411,6 @@ impl App {
                 self.frame.width - 2.0 * EDGE,
                 bottom - top,
             );
-            if let Some(heading) = heading {
-                let line = rect(LEFT, area.y - 22.0, 200.0, 16.0);
-                canvas.text(
-                    heading,
-                    Style::Caption,
-                    line,
-                    Align::Start,
-                    self.theme.tertiary,
-                );
-            }
             let number = numbers
                 .and_then(|first| index.checked_sub(first))
                 .filter(|number| *number < 9)
@@ -443,7 +444,7 @@ impl App {
         let details = rect(
             content.x,
             content.bottom() - DETAILS,
-            self.text_width() - BUTTONS,
+            self.text_width(),
             DETAILS,
         );
         // Beside a tile, name and details share its height.
@@ -455,13 +456,13 @@ impl App {
         );
         let tile = rect(content.x, content.y, TILE, TILE);
         let mut line = details;
-        let mut extra = "";
-        match Look::of(entry) {
+        let mut extra = String::new();
+        match self.look(entry) {
             Look::Text(text) => {
                 let layout = canvas.layout(&text, Style::Body, self.text_width(), 2);
                 canvas.draw_layout(&layout, content.x, content.y, theme.text);
                 if entry.rich {
-                    extra = "富文本";
+                    extra = "富文本".to_owned();
                 }
             }
             Look::Code(code) => {
@@ -472,7 +473,7 @@ impl App {
                 let layout = canvas.code(&code, self.text_width() - 24.0, lines as u32);
                 canvas.draw_layout(&layout, well.x + 12.0, well.y + 9.0, theme.text);
                 if entry.rich {
-                    extra = "富文本";
+                    extra = "富文本".to_owned();
                 }
             }
             Look::Color(color, text) => {
@@ -499,22 +500,48 @@ impl App {
                     self.text_width(),
                     details.y - content.y - 8.0,
                 );
+                let opacity = canvas.opacity;
+                canvas.opacity *= if missing { 0.45 } else { 1.0 };
                 self.draw_picture(canvas, entry, frame);
+                canvas.opacity = opacity;
+            }
+            Look::Images => {
+                let strip = rect(content.x, content.y, self.text_width(), self.strip_height());
+                let opacity = canvas.opacity;
+                canvas.opacity *= if missing { 0.45 } else { 1.0 };
+                self.draw_pictures(canvas, entry, strip);
+                canvas.opacity = opacity;
+                extra = format!("{} 张图片", entry.length);
             }
             Look::File | Look::Files => {
                 self.draw_files(canvas, entry, tile, name, missing);
                 line = beside_tile(details);
             }
         }
-        self.draw_details(canvas, entry, line, extra, missing);
+        let owns_menu = self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.owner == Some(entry.id));
+        let active = if owns_menu { 1.0 } else { hover.max(chosen) };
         let buttons = rect(content.right(), details.y, 0.0, DETAILS);
-        self.draw_buttons(canvas, entry, buttons, hover.max(chosen), number);
+        let start = self.draw_buttons(canvas, entry, buttons, active, number);
+        self.draw_details(canvas, entry, line, start - 6.0, &extra, missing);
     }
 
     fn draw_picture(&mut self, canvas: &mut Canvas, entry: &Entry, frame: Rect) {
         let theme = self.theme;
         let framing = Framing::new(entry, self.text_width(), self.scale);
         canvas.fill(frame, INNER, theme.well);
+        if entry.width == 0 {
+            canvas.icon(Icon::Image, 24.0, frame, theme.icon);
+            if self.examined.insert(entry.id) {
+                let file = PathBuf::from(&entry.preview);
+                let limit = self.settings.limit();
+                self.loader
+                    .request(Request::PictureFile(entry.id, file, limit));
+            }
+            return;
+        }
         let Some(picture) = self.picture(canvas, entry, &framing) else {
             canvas.icon(Icon::Image, 24.0, frame, theme.icon);
             return;
@@ -542,16 +569,35 @@ impl App {
         if entry.height > entry.width * 2 {
             text = format!("长图 {text}");
         }
-        let width = canvas.layout(&text, Style::Caption, 200.0, 1).width + 12.0;
-        let label = rect(
-            frame.right() - width - 6.0,
-            frame.bottom() - 24.0,
-            width,
-            18.0,
-        );
-        canvas.fill(label, 5.0, Color::hex(0x161a20).alpha(0.62));
-        let white = Color::hex(0xffffff).alpha(0.95);
-        canvas.text(&text, Style::Caption, label, Align::Center, white);
+        draw_label(canvas, &text, (frame.right() - 6.0, frame.bottom() - 6.0));
+    }
+
+    /// The first pictures of several files, each one filling a part of `strip`.
+    fn draw_pictures(&mut self, canvas: &mut Canvas, entry: &Entry, strip: Rect) {
+        let theme = self.theme;
+        let files: Vec<&Path> = entry
+            .preview
+            .lines()
+            .take(MOST_PICTURES)
+            .map(Path::new)
+            .collect();
+        let count = files.len() as f32;
+        let width = (strip.width - BETWEEN_PICTURES * (count - 1.0)) / count;
+        for (index, file) in files.iter().enumerate() {
+            let x = strip.x + (width + BETWEEN_PICTURES) * index as f32;
+            let cell = rect(x, strip.y, width, strip.height);
+            canvas.fill(cell, INNER, theme.well);
+            match self.file_icon(canvas, file) {
+                Some(picture) => canvas.cover(&picture, cell, INNER),
+                None => canvas.icon(Icon::Image, 20.0, cell, theme.icon),
+            }
+            canvas.stroke(cell, INNER, theme.outline, 1.0);
+            let hidden = entry.length - files.len();
+            if hidden > 0 && index + 1 == files.len() {
+                let corner = (cell.right() - 6.0, cell.bottom() - 6.0);
+                draw_label(canvas, &format!("+{hidden}"), corner);
+            }
+        }
     }
 
     fn picture(&mut self, canvas: &Canvas, entry: &Entry, framing: &Framing) -> Option<Bitmap> {
@@ -579,15 +625,24 @@ impl App {
         let bitmap = canvas.create_bitmap(&bitmap).ok()?;
         // Thumbnails of long pictures are too narrow, so the original replaces them soon.
         let width = decode_premultiplied(&thumbnail).map_or(0, |pixels| pixels.width);
-        if width < framing.size.0.min(entry.width) * 9 / 10
-            && let Some(file) = read(Format::Png)
-        {
-            self.loader.request(super::loader::Request::Picture(
-                entry.id,
-                file,
-                framing.size,
-                framing.area,
-            ));
+        if width < framing.size.0.min(entry.width) * 9 / 10 {
+            let original = match entry.kind {
+                Kind::Files => Some(Original::File(PathBuf::from(&entry.preview))),
+                _ => self
+                    .store
+                    .picture(entry.id)
+                    .ok()
+                    .flatten()
+                    .map(Original::Data),
+            };
+            if let Some(original) = original {
+                self.loader.request(Request::Picture(
+                    entry.id,
+                    original,
+                    framing.size,
+                    framing.area,
+                ));
+            }
         }
         Some(bitmap)
     }
@@ -658,70 +713,64 @@ impl App {
         }
     }
 
-    /// Source, time and what else is worth knowing, in one quiet line.
+    /// Time, source and what else is worth knowing, in one quiet line. From `end` on it is covered
+    /// by the buttons.
     fn draw_details(
         &mut self,
         canvas: &mut Canvas,
         entry: &Entry,
         area: Rect,
+        end: f32,
         extra: &str,
         missing: bool,
     ) {
+        const SPACE: f32 = 9.0;
         let theme = self.theme;
+        let time = describe_time(local_time(entry.time), local_time(now_ms()));
         let mut x = area.x;
-        let mut name = String::new();
+        let mut texts = vec![(time.as_str(), theme.secondary)];
+        if missing {
+            texts.push(("已失效", theme.danger));
+        }
+        for (text, color) in texts {
+            let space = rect(x, area.y, (end - x).max(1.0), area.height);
+            x += canvas.text(text, Style::Caption, space, Align::Start, color) + SPACE;
+        }
         if let Some(source) = entry.source {
-            if let Some(icon) = self.source_icon(canvas, source) {
+            if let Some(icon) = self.source_icon(canvas, source)
+                && x + 14.0 <= end
+            {
                 canvas.bitmap(&icon, rect(x, area.y + 1.0, 14.0, 14.0), 0.0);
                 x += 20.0;
             }
-            if let Some(source) = self.sources.get(&source) {
-                name = source.name.clone();
+            let name = self.sources.get(&source).map(|source| source.name.clone());
+            let extra_width = if extra.is_empty() {
+                0.0
+            } else {
+                canvas.layout(extra, Style::Caption, 300.0, 1).width + SPACE
+            };
+            // Only the name may be cut off. What follows it stays in place when buttons appear.
+            let space = (area.right() - BUTTON - x - extra_width).max(24.0);
+            if let Some(name) = name {
+                let layout = canvas.layout(&name, Style::Caption, space, 1);
+                let room = rect(x, area.y, space.min(end - x), area.height);
+                if room.width >= 24.0_f32.min(layout.width) {
+                    canvas.text(&name, Style::Caption, room, Align::Start, theme.tertiary);
+                }
+                x += layout.width + SPACE;
             }
         }
-        let time = describe_time(
-            local_time(entry.time),
-            local_time(now_ms()),
-            now_ms() - entry.time,
-        );
-        // The heading of the section already says which day it was.
-        let time = time.trim_start_matches("昨天 ");
-        // When it was copied hardly matters any more if the files are gone.
-        let (first, second) = if missing {
-            ("已失效", "")
-        } else {
-            (time, extra)
-        };
-        const SPACE: f32 = 9.0;
-        let mut reserved = 0.0;
-        for text in [first, second] {
-            if !text.is_empty() {
-                reserved += canvas.layout(text, Style::Caption, 300.0, 1).width + SPACE;
-            }
-        }
-        // Of the three, only the name may be cut off.
-        let color = if missing {
-            theme.danger
-        } else {
-            theme.tertiary
-        };
-        for (text, space, color) in [
-            (
-                name.as_str(),
-                (area.right() - x - reserved).max(24.0),
-                theme.tertiary,
-            ),
-            (first, 300.0, color),
-            (second, 300.0, theme.accent),
-        ] {
-            if !text.is_empty() {
-                let space = rect(x, area.y, space, area.height);
-                x += canvas.text(text, Style::Caption, space, Align::Start, color) + SPACE;
+        if !extra.is_empty() {
+            let width = canvas.layout(extra, Style::Caption, 300.0, 1).width;
+            if x + width <= end {
+                let space = rect(x, area.y, width + 1.0, area.height);
+                canvas.text(extra, Style::Caption, space, Align::Start, theme.accent);
             }
         }
     }
 
-    /// Buttons at the right end of the details. Their places never change.
+    /// Buttons at the right end of the details. Their places never change. Returns where they
+    /// start.
     fn draw_buttons(
         &mut self,
         canvas: &mut Canvas,
@@ -729,9 +778,9 @@ impl App {
         area: Rect,
         active: f32,
         number: Option<usize>,
-    ) {
+    ) -> f32 {
         let theme = self.theme;
-        let star = rect(area.x - 22.0, area.y - 6.0, 28.0, 28.0);
+        let star = rect(area.x - 21.0, area.y - 5.0, BUTTON, BUTTON);
         if let Some(number) = number {
             let key = rect(area.x - 20.0, area.y - 2.0, 20.0, 20.0);
             canvas.fill(key, 5.0, theme.primary);
@@ -742,23 +791,27 @@ impl App {
                 Align::Center,
                 theme.on_primary,
             );
-            return;
+            return key.x;
         }
         let opacity = canvas.opacity;
+        let mut start = if entry.favorite { star.x } else { area.x };
         canvas.opacity *= active;
         if active > 0.3 {
-            let more = star.offset(-28.0, 0.0);
-            let preview = more.offset(-28.0, 0.0);
             let id = entry.id;
-            self.draw_icon_button(
-                canvas,
-                id,
-                preview,
-                Icon::Preview,
-                "预览",
-                Action::OpenPreview(id),
-            );
-            self.draw_icon_button(canvas, id, more, Icon::More, "更多", Action::EntryMenu(id));
+            let mut buttons = vec![
+                (Icon::More, "更多", Action::EntryMenu(id)),
+                (Icon::Delete, "删除", Action::Delete(id)),
+                (Icon::Preview, "预览", Action::OpenPreview(id)),
+            ];
+            if can_change(entry) {
+                buttons.push((Icon::Change, "修改", Action::Change(id)));
+            }
+            start = star.x;
+            for (icon, tip, action) in buttons {
+                start -= BUTTON;
+                let area = rect(start, star.y, BUTTON, BUTTON);
+                self.draw_icon_button(canvas, id, area, icon, tip, action);
+            }
         }
         if entry.favorite {
             canvas.opacity = opacity;
@@ -767,7 +820,17 @@ impl App {
             self.draw_star(canvas, star, entry.id, entry.favorite);
         }
         canvas.opacity = opacity;
+        start
     }
+}
+
+/// Small text on a picture, in the corner at the bottom right.
+fn draw_label(canvas: &mut Canvas, text: &str, (right, bottom): (f32, f32)) {
+    let width = canvas.layout(text, Style::Caption, 200.0, 1).width + 12.0;
+    let label = rect(right - width, bottom - 18.0, width, 18.0);
+    canvas.fill(label, 5.0, Color::hex(0x161a20).alpha(0.62));
+    let white = Color::hex(0xffffff).alpha(0.95);
+    canvas.text(text, Style::Caption, label, Align::Center, white);
 }
 
 /// The first letter of the name that a site is known by, like G for mail.google.com.
@@ -835,33 +898,13 @@ fn day(time: &SYSTEMTIME) -> i64 {
     year * 365 + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + time.wDay as i64
 }
 
-fn section(today: i64, day: i64) -> &'static str {
-    match today - day {
-        ..1 => "今天",
-        1 => "昨天",
-        2..7 => "过去一周",
-        _ => "更早",
-    }
-}
-
-pub fn describe_time(time: SYSTEMTIME, now: SYSTEMTIME, age: i64) -> String {
-    const MINUTE: i64 = 60_000;
-    let clock = format!("{}:{:02}", time.wHour, time.wMinute);
-    if age < MINUTE {
-        return "刚刚".to_owned();
-    }
-    if age < 60 * MINUTE {
-        return format!("{} 分钟前", age / MINUTE);
-    }
+/// When something was copied. The date is left out for today and yesterday.
+pub fn describe_time(time: SYSTEMTIME, now: SYSTEMTIME) -> String {
+    let clock = format!("{:02}:{:02}", time.wHour, time.wMinute);
     match day(&now) - day(&time) {
-        ..1 => clock,
+        0 => clock,
         1 => format!("昨天 {clock}"),
-        2..7 => {
-            let weekday = ["日", "一", "二", "三", "四", "五", "六"][time.wDayOfWeek as usize % 7];
-            format!("周{weekday} {clock}")
-        }
-        _ if time.wYear == now.wYear => format!("{}月{}日", time.wMonth, time.wDay),
-        _ => format!("{}年{}月{}日", time.wYear, time.wMonth, time.wDay),
+        _ => format!("{}年{}月{}日 {clock}", time.wYear, time.wMonth, time.wDay),
     }
 }
 
@@ -870,14 +913,11 @@ mod tests {
     use super::*;
     use crate::store::Kind;
 
-    const HOUR: i64 = 3_600_000;
-
-    fn at(month: u16, day: u16, weekday: u16, hour: u16) -> SYSTEMTIME {
+    fn at(month: u16, day: u16, hour: u16) -> SYSTEMTIME {
         SYSTEMTIME {
             wYear: 2026,
             wMonth: month,
             wDay: day,
-            wDayOfWeek: weekday,
             wHour: hour,
             wMinute: 5,
             ..Default::default()
@@ -885,42 +925,36 @@ mod tests {
     }
 
     #[test]
-    fn times_get_less_precise_with_age() {
-        // Tuesday, December 22.
-        let now = at(12, 22, 2, 20);
-        assert_eq!(describe_time(now, now, 5_000), "刚刚");
-        assert_eq!(describe_time(now, now, 5 * 60_000), "5 分钟前");
-        assert_eq!(describe_time(at(12, 22, 2, 9), now, 11 * HOUR), "9:05");
-        assert_eq!(
-            describe_time(at(12, 21, 1, 23), now, 21 * HOUR),
-            "昨天 23:05"
-        );
-        assert_eq!(
-            describe_time(at(12, 20, 0, 21), now, 47 * HOUR),
-            "周日 21:05"
-        );
-        assert_eq!(
-            describe_time(at(12, 15, 2, 21), now, 167 * HOUR),
-            "12月15日"
-        );
+    fn times_have_a_date_unless_it_was_today_or_yesterday() {
+        let now = at(12, 22, 20);
+        assert_eq!(describe_time(now, now), "20:05");
+        assert_eq!(describe_time(at(12, 22, 0), now), "00:05");
+        assert_eq!(describe_time(at(12, 21, 9), now), "昨天 09:05");
+        assert_eq!(describe_time(at(12, 20, 21), now), "2026年12月20日 21:05");
         let old = SYSTEMTIME {
             wYear: 2025,
-            ..at(3, 1, 6, 0)
+            ..at(3, 1, 0)
         };
-        assert_eq!(describe_time(old, now, 9000 * HOUR), "2025年3月1日");
+        assert_eq!(describe_time(old, now), "2025年3月1日 00:05");
+        // The clock was wrong when it was copied.
+        assert_eq!(describe_time(at(12, 23, 8), now), "2026年12月23日 08:05");
+        let new_year = at(1, 1, 8);
+        let eve = SYSTEMTIME {
+            wYear: 2025,
+            ..at(12, 31, 23)
+        };
+        assert_eq!(describe_time(eve, new_year), "昨天 23:05");
     }
 
     #[test]
     fn days_are_counted_across_months_and_years() {
-        assert_eq!(day(&at(3, 1, 0, 0)) - day(&at(2, 28, 6, 0)), 1);
+        assert_eq!(day(&at(3, 1, 0)) - day(&at(2, 28, 0)), 1);
         let last = SYSTEMTIME {
             wYear: 2025,
-            ..at(12, 31, 3, 0)
+            ..at(12, 31, 0)
         };
-        assert_eq!(day(&at(1, 1, 4, 0)) - day(&last), 1);
-        assert_eq!(day(&at(12, 31, 4, 0)) - day(&last), 365);
-        assert_eq!(section(10, 9), "昨天");
-        assert_eq!(section(10, 3), "更早");
+        assert_eq!(day(&at(1, 1, 0)) - day(&last), 1);
+        assert_eq!(day(&at(12, 31, 0)) - day(&last), 365);
     }
 
     #[test]
@@ -976,5 +1010,8 @@ mod tests {
         assert!(!framing(1920, 1080, 336.0, 1.0).floating);
         assert!(!framing(720, 5200, 336.0, 1.0).floating);
         assert!(framing(900, 900, 336.0, 1.0).floating);
+        // Not read yet: as high as a screenshot.
+        let unknown = framing(0, 0, 336.0, 1.0).height;
+        assert_eq!(unknown, framing(1920, 1080, 336.0, 1.0).height);
     }
 }
