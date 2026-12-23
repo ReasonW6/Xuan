@@ -74,17 +74,31 @@ fn open(factory: &IWICImagingFactory, file: &(impl File + ?Sized)) -> Result<IWI
     upright(factory, &frame, orientation)
 }
 
+fn decoder(factory: &IWICImagingFactory, file: &(impl File + ?Sized)) -> Result<IWICBitmapDecoder> {
+    let (stream, options) = (file.stream()?, WICDecodeMetadataCacheOnDemand);
+    Ok(unsafe { factory.CreateDecoderFromStream(&stream, std::ptr::null(), options)? })
+}
+
+/// Whether a file contains more than what is shown of it, like an animation or several pages.
+pub fn has_more_frames(file: &(impl File + ?Sized)) -> bool {
+    let decoder = factory().and_then(|factory| decoder(&factory, file));
+    decoder.is_ok_and(|decoder| unsafe { decoder.GetFrameCount() }.is_ok_and(|count| count > 1))
+}
+
+/// Windows shows only one frame of these and does not tell that there are more.
+pub fn is_animated_png(file: &[u8]) -> bool {
+    let find = |part: &[u8], name: &[u8]| part.windows(4).position(|bytes| bytes == name);
+    let head = &file[..find(file, b"IDAT").unwrap_or(0)];
+    file.starts_with(b"\x89PNG") && find(head, b"acTL").is_some()
+}
+
 /// The picture in a file and how a camera noted that it has to be turned.
 fn first_frame(
     factory: &IWICImagingFactory,
     file: &(impl File + ?Sized),
 ) -> Result<(IWICBitmapFrameDecode, u16)> {
     unsafe {
-        let decoder = factory.CreateDecoderFromStream(
-            &file.stream()?,
-            std::ptr::null(),
-            WICDecodeMetadataCacheOnDemand,
-        )?;
+        let decoder = decoder(factory, file)?;
         let container = decoder.GetContainerFormat()?;
         if container != GUID_ContainerFormatIco {
             let frame = decoder.GetFrame(0)?;
@@ -399,9 +413,10 @@ pub fn dib_from_pixels(pixels: &Pixels) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::win::initialize_com;
+    use windows::core::GUID;
 
     fn sample() -> Pixels {
         let data = (0..6u8)
@@ -412,6 +427,55 @@ mod tests {
             height: 2,
             data,
         }
+    }
+
+    /// A file with several frames and perhaps a note about how to turn them.
+    pub fn encode(container: &GUID, frames: &[Pixels], orientation: Option<u16>) -> Vec<u8> {
+        let factory = factory().unwrap();
+        unsafe {
+            let stream = CreateStreamOnHGlobal(Default::default(), true).unwrap();
+            let encoder = factory.CreateEncoder(container, std::ptr::null()).unwrap();
+            encoder
+                .Initialize(&stream, WICBitmapEncoderNoCache)
+                .unwrap();
+            for pixels in frames {
+                let source = bitmap(&factory, pixels).unwrap();
+                let mut frame = None;
+                encoder
+                    .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                    .unwrap();
+                let frame = frame.unwrap();
+                frame.Initialize(None).unwrap();
+                if let Some(orientation) = orientation {
+                    let notes = frame.GetMetadataQueryWriter().unwrap();
+                    let orientation = PROPVARIANT::from(orientation);
+                    notes
+                        .SetMetadataByName(w!("/ifd/{ushort=274}"), &orientation)
+                        .unwrap();
+                }
+                frame.WriteSource(&source, std::ptr::null()).unwrap();
+                frame.Commit().unwrap();
+            }
+            encoder.Commit().unwrap();
+            read_stream(&stream).unwrap()
+        }
+    }
+
+    #[test]
+    fn files_with_several_frames_are_noticed() {
+        initialize_com();
+        for container in [GUID_ContainerFormatGif, GUID_ContainerFormatTiff] {
+            assert!(!has_more_frames(&encode(&container, &[sample()], None)));
+            let file = encode(&container, &[sample(), sample()], None);
+            assert!(has_more_frames(&file));
+        }
+        let png = encode_png(&sample()).unwrap();
+        assert!(!has_more_frames(&png) && !is_animated_png(&png));
+        // The chunk with the number of frames follows the header.
+        let chunk = b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\xf3\x8d\x93\x70";
+        let animated = [&png[..33], chunk, &png[33..]].concat();
+        assert!(is_animated_png(&animated));
+        assert!(!is_animated_png(b"acTL IDAT"));
     }
 
     #[test]
@@ -544,32 +608,7 @@ mod tests {
     #[test]
     fn tiff_photos_are_turned_as_well() {
         initialize_com();
-        let factory = factory().unwrap();
-        let source = bitmap(&factory, &sample()).unwrap();
-        let file = unsafe {
-            let stream = CreateStreamOnHGlobal(Default::default(), true).unwrap();
-            let encoder = factory
-                .CreateEncoder(&GUID_ContainerFormatTiff, std::ptr::null())
-                .unwrap();
-            encoder
-                .Initialize(&stream, WICBitmapEncoderNoCache)
-                .unwrap();
-            let mut frame = None;
-            encoder
-                .CreateNewFrame(&mut frame, std::ptr::null_mut())
-                .unwrap();
-            let frame = frame.unwrap();
-            frame.Initialize(None).unwrap();
-            let notes = frame.GetMetadataQueryWriter().unwrap();
-            let turned = PROPVARIANT::from(6u16);
-            notes
-                .SetMetadataByName(w!("/ifd/{ushort=274}"), &turned)
-                .unwrap();
-            frame.WriteSource(&source, std::ptr::null()).unwrap();
-            frame.Commit().unwrap();
-            encoder.Commit().unwrap();
-            read_stream(&stream).unwrap()
-        };
+        let file = encode(&GUID_ContainerFormatTiff, &[sample()], Some(6));
         assert_eq!(size_of(&file).unwrap(), (2, 3));
         let turned = decode(&file).unwrap();
         // The first pixel of the last row comes first after a quarter turn.

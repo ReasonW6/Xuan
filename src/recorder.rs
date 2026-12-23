@@ -11,7 +11,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
 
 use crate::clipboard::{self, Content};
@@ -101,7 +100,7 @@ impl Recorder {
 
 struct Listener {
     settings: Settings,
-    /// Number of the clipboard state that was taken last.
+    /// The clipboard state that was taken last.
     taken: Arc<AtomicU32>,
 }
 
@@ -129,8 +128,8 @@ impl Listener {
 
     /// What was copied, unless it is not to be recorded.
     fn take(&mut self, program: Option<PathBuf>, time: i64) -> Option<Copied> {
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence == self.taken.load(Ordering::Acquire) || clipboard::is_ours() {
+        let state = clipboard::state();
+        if state == self.taken.load(Ordering::Acquire) || clipboard::is_ours() {
             return None;
         }
         let is_excluded = |path: &PathBuf| self.settings.excludes(path);
@@ -139,8 +138,8 @@ impl Listener {
         } else {
             clipboard::read_copy().ok().flatten()
         };
-        let sequence = copy.as_ref().map_or(sequence, |(_, sequence)| *sequence);
-        self.taken.store(sequence, Ordering::Release);
+        let state = copy.as_ref().map_or(state, |(_, state)| *state);
+        self.taken.store(state, Ordering::Release);
         copy.map(|(content, _)| Copied {
             content,
             program,
@@ -154,13 +153,13 @@ struct Pending {
     content: Content,
     due: Instant,
     /// Clipboard state after the paste; anything newer must not be overwritten.
-    sequence: u32,
+    state: u32,
 }
 
 impl Pending {
     /// Whether the pasted entry still is on the clipboard.
     fn is_there(&self) -> bool {
-        self.sequence == unsafe { GetClipboardSequenceNumber() }
+        self.state == clipboard::state()
     }
 }
 
@@ -170,7 +169,7 @@ struct Worker {
     window: HWND,
     round: Round,
     pending: Option<Pending>,
-    /// The same number as in the [`Listener`].
+    /// The same as in the [`Listener`].
     taken: Arc<AtomicU32>,
 }
 
@@ -263,37 +262,26 @@ impl Worker {
         Ok(None)
     }
 
-    /// Gives the listener time to take what was copied a moment ago, before a paste replaces it.
-    fn wait_for_listener(&self) {
-        for _ in 0..5 {
-            let sequence = unsafe { GetClipboardSequenceNumber() };
-            if sequence == self.taken.load(Ordering::Acquire) || clipboard::is_ours() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
     fn paste_next(&mut self) -> Result<()> {
         let Some((content, progress)) = self.next_content()? else {
             return Ok(());
         };
-        self.wait_for_listener();
-        // Something newer may be there that is not recorded.
-        let original = match self.pending.take().filter(Pending::is_there) {
-            Some(pending) => pending.content,
-            None => clipboard::read()?,
-        };
-        clipboard::write(self.window, &content)?;
+        // If the last paste still is there, what it replaced has to return. Otherwise something
+        // newer does, which the listener has to take first.
+        let known = self.pending.as_ref().map(|pending| pending.state);
+        let is_taken = |state| state == self.taken.load(Ordering::Acquire);
+        let newer = clipboard::exchange(self.window, &content, known, is_taken)?;
+        let pending = self.pending.take().map(|pending| pending.content);
+        let original = newer.or(pending).unwrap_or_default();
         if !win::accepts_input_from_us(unsafe { GetForegroundWindow() }) {
             // The user pastes by hand, so the entry has to stay on the clipboard.
             self.hint(Hint::PasteManually);
             return Ok(());
         }
-        self.pending = Some(Pending {
+        self.pending = clipboard::state_if_ours().map(|state| Pending {
             content: original,
             due: Instant::now() + RESTORE_DELAY,
-            sequence: unsafe { GetClipboardSequenceNumber() },
+            state,
         });
         paste::send_paste();
         self.hint(progress);
@@ -301,10 +289,8 @@ impl Worker {
     }
 
     fn restore(&mut self) {
-        if let Some(pending) = self.pending.take()
-            && pending.is_there()
-        {
-            let _ = clipboard::write(self.window, &pending.content);
+        if let Some(pending) = self.pending.take().filter(Pending::is_there) {
+            let _ = clipboard::write_over(self.window, &pending.content, pending.state);
         }
     }
 
@@ -477,11 +463,31 @@ mod tests {
             worker.pending = Some(Pending {
                 content: text("last"),
                 due: Instant::now(),
-                sequence: unsafe { GetClipboardSequenceNumber() },
+                state: clipboard::state(),
             });
             worker.record(waiting).unwrap();
             worker.restore();
             assert_eq!(clipboard::read().unwrap().text.as_deref(), Some("last"));
+        });
+    }
+
+    #[test]
+    fn a_paste_leaves_the_listener_time_to_take_a_copy() {
+        with_private_clipboard(|window| {
+            let mut listener = listener();
+            copy("last");
+            let asked = std::cell::Cell::new(0);
+            let is_taken = |state| {
+                asked.set(asked.get() + 1);
+                assert_eq!(state, clipboard::state());
+                asked.get() == 3
+            };
+            let before = clipboard::exchange(window, &text("pasted"), None, is_taken).unwrap();
+            assert_eq!((before, asked.get()), (Some(text("last")), 3));
+            // Once Xuan has written something, there is nothing to take.
+            assert!(listener.take(None, now_ms()).is_none());
+            let never = |_| -> bool { unreachable!() };
+            clipboard::exchange(window, &text("next"), None, never).unwrap();
         });
     }
 
@@ -494,7 +500,7 @@ mod tests {
                 worker.pending = Some(Pending {
                     content: text("last"),
                     due: Instant::now(),
-                    sequence: unsafe { GetClipboardSequenceNumber() },
+                    state: clipboard::state(),
                 });
                 newer.map(copy);
                 worker.restore();

@@ -180,16 +180,16 @@ pub fn read() -> Result<Content> {
     Ok(contents(&OpenedClipboard::new(None)?))
 }
 
-/// What another program has copied, with the number of this state of the clipboard. `None` for
-/// what Xuan wrote, perhaps while this waited for the clipboard.
+/// What another program has copied, with the state of the clipboard. `None` for what Xuan wrote,
+/// perhaps while this waited for the clipboard.
 pub fn read_copy() -> Result<Option<(Content, u32)>> {
     let clipboard = OpenedClipboard::new(None)?;
     if is_ours() {
         return Ok(None);
     }
     let content = contents(&clipboard);
-    // Some programs provide a format only when it is read, which changes the number.
-    Ok(Some((content, unsafe { GetClipboardSequenceNumber() })))
+    // Some programs provide a format only when it is read, which changes the state.
+    Ok(Some((content, state())))
 }
 
 fn contents(clipboard: &OpenedClipboard) -> Content {
@@ -258,16 +258,71 @@ fn until_zero(mut data: Vec<u8>) -> Vec<u8> {
     data
 }
 
+/// Changes whenever something is copied. After writing, it is only final when the clipboard was
+/// closed, because Windows then adds formats of its own.
+pub fn state() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// The state, if what Xuan wrote still is there.
+pub fn state_if_ours() -> Option<u32> {
+    // In this order, the state of a copy that comes now is never taken for ours.
+    let state = state();
+    is_ours().then_some(state)
+}
+
 /// Replaces the clipboard content. `owner` must be a window of this process.
 pub fn write(owner: HWND, content: &Content) -> Result<()> {
-    let formats = formats();
-    // Decode before taking the clipboard, so other programs never wait for it.
-    let dib = match (&content.dib, &content.png) {
-        (Some(dib), _) => Some(dib.clone()),
-        (None, Some(png)) => Some(image::dib_from_pixels(&image::decode(png)?)),
-        (None, None) => None,
-    };
+    let dib = bitmap(content)?;
+    fill(&OpenedClipboard::new(Some(owner))?, content, dib)
+}
+
+/// Writes `content` only if the clipboard still is in this state.
+pub fn write_over(owner: HWND, content: &Content, expected: u32) -> Result<()> {
+    let dib = bitmap(content)?;
     let clipboard = OpenedClipboard::new(Some(owner))?;
+    if state() == expected {
+        fill(&clipboard, content, dib)?;
+    }
+    Ok(())
+}
+
+/// Writes `content` and returns what was there before. Nothing can be copied in between. In the
+/// state `known`, what was there is known and not returned. A copy that was not `seen` yet stays
+/// there for a moment.
+pub fn exchange(
+    owner: HWND,
+    content: &Content,
+    known: Option<u32>,
+    seen: impl Fn(u32) -> bool,
+) -> Result<Option<Content>> {
+    let dib = bitmap(content)?;
+    let mut clipboard = OpenedClipboard::new(Some(owner))?;
+    for _ in 0..5 {
+        if is_ours() || seen(state()) {
+            break;
+        }
+        drop(clipboard);
+        std::thread::sleep(Duration::from_millis(20));
+        clipboard = OpenedClipboard::new(Some(owner))?;
+    }
+    let before = (known != Some(state())).then(|| contents(&clipboard));
+    fill(&clipboard, content, dib)?;
+    Ok(before)
+}
+
+/// The bitmap that belongs to a picture. Decoding takes a while, so this comes before the
+/// clipboard is opened, which keeps other programs from using it.
+fn bitmap(content: &Content) -> Result<Option<Cow<'_, [u8]>>> {
+    Ok(match (&content.dib, &content.png) {
+        (Some(dib), _) => Some(dib.into()),
+        (None, Some(png)) => Some(image::dib_from_pixels(&image::decode(png)?).into()),
+        (None, None) => None,
+    })
+}
+
+fn fill(clipboard: &OpenedClipboard, content: &Content, dib: Option<Cow<[u8]>>) -> Result<()> {
+    let formats = formats();
     unsafe { EmptyClipboard()? };
     clipboard.set(formats.marker, &[1])?;
     if !content.files.is_empty() {
@@ -329,14 +384,19 @@ impl Content {
         let Some(file) = self.picture_file() else {
             return;
         };
-        if self.png.is_none() && self.dib.is_none() {
-            if let Ok((file, stamp)) = read_picture(file, limit) {
-                (self.original, self.stamp) = (Some(file), Some(stamp));
-            }
-        } else {
+        if self.png.is_some() || self.dib.is_some() {
             let finished = (!is_in_cloud(file)).then(|| finished(file)).flatten();
-            self.stamp = finished.or_else(|| Stamp::of(file));
+            let is_near = finished.is_some() && !is_on_network(file);
+            if !(is_near && image::has_more_frames(file)) {
+                self.stamp = finished.or_else(|| Stamp::of(file));
+                return;
+            }
         }
+        if let Ok((file, stamp)) = read_picture(file, limit) {
+            (self.original, self.stamp) = (Some(file), Some(stamp));
+        }
+        // What a program provides with an animation is only a part of it.
+        (self.png, self.dib) = (None, None);
     }
 
     /// Prepares the content for the history. `None` if there is nothing worth recording.
@@ -494,7 +554,21 @@ fn picture_entry(png: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> Result<Option<Ne
 }
 
 fn original_entry(file: Vec<u8>) -> Result<NewEntry> {
-    entry_of_pixels(image::decode(&file)?, (Format::Original, file))
+    let pixels = image::decode(&file)?;
+    // Animations may begin with the same picture and still be different.
+    let has_more = image::has_more_frames(&file) || image::is_animated_png(&file);
+    let whole = has_more.then(|| identity("animation", file.clone()));
+    let mut entry = entry_of_pixels(pixels, (Format::Original, file))?;
+    if let Some(whole) = whole {
+        entry.identity = whole;
+    }
+    Ok(entry)
+}
+
+/// A picture that was made in the panel, for the history.
+pub fn picture_from_pixels(pixels: Pixels) -> Result<NewEntry> {
+    let png = image::encode_png(&pixels)?;
+    entry_of_pixels(pixels, (Format::Png, png))
 }
 
 fn entry_of_pixels(pixels: Pixels, file: (Format, Vec<u8>)) -> Result<NewEntry> {
@@ -611,6 +685,7 @@ fn is_link(text: &str) -> bool {
 pub mod tests {
     use super::*;
     use crate::win::{initialize_com, test_dir, with_private_clipboard};
+    use windows::Win32::Graphics::Imaging::GUID_ContainerFormatGif;
 
     const LIMIT: Limit = Limit {
         count: 500,
@@ -879,6 +954,81 @@ pub mod tests {
         assert_eq!(pictures.preview.lines().last(), Some("C:\\19.png"));
         assert_eq!(mixed.preview.lines().last(), Some("C:\\24.pdf"));
         assert_eq!(mixed.preview.lines().count(), LISTED_FILES);
+    }
+
+    /// Two pictures that follow each other.
+    fn animation(shades: [u8; 2]) -> Vec<u8> {
+        let frames = shades.map(|shade| Pixels {
+            width: 2,
+            height: 2,
+            data: [shade, shade, shade, 255].repeat(4),
+        });
+        image::tests::encode(&GUID_ContainerFormatGif, &frames, None)
+    }
+
+    #[test]
+    fn animations_that_begin_alike_stay_apart() {
+        initialize_com();
+        let directory = test_dir("clipboard-animations");
+        let mut store = Store::open(&directory).unwrap();
+        let mut copy = |name: &str, file: &[u8], png: Option<Vec<u8>>| {
+            let path = directory.join(name);
+            std::fs::write(&path, file).unwrap();
+            let mut content = Content {
+                files: vec![path],
+                png,
+                ..Default::default()
+            };
+            content.read_picture_file(LIMIT);
+            let entry = content.into_entry().unwrap().unwrap();
+            store.add(&entry, None, 1, LIMIT).unwrap().unwrap()
+        };
+        let (first, second) = (animation([0, 255]), animation([0, 0]));
+        let id = copy("a.gif", &first, None);
+        assert_ne!(copy("b.gif", &second, None), id);
+        assert_eq!(copy("c.gif", &first, None), id);
+        // Nor does the picture count that a program provides as well.
+        let pixels = image::decode(&first).unwrap();
+        let png = image::encode_png(&pixels).unwrap();
+        assert_eq!(copy("d.gif", &first, Some(png.clone())), id);
+        assert_ne!(copy("e.png", &png, None), id);
+    }
+
+    #[test]
+    fn a_picture_made_here_is_the_same_as_a_copied_one() {
+        initialize_com();
+        let pixels = Pixels {
+            width: 3,
+            height: 2,
+            data: (0..24).map(|part| part * 10).collect(),
+        };
+        let png = image::encode_png(&pixels).unwrap();
+        let copied = picture_entry(Some(png), None).unwrap().unwrap();
+        let made = picture_from_pixels(pixels).unwrap();
+        assert_eq!(made.identity, copied.identity);
+        assert_eq!(made.payloads, copied.payloads);
+    }
+
+    #[test]
+    fn what_was_there_is_exchanged_in_one_go() {
+        with_private_clipboard(|window| {
+            let text = |text: &str| Content {
+                text: Some(text.to_owned()),
+                ..Default::default()
+            };
+            write(window, &text("first")).unwrap();
+            let before = exchange(window, &text("second"), None, |_| true).unwrap();
+            assert_eq!(before, Some(text("first")));
+            let known = state_if_ours();
+            assert!(known.is_some());
+            let before = exchange(window, &text("third"), known, |_| true).unwrap();
+            assert!(before.is_none());
+            let pasted = state_if_ours().unwrap();
+            write_over(window, &text("late"), pasted - 1).unwrap();
+            assert_eq!(read().unwrap(), text("third"));
+            write_over(window, &text("back"), pasted).unwrap();
+            assert_eq!(read().unwrap(), text("back"));
+        });
     }
 
     #[test]

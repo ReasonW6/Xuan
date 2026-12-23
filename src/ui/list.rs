@@ -660,9 +660,13 @@ impl App {
             };
             if let Some(original) = original {
                 let ticket = self.ticket();
-                let (size, area) = (framing.size, framing.area);
-                self.loader
-                    .request(Request::Picture(ticket, original, size, area));
+                self.loader.request(Request::Picture {
+                    ticket,
+                    original,
+                    expected: (entry.width, entry.height),
+                    size: framing.size,
+                    area: framing.area,
+                });
                 awaits = Some(ticket);
             }
         }

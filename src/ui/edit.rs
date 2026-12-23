@@ -24,8 +24,8 @@ use super::widgets::Button;
 use super::{Event, KeyPress};
 use crate::clipboard::Content;
 use crate::image::{self, Pixels};
-use crate::store::{Entry, Format, Kind};
-use crate::win::now_ms;
+use crate::store::{Entry, Format, Kind, NewEntry};
+use crate::win::{Result, now_ms};
 
 const RADIUS: f32 = 12.0;
 const PADDING: f32 = 18.0;
@@ -86,6 +86,13 @@ impl Opening {
     }
 }
 
+/// A changed picture that is being prepared for the history.
+struct Saving {
+    ticket: u64,
+    /// The user wants to close the panel after that.
+    closes: bool,
+}
+
 pub struct Editor {
     pub entry: i64,
     /// The page to return to.
@@ -95,6 +102,8 @@ pub struct Editor {
     body: Body,
     /// The panel grew for the picture.
     pub growth: Option<Growth>,
+    /// Nothing can be changed as long as this is set.
+    saving: Option<Saving>,
 }
 
 enum Body {
@@ -640,6 +649,7 @@ impl App {
             height: 0.0,
             body,
             growth: None,
+            saving: None,
         });
         self.view = View::Edit;
         self.set_focus(self.page_focus());
@@ -653,9 +663,16 @@ impl App {
         self.view == View::Edit && self.editor.as_ref().is_some_and(Editor::is_changed)
     }
 
+    fn saving(&mut self) -> Option<&mut Saving> {
+        self.editor.as_mut()?.saving.as_mut()
+    }
+
     /// Goes back, or closes the panel. Changes are not thrown away without asking.
     pub fn leave_editor(&mut self, close: bool) {
-        if self.editor_is_changed() {
+        if let Some(saving) = self.saving() {
+            // The page is left as soon as that is done.
+            saving.closes |= close;
+        } else if self.editor_is_changed() {
             let kind = DialogKind::DiscardChanges(close);
             let message = "刚才的修改还没有保存。";
             let dialog = Dialog::confirm(kind, "放弃修改？", message, "放弃");
@@ -689,28 +706,54 @@ impl App {
     }
 
     fn save_changes(&mut self) {
+        if self.saving().is_some() {
+            return;
+        }
         if !self.editor_is_changed() {
             return self.discard_changes(false);
         }
+        let ticket = self.ticket();
         let Some(editor) = &mut self.editor else {
             return;
         };
-        let id = editor.entry;
-        let content = match &mut editor.body {
-            Body::Text(body) => Ok(Content {
-                text: Some(body.stored(body.field.text())),
-                ..Default::default()
-            }),
+        match &mut editor.body {
+            Body::Text(body) => {
+                let content = Content {
+                    text: Some(body.stored(body.field.text())),
+                    ..Default::default()
+                };
+                let entry = content.into_entry();
+                let entry = entry.and_then(|entry| Ok(entry.ok_or("内容不能为空")?));
+                self.store_changes(entry, false);
+            }
             Body::Picture(body) => {
                 body.apply_crop();
-                image::encode_png(body.sketch.pixels()).map(|png| Content {
-                    png: Some(png),
-                    ..Default::default()
-                })
+                body.gesture = None;
+                // Preparing a large picture takes seconds. The page stays until that is done.
+                editor.saving = Some(Saving {
+                    ticket,
+                    closes: false,
+                });
+                let pixels = body.sketch.pixels().clone();
+                self.loader.request(Request::Save(ticket, pixels));
             }
+        }
+    }
+
+    /// The changed picture is ready for the history.
+    pub fn picture_saved(&mut self, ticket: u64, entry: Result<NewEntry>) {
+        let editor = self.editor.as_mut();
+        let saving = editor.and_then(|editor| editor.saving.take_if(|it| it.ticket == ticket));
+        if let Some(saving) = saving {
+            self.store_changes(entry, saving.closes);
+        }
+    }
+
+    fn store_changes(&mut self, entry: Result<NewEntry>, closes: bool) {
+        let Some(id) = self.editor.as_ref().map(|editor| editor.entry) else {
+            return;
         };
-        let result = content.and_then(|content| {
-            let entry = content.into_entry()?.ok_or("内容不能为空")?;
+        let result = entry.and_then(|entry| {
             let limit = self.settings.limit();
             // Cleaned up meanwhile, it comes back as a new entry.
             if !self.store.replace(id, &entry, limit)? {
@@ -721,7 +764,7 @@ impl App {
         });
         match result {
             Ok(()) => {
-                self.discard_changes(false);
+                self.discard_changes(closes);
                 self.notify("已保存");
             }
             Err(error) => self.notify(error.to_string()),
@@ -731,6 +774,9 @@ impl App {
     pub fn edit_command(&mut self, command: Command) {
         if command == Command::Save {
             return self.save_changes();
+        }
+        if self.saving().is_some() {
+            return;
         }
         let Some(editor) = &mut self.editor else {
             return;
@@ -767,6 +813,9 @@ impl App {
             control,
             ..
         } = press;
+        if self.saving().is_some() {
+            return true;
+        }
         match key {
             VK_S if control => {
                 if !repeated {
@@ -810,6 +859,9 @@ impl App {
     }
 
     pub fn begin_gesture(&mut self, x: f32, y: f32) {
+        if self.saving().is_some() {
+            return;
+        }
         if let Some(Body::Picture(body)) = self.editor.as_mut().map(|editor| &mut editor.body) {
             body.begin((x, y));
         }
@@ -1122,8 +1174,13 @@ impl App {
             80.0,
             38.0,
         );
+        let (label, kind) = if editor.saving.is_some() {
+            ("正在保存", Button::Plain)
+        } else {
+            ("保存", Button::Primary)
+        };
         let action = Action::Editor(Command::Save);
-        self.draw_button(canvas, save, "保存", Button::Primary, action);
+        self.draw_button(canvas, save, label, kind, action);
         match &editor.body {
             Body::Text(body) => {
                 let note = if body.is_rich {

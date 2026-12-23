@@ -19,7 +19,8 @@ use windows::core::HSTRING;
 
 use super::LOADED;
 use crate::clipboard::{
-    Content, Refusal, exists, is_in_cloud, is_on_network, is_too_large, read_picture,
+    Content, Refusal, exists, is_in_cloud, is_on_network, is_too_large, picture_from_pixels,
+    read_picture,
 };
 use crate::image::{self, Pixels};
 use crate::store::{Kind, Limit, NewEntry};
@@ -51,8 +52,16 @@ pub enum Request {
     SourceIcon(i64, PathBuf),
     /// Icon or thumbnail of a file.
     FileIcon(PathBuf),
-    /// Part of a picture for the list: the size to scale it to and the area to keep.
-    Picture(u64, Original, (u32, u32), (u32, u32, u32, u32)),
+    /// Part of a picture for the list.
+    Picture {
+        ticket: u64,
+        original: Original,
+        /// The size that the picture is thought to have.
+        expected: (u32, u32),
+        /// The size to scale it to if that is right, and the area to keep.
+        size: (u32, u32),
+        area: (u32, u32, u32, u32),
+    },
     /// The picture file that an entry consists of, which is not in the history yet.
     PictureFile(i64, PathBuf, Limit),
     /// A picture file for the preview.
@@ -66,6 +75,8 @@ pub enum Request {
     },
     /// A whole picture, to change it.
     Open(u64, Original),
+    /// A picture that was changed, to put it into the history.
+    Save(u64, Pixels),
     /// Which files of an entry no longer exist.
     MissingFiles(i64, Vec<PathBuf>),
     /// Anything else that takes long; the result is passed on.
@@ -161,6 +172,7 @@ pub enum Loaded {
     PictureFile(i64, PictureFile),
     View(u64, Option<View>),
     Open(u64, std::result::Result<Pixels, &'static str>),
+    Saved(u64, Result<NewEntry>),
     MissingFiles(i64, bool),
     Task(Done),
 }
@@ -171,8 +183,9 @@ enum Lane {
     Quick,
     /// Whole pictures. They need a lot of memory, so there is only one at a time.
     Large,
-    /// A drive that is gone can take minutes to say so, and nothing else may wait for that.
-    Network,
+    /// Nothing waits here. A drive that is gone can take minutes to say so, which must not hold up
+    /// anything else, and nothing may hold up what the user saves.
+    Separate,
 }
 
 impl Request {
@@ -184,10 +197,14 @@ impl Request {
             _ => &[],
         };
         match self {
-            _ if files.iter().any(|file| is_on_network(file)) => Lane::Network,
-            Self::View { .. } | Self::Open(..) | Self::Picture(_, Original::File(_), ..) => {
-                Lane::Large
-            }
+            _ if files.iter().any(|file| is_on_network(file)) => Lane::Separate,
+            Self::Save(..) => Lane::Separate,
+            Self::View { .. }
+            | Self::Open(..)
+            | Self::Picture {
+                original: Original::File(_),
+                ..
+            } => Lane::Large,
             _ => Lane::Quick,
         }
     }
@@ -206,13 +223,24 @@ impl Request {
                 let icon = shell_image(&path, size, SIIGBF_RESIZETOFIT);
                 Loaded::FileIcon(path, icon.ok().map(|(pixels, _)| pixels))
             }
-            Self::Picture(ticket, original, size, area) => {
-                // The list is no reason to load a whole file from somewhere else.
-                let is_far = matches!(
-                    &original,
-                    Original::File(path) if is_on_network(path) || is_in_cloud(path)
-                );
-                let picture = (!is_far).then(|| image::resize(&original, size, area).ok());
+            Self::Picture {
+                ticket,
+                original,
+                expected,
+                size,
+                area,
+            } => {
+                let fits = match &original {
+                    Original::Data(_) => true,
+                    // The list is no reason to load a whole file from somewhere else, and one that
+                    // was changed since does not belong to the entry any more.
+                    Original::File(path) => {
+                        !is_on_network(path)
+                            && !is_in_cloud(path)
+                            && image::size_of(&original).is_ok_and(|size| size == expected)
+                    }
+                };
+                let picture = fits.then(|| image::resize(&original, size, area).ok());
                 Loaded::Picture(ticket, picture.flatten())
             }
             Self::PictureFile(id, path, limit) => {
@@ -225,6 +253,7 @@ impl Request {
                 size,
             } => Loaded::View(ticket, View::read(&path, expected, size).ok()),
             Self::Open(ticket, original) => Loaded::Open(ticket, open(&original)),
+            Self::Save(ticket, pixels) => Loaded::Saved(ticket, picture_from_pixels(pixels)),
             Self::MissingFiles(id, files) => {
                 Loaded::MissingFiles(id, !files.iter().all(|file| exists(file)))
             }
@@ -283,7 +312,7 @@ impl Loader {
                 let _ = match request.lane() {
                     Lane::Quick => quick.send(request),
                     Lane::Large => large.send(request),
-                    Lane::Network => {
+                    Lane::Separate => {
                         clerk.clone().work([request]);
                         Ok(())
                     }
@@ -324,16 +353,22 @@ mod tests {
     use crate::win::test_dir;
 
     #[test]
-    fn nothing_waits_for_the_network() {
+    fn nothing_waits_for_the_network_or_holds_up_saving() {
         let share = || PathBuf::from("\\\\server\\share\\a.png");
         let local = || PathBuf::from("C:\\a.png");
         let open = |path| Request::Open(1, Original::File(path));
-        assert_eq!(open(share()).lane(), Lane::Network);
+        assert_eq!(open(share()).lane(), Lane::Separate);
         assert_eq!(open(local()).lane(), Lane::Large);
         assert_eq!(Request::Open(1, Original::Data(vec![])).lane(), Lane::Large);
         let missing = |files| Request::MissingFiles(1, files).lane();
-        assert_eq!(missing(vec![local(), share()]), Lane::Network);
+        assert_eq!(missing(vec![local(), share()]), Lane::Separate);
         assert_eq!(missing(vec![local()]), Lane::Quick);
+        let pixels = Pixels {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+        };
+        assert_eq!(Request::Save(1, pixels).lane(), Lane::Separate);
     }
 
     #[test]
@@ -351,5 +386,17 @@ mod tests {
         assert_eq!((view.size, pixels.width, pixels.height), ((4, 2), 2, 1));
         let view = View::read(&file, (40, 40), (20, 20)).unwrap();
         assert!(view.size == (4, 2) && view.pixels.is_none() && view.length > 0);
+        // The list keeps the small version that it has.
+        let picture = |expected| {
+            let request = Request::Picture {
+                ticket: 1,
+                original: Original::File(file.clone()),
+                expected,
+                size: (2, 1),
+                area: (0, 0, 2, 1),
+            };
+            matches!(request.perform(), Loaded::Picture(1, Some(_)))
+        };
+        assert!(picture((4, 2)) && !picture((40, 40)));
     }
 }

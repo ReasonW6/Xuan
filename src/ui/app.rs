@@ -1513,6 +1513,7 @@ impl App {
                     }
                 }
                 Loaded::Open(ticket, picture) => self.picture_opened(ticket, picture),
+                Loaded::Saved(ticket, picture) => self.picture_saved(ticket, picture),
                 Loaded::MissingFiles(id, missing) => {
                     self.missing.insert(id, missing);
                 }
