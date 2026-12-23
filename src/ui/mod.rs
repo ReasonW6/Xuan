@@ -2,11 +2,14 @@
 
 mod app;
 mod canvas;
+mod desktop;
 mod edit;
 mod field;
 mod frame;
+mod glass;
 mod html;
 mod icons;
+mod liquid;
 mod list;
 mod loader;
 mod look;
@@ -26,7 +29,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    ValidateRect,
+    MonitorFromRect, ValidateRect,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -45,8 +48,10 @@ use crate::system::{PANEL_CLASS, REFRESH};
 use crate::win::{Lock, Result, initialize_com};
 use crate::{paste, recorder};
 use app::App;
-use canvas::Canvas;
+use canvas::{Canvas, Pane, rect};
+use desktop::Screen;
 use frame::MINIMUM;
+use glass::Pipeline;
 
 /// Posted by the loader when something it was asked for is ready.
 pub const LOADED: u32 = WM_APP + 2;
@@ -85,6 +90,8 @@ pub enum Event {
     Committed(String),
     /// The panel lost the focus.
     Deactivated,
+    /// What is below the panel may have changed.
+    Uncovered,
     /// The history or the pause changed in the background process.
     Refresh,
     Loaded,
@@ -126,6 +133,9 @@ pub fn run(arguments: Arguments) -> Result<()> {
         PanelSize::default()
     };
     let (area, scale) = placement(&arguments, size, centered);
+    // Before the panel covers it.
+    let screen = (settings.material == Material::Glass)
+        .then(|| std::thread::spawn(move || Screen::capture_below(area, screen_around(area), &[])));
     SCALE.set(scale);
     let window = create_window(area)?;
     apply_material(window, &settings, theme::Theme::new(&settings).dark);
@@ -133,9 +143,22 @@ pub fn run(arguments: Arguments) -> Result<()> {
         (area.right - area.left) as u32,
         (area.bottom - area.top) as u32,
     );
+    // If this fails, the first frame tries it again.
+    let glass = screen.and_then(|screen| {
+        let screen = screen.join().ok()?.ok()?;
+        let whole = rect(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);
+        let lens = theme::Theme::new(&settings).panel(whole, settings.glass_tint);
+        let pipeline = Pipeline::new(&device).ok()?;
+        let pane = Pane::new(pipeline, &screen.below(area), &lens, size, scale);
+        Some((screen, pane.ok()?))
+    });
     let mut canvas = Canvas::new(device, window, size, scale)?;
     arguments.trace("canvas ready");
     let mut app = App::new(arguments, window, size, scale, store, settings)?;
+    if let Some((screen, pane)) = glass {
+        canvas.set_pane(pane)?;
+        app.begin_on(screen);
+    }
     app.draw(&mut canvas)?;
     app.arguments.trace("first frame drawn");
 
@@ -149,8 +172,9 @@ pub fn run(arguments: Arguments) -> Result<()> {
         app.arguments.trace("accepts input");
         SetTimer(Some(window), TIMER_CARET, CARET_BLINK, None);
         // Activation messages from showing the window say nothing about the user.
-        EVENTS
-            .with_borrow_mut(|events| events.retain(|event| !matches!(event, Event::Deactivated)));
+        EVENTS.with_borrow_mut(|events| {
+            events.retain(|event| !matches!(event, Event::Deactivated | Event::Uncovered))
+        });
 
         let mut message = MSG::default();
         loop {
@@ -249,15 +273,35 @@ pub fn apply_material(window: HWND, settings: &Settings, dark: bool) {
         Material::Mica => DWMSBT_MAINWINDOW,
         Material::MicaAlt => DWMSBT_TABBEDWINDOW,
         Material::Acrylic => DWMSBT_TRANSIENTWINDOW,
+        Material::Glass => DWMSBT_NONE,
     };
-    let corner = DWMWCP_ROUND;
+    // Glass has its own corners and its own shadow, for which it must not have a frame.
+    let is_glass = settings.material == Material::Glass;
+    let corner = if is_glass {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
+    let width = if is_glass { 0 } else { -1 };
     let margins = MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
+        cxLeftWidth: width,
+        cxRightWidth: width,
+        cyTopHeight: width,
+        cyBottomHeight: width,
     };
     unsafe {
+        let frame = (WS_CAPTION | WS_THICKFRAME).0 as isize;
+        let before = GetWindowLongPtrW(window, GWL_STYLE);
+        let style = if is_glass {
+            before & !frame
+        } else {
+            before | frame
+        };
+        if style != before {
+            SetWindowLongPtrW(window, GWL_STYLE, style);
+            let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(window, None, 0, 0, 0, 0, flags);
+        }
         let set = |attribute, value: *const i32| {
             let _ = DwmSetWindowAttribute(window, attribute, value.cast(), 4);
         };
@@ -314,6 +358,19 @@ fn work_area(monitor: HMONITOR) -> RECT {
         let _ = GetMonitorInfoW(monitor, &mut info);
     }
     info.rcWork
+}
+
+/// All of the screen that a window is on, or most of it.
+fn screen_around(area: RECT) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcMonitor
 }
 
 /// Below the anchor if there is room, otherwise above or beside it, and always inside the work area.
@@ -436,6 +493,10 @@ extern "system" fn window_proc(
                 LRESULT(1)
             }
             WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => push(Event::Deactivated),
+            WM_ACTIVATE | WM_DISPLAYCHANGE => {
+                push(Event::Uncovered);
+                DefWindowProcW(window, message, wparam, lparam)
+            }
             WM_MOUSEMOVE => {
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,

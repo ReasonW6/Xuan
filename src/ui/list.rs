@@ -11,6 +11,7 @@ use super::canvas::{Align, Bitmap, Canvas, Color, Edge, Rect, Style, rect};
 use super::canvas::{BOTTOM_FADE, MESSAGE_FADE, TOP_FADE};
 use super::edit::can_change;
 use super::icons::Icon;
+use super::liquid::{Rest, Slide, smooth};
 use super::loader::{Original, Request};
 use super::look::{
     Look, code_excerpt, code_shows, excerpt, find_terms, fold, found_word, has_files,
@@ -26,13 +27,10 @@ use crate::win::now_ms;
 const PADDING: f32 = 8.0;
 pub const SIDE: f32 = 14.0;
 const LEFT: f32 = MARGIN + SIDE;
-/// As round as the panel itself.
-pub const RADIUS: f32 = 8.0;
 /// How round tiles are.
 const INNER: f32 = 7.0;
 /// Pictures almost reach the edge of the slip, and their corners follow its corners.
 const INSET: f32 = 5.0;
-pub const CORNER: f32 = 4.0;
 /// Space between entries.
 const GAP: f32 = 6.0;
 /// Height of the line above entries that were only found because of their source.
@@ -650,12 +648,12 @@ impl App {
         for (index, entry, area) in &visible {
             let over = under_mouse == Some(*index);
             let hover = self.motion.toggle(("over", entry.id), over, FAST);
-            canvas.fill(*area, RADIUS, theme.sheet.mix(theme.sheet_hover, hover));
+            canvas.fill(*area, theme.slip, theme.sheet.mix(theme.sheet_hover, hover));
             let line = theme.edge.mix(theme.outline.fade(2.0), hover);
-            canvas.stroke(*area, RADIUS, line, 1.0);
+            canvas.stroke(*area, theme.slip, line, 1.0);
         }
         // One surface for all entries, which glides to the selected one.
-        if let Some(row) = self.rows.get(self.selected) {
+        if let Some(row) = self.rows.get(self.selected).filter(|_| !theme.glass) {
             let (top, height) = (row.top, row.bottom - row.top);
             let top = self
                 .motion
@@ -664,8 +662,13 @@ impl App {
                 .motion
                 .follow(("selection height", self.arrangement), height, SMOOTH);
             let surface = slip(self, canvas, top + 10.0 * (1.0 - settled), height);
-            canvas.fill(surface, RADIUS, theme.chosen);
-            canvas.stroke(surface, RADIUS, theme.ring, canvas.crisp(1.4));
+            canvas.fill(surface, theme.slip, theme.chosen);
+            canvas.stroke(surface, theme.slip, theme.ring, canvas.crisp(1.4));
+        }
+        // Glass lies below the entry that it rests on, and above those that it passes.
+        let slide = self.slide_selection(canvas, list.y - scroll + 10.0 * (1.0 - settled));
+        if let Some(slide) = &slide {
+            self.draw_selection(canvas, slide, false);
         }
         for (index, entry, area) in visible {
             let number = numbers
@@ -681,6 +684,42 @@ impl App {
             let has_buttons = index == under_mouse.unwrap_or(self.selected);
             let number = number.map(|number| (number, index == self.selected));
             self.draw_entry(canvas, &entry, area, has_buttons, number);
+        }
+        if let Some(slide) = &slide {
+            self.draw_selection(canvas, slide, true);
+        }
+        canvas.opacity = opacity;
+    }
+
+    /// The glass on the chosen entry. `top` is where the list begins.
+    fn slide_selection(&mut self, canvas: &Canvas, top: f32) -> Option<Slide> {
+        let row = self.rows.get(self.selected).filter(|_| self.theme.glass)?;
+        // Its place is within the list, so that scrolling does not move it.
+        let width = self.frame.width - 2.0 * MARGIN;
+        let area = rect(MARGIN, row.top, width, row.bottom - row.top);
+        let name = ("selection", self.arrangement);
+        let mut slide = self.slide(canvas, name, area, false, false);
+        slide.area = canvas.snap(slide.area.offset(0.0, top));
+        Some(slide)
+    }
+
+    fn draw_selection(&mut self, canvas: &mut Canvas, slide: &Slide, above: bool) {
+        let rest = Rest {
+            color: self.theme.chosen,
+            strength: 0.8,
+        };
+        let opacity = canvas.opacity;
+        if above {
+            canvas.opacity *= smooth(0.0, 0.6, slide.press);
+            if canvas.opacity > 0.0 {
+                self.draw_slide(canvas, slide, rest);
+            }
+        } else {
+            // There is nothing below it to see through it yet.
+            canvas.opacity *= 1.0 - smooth(0.6, 1.0, slide.press);
+            if canvas.opacity > 0.0 {
+                self.draw_resting(canvas, slide, rest);
+            }
         }
         canvas.opacity = opacity;
     }
@@ -883,7 +922,11 @@ impl App {
     fn draw_picture(&mut self, canvas: &mut Canvas, entry: &Entry, frame: Rect, active: f32) {
         let theme = self.theme;
         let framing = Framing::new(entry, self.picture_width(), self.scale);
-        let corner = if framing.is_tile { INNER } else { CORNER };
+        let corner = if framing.is_tile {
+            INNER
+        } else {
+            self.theme.inner
+        };
         canvas.fill(frame, corner, theme.well);
         if entry.width == 0 {
             canvas.icon(Icon::Image, 24.0, frame, theme.icon);
@@ -938,12 +981,12 @@ impl App {
         for (index, file) in files.iter().enumerate() {
             let x = strip.x + (width + BETWEEN_PICTURES) * index as f32;
             let cell = rect(x, strip.y, width, strip.height);
-            canvas.fill(cell, CORNER, theme.well);
+            canvas.fill(cell, theme.inner, theme.well);
             match self.file_icon(canvas, file) {
-                Some(picture) => canvas.cover(&picture, cell, CORNER),
+                Some(picture) => canvas.cover(&picture, cell, theme.inner),
                 None => canvas.icon(Icon::Image, 20.0, cell, theme.icon),
             }
-            canvas.stroke(cell, CORNER, theme.outline, 1.0);
+            canvas.stroke(cell, theme.inner, theme.outline, 1.0);
             let hidden = entry.length - files.len();
             if hidden > 0 && index + 1 == files.len() {
                 let corner = (cell.right() - 6.0, cell.bottom() - 6.0);
@@ -1203,7 +1246,7 @@ impl App {
                 }
                 Fact::Mark => {
                     let mark = canvas.snap(rect(x, area.y - 1.0, place.width, 18.0));
-                    canvas.fill(mark, CORNER, theme.tinted.fade(1.5));
+                    canvas.fill(mark, 4.0, theme.tinted.fade(1.5));
                     // In the dark, blue on blue is hard to read.
                     let color = if theme.dark { theme.text } else { theme.accent };
                     canvas.text(text(place.fact), Style::Caption, mark, Align::Center, color);

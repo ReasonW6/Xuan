@@ -14,7 +14,6 @@ use super::field::{Edit, Field};
 use super::frame::Growth;
 use super::html::MAX_LENGTH;
 use super::icons::Icon;
-use super::list::RADIUS;
 use super::loader::{Original, Request};
 use super::look::{is_code, is_picture};
 use super::motion::{FAST, SMOOTH};
@@ -939,8 +938,8 @@ impl App {
         let clip = self.clip;
         self.clip = clip.intersect(&sheet);
         if editor.is_text() {
-            canvas.fill(sheet, RADIUS, theme.sheet);
-            canvas.stroke(sheet, RADIUS, theme.edge, 1.0);
+            canvas.fill(sheet, theme.slip, theme.sheet);
+            canvas.stroke(sheet, theme.slip, theme.edge, 1.0);
         }
         let scroll = match &mut editor.body {
             Body::Text(body) => {
@@ -1039,8 +1038,8 @@ impl App {
     fn draw_sketch(&mut self, canvas: &mut Canvas, body: &mut PictureBody, scroll: f32) -> f32 {
         let theme = self.theme;
         let stage = self.stage();
-        canvas.fill(stage, RADIUS, theme.sheet);
-        canvas.stroke(stage, RADIUS, theme.edge, 1.0);
+        canvas.fill(stage, theme.slip, theme.sheet);
+        canvas.stroke(stage, theme.slip, theme.edge, 1.0);
         let sheet = stage.inset(AROUND);
         let size = self.picture_size(body.sketch.size(), LARGEST, sheet);
         // Scrolling counts on all of the sheet.
@@ -1083,7 +1082,7 @@ impl App {
                 draw_crop(canvas, area, body.crop.map(|value| value * factor));
                 return;
             }
-            let radius = picture_radius(size);
+            let radius = picture_radius(size, theme.inner);
             canvas.bitmap(bitmap, area, radius);
             canvas.stroke(area, radius, theme.outline, 1.0);
             let Some(Gesture::Draw(points)) = &body.gesture else {
@@ -1164,7 +1163,7 @@ impl App {
                 ("修改图片", format!("{width}×{height}"))
             }
         };
-        let x = back.right() + 1.0;
+        let x = back.right() + self.theme.beside_back();
         for (text, style, y, height, color) in [
             (title, Style::Name, -1.0, 22.0, theme.text),
             (&details, Style::Caption, 22.0, 16.0, theme.tertiary),
@@ -1265,8 +1264,8 @@ impl App {
                 if self.has_toolbar() {
                     // Everything for drawing is together, close to the picture.
                     let bar = rect((self.frame.width - TOOLBAR) / 2.0, save.y, TOOLBAR, CELL);
-                    canvas.fill(bar, RADIUS, theme.sheet);
-                    canvas.stroke(bar, RADIUS, theme.edge, 1.0);
+                    canvas.fill(bar, theme.slip, theme.sheet);
+                    canvas.stroke(bar, theme.slip, theme.edge, 1.0);
                     let inks = TOOLS + DIVIDE;
                     let line = rect(bar.x + inks - DIVIDE / 2.0, bar.y + 10.0, 1.0, CELL - 20.0);
                     canvas.fill(canvas.snap(line), 0.0, theme.outline.fade(1.5));
@@ -1276,8 +1275,8 @@ impl App {
                 } else {
                     // The colors are below the tools, each one in the column of a tool.
                     let bar = rect(MARGIN, save.y - INK_BAR, TOOLS, INK_BAR + CELL);
-                    canvas.fill(bar, RADIUS, theme.sheet);
-                    canvas.stroke(bar, RADIUS, theme.edge, 1.0);
+                    canvas.fill(bar, theme.slip, theme.sheet);
+                    canvas.stroke(bar, theme.slip, theme.edge, 1.0);
                     y = bar.y;
                     let line = rect(bar.x + 9.0, bar.y + CELL, bar.width - 18.0, 1.0);
                     canvas.fill(line, 0.0, theme.divider);

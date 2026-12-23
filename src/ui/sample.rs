@@ -16,7 +16,7 @@ pub struct Samples {
     dark: bool,
     scale: f32,
     desktop: Bitmap,
-    materials: [Bitmap; 3],
+    materials: [Bitmap; 4],
 }
 
 impl Samples {
@@ -32,6 +32,7 @@ impl Samples {
                 material(Material::Mica)?,
                 material(Material::MicaAlt)?,
                 material(Material::Acrylic)?,
+                material(Material::Glass)?,
             ],
         })
     }
@@ -52,23 +53,33 @@ pub fn draw(
     }
     let Some(samples) = samples else { return };
     canvas.cover(&samples.desktop, area, 6.0);
-    // Wider cards show more of the desktop around the same panel.
+    // Wider cards show more of the desktop around the same panel, and narrow ones cut it off at the
+    // right.
     let factor = area.height / HEIGHT;
+    let around = (area.width - WIDTH * factor) / 2.0;
     let panel = rect(
-        area.x + (area.width - WIDTH * factor) / 2.0 + PANEL.x * factor,
+        area.x + (around + PANEL.x * factor).max(PANEL.x * factor),
         area.y + PANEL.y * factor,
-        PANEL.width * factor,
+        (PANEL.width * factor).min(area.width - 2.0 * PANEL.x * factor),
         PANEL.height * factor,
     );
-    let tint = if material == Material::Acrylic {
-        settings.acrylic_tint
+    let is_glass = material == Material::Glass;
+    let round = if is_glass { 11.0 } else { 5.0 };
+    canvas.shadow(
+        panel.offset(0.0, 1.5),
+        round,
+        5.0,
+        theme.shade.max(0.18) * 1.2,
+    );
+    canvas.cover(&samples.materials[material as usize], panel, round);
+    let tint = settings.tint_of(material);
+    canvas.fill(panel, round, theme.backdrop.alpha(tint));
+    if is_glass {
+        let line = Color::hex(0xffffff).alpha(if theme.dark { 0.4 } else { 0.9 });
+        canvas.stroke(panel, round, line, 1.0);
     } else {
-        settings.mica_tint
-    };
-    canvas.shadow(panel.offset(0.0, 1.5), 5.0, 5.0, theme.shade * 1.2);
-    canvas.bitmap(&samples.materials[material as usize], panel, 5.0);
-    canvas.fill(panel, 5.0, theme.backdrop.alpha(tint));
-    canvas.stroke(panel, 5.0, theme.outline.fade(1.4), 1.0);
+        canvas.stroke(panel, round, theme.outline.fade(1.4), 1.0);
+    }
 
     let (x, width) = (panel.x + 5.0, panel.width - 10.0);
     let slip = theme.sheet;
@@ -86,7 +97,8 @@ pub fn draw(
 }
 
 /// What Windows does, in short: mica is the blurred wallpaper below a strong tint, its variant
-/// has a weaker one, and acrylic shows whatever is behind the window.
+/// has a weaker one, and acrylic shows whatever is behind the window. Glass does that as well and
+/// bends it at its edge.
 fn paint_material(material: Material, dark: bool, scale: f32) -> Pixels {
     let (blur, tint, strength) = match (material, dark) {
         (Material::Mica, false) => (14.0, 0xf3f3f3, 0.78),
@@ -95,9 +107,15 @@ fn paint_material(material: Material, dark: bool, scale: f32) -> Pixels {
         (Material::MicaAlt, true) => (14.0, 0x121418, 0.5),
         (Material::Acrylic, false) => (2.4, 0xfcfcfc, 0.2),
         (Material::Acrylic, true) => (2.4, 0x242424, 0.32),
+        (Material::Glass, false) => (1.3, 0xffffff, 0.0),
+        (Material::Glass, true) => (1.3, 0x141519, 0.1),
     };
-    let mut picture = Picture::desktop(scale, material == Material::Acrylic);
+    let shows_window = matches!(material, Material::Acrylic | Material::Glass);
+    let mut picture = Picture::desktop(scale, shows_window);
     picture.blur(blur * scale);
+    if material == Material::Glass {
+        picture.bend(PANEL);
+    }
     let tint = Color::hex(tint);
     for color in &mut picture.colors {
         *color = color.mix(tint, strength);
@@ -182,6 +200,29 @@ impl Picture {
         }
     }
 
+    /// Draws what is at the rim of `area` in towards its middle.
+    fn bend(&mut self, area: Rect) {
+        const DEEP: f32 = 7.0;
+        let before = self.colors.clone();
+        let middle = (area.x + area.width / 2.0, area.y + area.height / 2.0);
+        for row in 0..self.height {
+            for column in 0..self.width {
+                let place = [column, row].map(|at| (at as f32 + 0.5) / self.scale);
+                let inside = rounded_distance(area, 11.0, (place[0], place[1]));
+                let bend = (1.0 - inside.max(0.0) / DEEP).max(0.0).powi(2) * 0.7;
+                let from = |at: f32, middle: f32, length: usize| {
+                    let at = (at + (middle - at) * bend) * self.scale;
+                    (at.max(0.0) as usize).min(length - 1)
+                };
+                let (x, y) = (
+                    from(place[0], middle.0, self.width),
+                    from(place[1], middle.1, self.height),
+                );
+                self.colors[row * self.width + column] = before[y * self.width + x];
+            }
+        }
+    }
+
     fn pixels(&self, area: Rect) -> Pixels {
         let whole = |length: f32| (length * self.scale) as usize;
         let (left, top) = (whole(area.x), whole(area.y));
@@ -226,9 +267,15 @@ mod tests {
     fn samples_differ_as_the_materials_do() {
         for dark in [false, true] {
             for scale in [1.0, 1.25, 1.5, 2.0] {
-                let [mica, alt, acrylic] = [Material::Mica, Material::MicaAlt, Material::Acrylic]
-                    .map(|material| contrast(&paint_material(material, dark, scale)));
-                assert!(mica < alt && alt < acrylic, "{mica} {alt} {acrylic}");
+                let materials = [
+                    Material::Mica,
+                    Material::MicaAlt,
+                    Material::Acrylic,
+                    Material::Glass,
+                ];
+                let contrasts =
+                    materials.map(|material| contrast(&paint_material(material, dark, scale)));
+                assert!(contrasts.is_sorted_by(|a, b| a < b), "{contrasts:?}");
             }
         }
     }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -16,6 +16,7 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::core::{BOOL, IUnknown, Interface, PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use super::glass::{Desktop, Lean, Lens, Mapping, Pipeline, overlap};
 use super::html::Emphasis;
 use super::icons::{self, Icon};
 use super::theme::Theme;
@@ -281,7 +282,44 @@ struct Shadow {
     size: f32,
 }
 
+/// What is below everything else on the panel.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Backdrop {
+    /// Lies on the material that Windows draws.
+    Color(Color),
+    /// The panel is a piece of glass itself, with corners this round.
+    Glass(f32),
+}
+
+/// The panel as a piece of glass. It can be begun before there is a canvas, and is drawn while the
+/// rest of the panel is prepared.
+pub struct Pane {
+    pipeline: Pipeline,
+    surface: IDXGISurface,
+}
+
+impl Pane {
+    pub fn new(
+        mut pipeline: Pipeline,
+        desktop: &Desktop,
+        lens: &Lens,
+        size: (u32, u32),
+        scale: f32,
+    ) -> Result<Self> {
+        let place = Mapping {
+            factor: scale,
+            x: 0.0,
+            y: 0.0,
+            clip: whole(size),
+            opacity: 1.0,
+        };
+        let surface = pipeline.make_panel(desktop, lens, &place, size)?;
+        Ok(Self { pipeline, surface })
+    }
+}
+
 pub struct Canvas {
+    device: IDXGIDevice,
     context: ID2D1DeviceContext,
     swap_chain: IDXGISwapChain1,
     /// In device pixels.
@@ -299,13 +337,27 @@ pub struct Canvas {
     fades: HashMap<(Edge, u32, u32), Bitmap>,
     /// What is behind everything else, and its color.
     backdrop: Option<(Bitmap, Color)>,
+    /// What is not there of a round corner, for each corner, and its radius in pixels.
+    corners: Option<([Bitmap; 4], u32)>,
+    /// Only while glass is drawn.
+    glass: Option<Pipeline>,
+    /// The panel as a piece of glass, without anything on it.
+    panel: Option<Bitmap>,
+    stills: HashMap<u64, Bitmap>,
+    /// The surface that is drawn on right now, unless that is something else for a moment.
+    content: Option<ID3D11Texture2D>,
+    /// In device pixels.
+    clips: Vec<RECT>,
     layouts: HashMap<u64, Layout>,
     pub scale: f32,
     /// Multiplies the opacity of everything drawn.
     pub opacity: f32,
     offset: (f32, f32),
-    _composition: IDCompositionDevice,
+    composition: IDCompositionDevice,
+    visual: IDCompositionVisual,
     _target: IDCompositionTarget,
+    /// How large and how opaque the whole panel is.
+    stance: (f32, f32),
 }
 
 impl Canvas {
@@ -358,7 +410,8 @@ impl Canvas {
                     Count: 1,
                     Quality: 0,
                 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                // Glass shows what has been drawn before it.
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -396,6 +449,7 @@ impl Canvas {
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let formats = text_formats(&write, scale)?;
             Ok(Self {
+                device,
                 context,
                 swap_chain,
                 size,
@@ -408,14 +462,46 @@ impl Canvas {
                 shadows: HashMap::new(),
                 fades: HashMap::new(),
                 backdrop: None,
+                corners: None,
+                glass: None,
+                panel: None,
+                stills: HashMap::new(),
+                content: None,
+                clips: Vec::new(),
                 layouts: HashMap::new(),
                 scale,
                 opacity: 1.0,
                 offset: (0.0, 0.0),
-                _composition: composition,
+                composition,
+                visual,
                 _target: target,
+                stance: (1.0, 1.0),
             })
         }
+    }
+
+    /// Shows the whole panel smaller and fainter from the next frame on, without drawing it anew.
+    pub fn set_stance(&mut self, factor: f32, opacity: f32) -> Result<()> {
+        if self.stance == (factor, opacity) {
+            return Ok(());
+        }
+        let [width, height] = [self.size.0, self.size.1].map(|size| size as f32 / 2.0);
+        unsafe {
+            self.visual.SetTransform2(&Matrix3x2 {
+                m11: factor,
+                m12: 0.0,
+                m21: 0.0,
+                m22: factor,
+                m31: width * (1.0 - factor),
+                m32: height * (1.0 - factor),
+            })?;
+            let effect = self.composition.CreateEffectGroup()?;
+            effect.SetOpacity2(opacity)?;
+            self.visual.SetEffect(&effect)?;
+            self.composition.Commit()?;
+        }
+        self.stance = (factor, opacity);
+        Ok(())
     }
 
     /// Adapts to the size of the window in device pixels and to its scale.
@@ -445,9 +531,10 @@ impl Canvas {
     }
 
     /// Draws one frame with `backdrop` below it.
-    pub fn frame(&mut self, backdrop: Color, draw: impl FnOnce(&mut Self)) -> Result<()> {
+    pub fn frame(&mut self, backdrop: Backdrop, draw: impl FnOnce(&mut Self)) -> Result<()> {
         unsafe {
             let surface: IDXGISurface = self.swap_chain.GetBuffer(0)?;
+            self.content = Some(surface.cast()?);
             let properties = D2D1_BITMAP_PROPERTIES1 {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 ..self.bitmap_properties()
@@ -463,11 +550,23 @@ impl Canvas {
             draw(self);
             // Last and below everything: lists have faded out by being erased until now.
             self.set_offset(0.0, 0.0);
-            self.draw_backdrop(backdrop)?;
+            match (backdrop, &self.panel) {
+                (Backdrop::Color(color), _) => self.draw_backdrop(color)?,
+                (Backdrop::Glass(radius), Some(panel)) => {
+                    self.compose(panel, (0.0, 0.0), D2D1_COMPOSITE_MODE_DESTINATION_OVER);
+                    self.round_corners(radius)?;
+                }
+                _ => {}
+            }
             let result = self.context.EndDraw(None, None);
             self.context.SetTarget(None);
+            self.content = None;
             result?;
             self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
+            if let Some(pipeline) = &mut self.glass {
+                pipeline.retain_stills();
+                self.stills.retain(|name, _| pipeline.has_still(*name));
+            }
             if self.layouts.len() > 600 {
                 self.layouts.clear();
             }
@@ -489,6 +588,182 @@ impl Canvas {
             self.compose(bitmap, (0.0, 0.0), D2D1_COMPOSITE_MODE_DESTINATION_OVER);
         }
         Ok(())
+    }
+
+    /// Makes what is outside of the corners of the panel transparent.
+    fn round_corners(&mut self, radius: f32) -> Result<()> {
+        let length = (radius * self.scale).round() as u32;
+        if length == 0 {
+            return Ok(());
+        }
+        let made = self.corners.as_ref().map(|(_, length)| *length);
+        if made != Some(length) {
+            let paint = |right, below| self.create_bitmap(&paint_corner(length, right, below));
+            let corners = [
+                paint(false, false)?,
+                paint(true, false)?,
+                paint(false, true)?,
+                paint(true, true)?,
+            ];
+            self.corners = Some((corners, length));
+        }
+        if let Some((corners, _)) = &self.corners {
+            let [right, below] =
+                [self.size.0, self.size.1].map(|size| (size as f32 - length as f32) / self.scale);
+            let places = [(0.0, 0.0), (right, 0.0), (0.0, below), (right, below)];
+            for (corner, place) in corners.iter().zip(places) {
+                self.compose(corner, place, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the panel a piece of glass that lies on the desktop, or stops that.
+    pub fn set_panel(&mut self, glass: Option<(&Desktop, &Lens)>) -> Result<()> {
+        let Some((desktop, lens)) = glass else {
+            (self.panel, self.glass) = (None, None);
+            self.stills.clear();
+            return Ok(());
+        };
+        let pipeline = match self.glass.take() {
+            Some(pipeline) => pipeline,
+            None => Pipeline::new(&self.device)?,
+        };
+        self.set_pane(Pane::new(pipeline, desktop, lens, self.size, self.scale)?)
+    }
+
+    pub fn set_pane(&mut self, pane: Pane) -> Result<()> {
+        let properties = self.bitmap_properties();
+        self.panel = Some(unsafe {
+            self.context
+                .CreateBitmapFromDxgiSurface(&pane.surface, Some(&properties))?
+        });
+        self.glass = Some(pane.pipeline);
+        Ok(())
+    }
+
+    /// Draws a piece of glass over everything drawn so far.
+    pub fn glass(&mut self, lens: &Lens) {
+        let transform = self.transform();
+        let place = Mapping {
+            factor: transform.m11 * self.scale,
+            x: transform.m31 * self.scale,
+            y: transform.m32 * self.scale,
+            clip: self.clips.last().copied().unwrap_or(whole(self.size)),
+            opacity: self.opacity,
+        };
+        if let (Some(pipeline), Some(content)) = (&mut self.glass, &self.content) {
+            let _ = unsafe { self.context.Flush(None, None) };
+            // Without memory nothing else could be drawn either.
+            let _ = pipeline.draw(content, self.size, lens, &place);
+        }
+    }
+
+    /// The same for glass that lies on nothing but the panel, which is only drawn anew when it
+    /// changes. `name` tells it apart from others.
+    pub fn still_glass(&mut self, name: u64, lens: &Lens) {
+        if self.content.is_none() || self.panel.is_none() {
+            return;
+        }
+        let transform = self.transform();
+        let place = Mapping {
+            factor: transform.m11 * self.scale,
+            x: transform.m31 * self.scale,
+            y: transform.m32 * self.scale,
+            clip: whole(self.size),
+            opacity: 1.0,
+        };
+        let Some(pipeline) = &mut self.glass else {
+            return;
+        };
+        let begin = || {
+            let _ = unsafe { self.context.Flush(None, None) };
+        };
+        let Ok((picture, at)) = pipeline.draw_still(name, lens, &place, self.size, begin) else {
+            return;
+        };
+        if let Some(picture) = picture {
+            let properties = self.bitmap_properties();
+            let bitmap = unsafe {
+                self.context
+                    .CreateBitmapFromDxgiSurface(&picture, Some(&properties))
+            };
+            let Ok(bitmap) = bitmap else { return };
+            self.stills.insert(name, bitmap);
+        }
+        let Some(bitmap) = self.stills.get(&name) else {
+            return;
+        };
+        unsafe {
+            let size = bitmap.GetSize();
+            let [x, y] = [at.0, at.1].map(|at| at as f32 / self.scale);
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.context.DrawBitmap(
+                bitmap,
+                Some(&rect(x, y, size.width, size.height).d2d()),
+                self.opacity,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+            self.context.SetTransform(&transform);
+        }
+    }
+
+    /// Bends everything drawn so far.
+    pub fn lean(&mut self, lean: &Lean) {
+        if let (Some(pipeline), Some(content)) = (&mut self.glass, &self.content) {
+            let _ = unsafe { self.context.Flush(None, None) };
+            let _ = pipeline.lean(content, self.size, lean, self.scale);
+        }
+    }
+
+    /// Draws something out of focus. No glass can be in it.
+    pub fn blurred(&mut self, blur: f32, draw: impl FnOnce(&mut Self)) {
+        if blur * self.scale < 0.2 {
+            draw(self);
+            return;
+        }
+        let content = self.content.take();
+        let result = unsafe { self.draw_blurred(blur, draw) };
+        self.content = content;
+        // The rest of the frame is worth more than this part of it.
+        let _ = result;
+    }
+
+    unsafe fn draw_blurred(&mut self, blur: f32, draw: impl FnOnce(&mut Self)) -> Result<()> {
+        unsafe {
+            let target = self.context.GetTarget()?;
+            let list = self.context.CreateCommandList()?;
+            self.context.SetTarget(&list);
+            draw(self);
+            self.context.SetTarget(&target);
+            list.Close()?;
+            let effect = self.context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            effect.SetInput(0, &list, true);
+            effect.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                D2D1_PROPERTY_TYPE_FLOAT,
+                &blur.to_ne_bytes(),
+            )?;
+            let transform = self.transform();
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.context.DrawImage(
+                &effect.GetOutput()?,
+                None,
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            self.context.SetTransform(&transform);
+            Ok(())
+        }
+    }
+
+    fn transform(&self) -> Matrix3x2 {
+        let mut transform = Matrix3x2::default();
+        unsafe { self.context.GetTransform(&mut transform) };
+        transform
     }
 
     fn compose(&self, bitmap: &Bitmap, (x, y): (f32, f32), mode: D2D1_COMPOSITE_MODE) {
@@ -568,20 +843,32 @@ impl Canvas {
 
     /// Draws enlarged or shrunk around `center`, for things that pop up.
     pub fn zoom(&mut self, factor: f32, center: (f32, f32), draw: impl FnOnce(&mut Self)) {
-        let (x, y) = self.offset;
-        if factor != 1.0 {
-            let transform = Matrix3x2 {
-                m11: factor,
-                m12: 0.0,
-                m21: 0.0,
-                m22: factor,
-                m31: x + center.0 * (1.0 - factor),
-                m32: y + center.1 * (1.0 - factor),
-            };
-            unsafe { self.context.SetTransform(&transform) };
+        self.deform((factor, factor), center, (0.0, 0.0), draw);
+    }
+
+    /// The same with a factor for each direction, and moved by `shift`.
+    pub fn deform(
+        &mut self,
+        (across, down): (f32, f32),
+        center: (f32, f32),
+        shift: (f32, f32),
+        draw: impl FnOnce(&mut Self),
+    ) {
+        if (across, down) == (1.0, 1.0) && shift == (0.0, 0.0) {
+            return draw(self);
         }
+        let before = self.transform();
+        let transform = Matrix3x2 {
+            m11: across * before.m11,
+            m12: 0.0,
+            m21: 0.0,
+            m22: down * before.m22,
+            m31: (center.0 * (1.0 - across) + shift.0) * before.m11 + before.m31,
+            m32: (center.1 * (1.0 - down) + shift.1) * before.m22 + before.m32,
+        };
+        unsafe { self.context.SetTransform(&transform) };
         draw(self);
-        self.set_offset(x, y);
+        unsafe { self.context.SetTransform(&before) };
     }
 
     /// Moves the edges of an area to whole device pixels, which keeps thin lines sharp.
@@ -612,6 +899,7 @@ impl Canvas {
     }
 
     pub fn fill(&self, area: Rect, radius: f32, color: Color) {
+        let radius = radius.min(area.width / 2.0).min(area.height / 2.0);
         let shape = D2D1_ROUNDED_RECT {
             rect: area.d2d(),
             radiusX: radius,
@@ -625,6 +913,7 @@ impl Canvas {
 
     /// Outline that lies completely inside `area`.
     pub fn stroke(&self, area: Rect, radius: f32, color: Color, width: f32) {
+        let radius = radius.min(area.width / 2.0).min(area.height / 2.0);
         let shape = D2D1_ROUNDED_RECT {
             rect: area.inset(width / 2.0).d2d(),
             radiusX: radius - width / 2.0,
@@ -653,12 +942,25 @@ impl Canvas {
     }
 
     pub fn clip(&mut self, area: Rect, draw: impl FnOnce(&mut Self)) {
+        let transform = self.transform();
+        let pixel = |value: f32, offset: f32| {
+            ((value * transform.m11 + offset) * self.scale).round() as i32
+        };
+        let inside = RECT {
+            left: pixel(area.x, transform.m31),
+            top: pixel(area.y, transform.m32),
+            right: pixel(area.right(), transform.m31),
+            bottom: pixel(area.bottom(), transform.m32),
+        };
+        let outer = self.clips.last().copied().unwrap_or(whole(self.size));
+        self.clips.push(overlap(inside, outer));
         unsafe {
             self.context
                 .PushAxisAlignedClip(&area.d2d(), D2D1_ANTIALIAS_MODE_ALIASED)
         };
         draw(self);
         unsafe { self.context.PopAxisAlignedClip() };
+        self.clips.pop();
     }
 
     /// Lays text out with at most `lines` lines; the last one ends in an ellipsis if cut off.
@@ -1161,6 +1463,38 @@ fn roomy(length: u32) -> u32 {
     length.next_multiple_of(256)
 }
 
+fn whole((width, height): (u32, u32)) -> RECT {
+    RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    }
+}
+
+/// What is outside of a corner this round.
+fn paint_corner(length: u32, right: bool, below: bool) -> Pixels {
+    let radius = length as f32;
+    let mut data = Vec::with_capacity((length * length) as usize * 4);
+    for y in 0..length {
+        for x in 0..length {
+            // From the middle of the circle.
+            let away = |place: u32, mirrored: bool| {
+                let place = if mirrored { length - 1 - place } else { place };
+                radius - (place as f32 + 0.5)
+            };
+            let distance = away(x, right).hypot(away(y, below)) - radius;
+            let outside = (distance + 0.5).clamp(0.0, 1.0);
+            data.extend([0, 0, 0, (outside * 255.0).round() as u8]);
+        }
+    }
+    Pixels {
+        width: length,
+        height: length,
+        data,
+    }
+}
+
 fn paint_backdrop(color: Color, width: u32, height: u32) -> Pixels {
     let channel = |value: f32| (value * color.a * 255.0).round() as u8;
     let pixel = [color.b, color.g, color.r, 1.0].map(channel);
@@ -1193,7 +1527,7 @@ fn paint_fade(edge: Edge, width: u32, height: u32, empty: u32) -> Pixels {
 }
 
 /// The top left corner of a blurred rounded rectangle, how far it reaches outside, and its size.
-fn paint_shadow(radius: f32, blur: f32, scale: f32) -> (Pixels, f32, f32) {
+pub fn paint_shadow(radius: f32, blur: f32, scale: f32) -> (Pixels, f32, f32) {
     let sigma = blur / 2.0 * scale;
     let radius = radius * scale;
     let margin = (blur * 1.4 * scale).ceil();

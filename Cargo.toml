@@ -1,6 +1,6 @@
 [package]
 name = "xuan"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
 description = "Windows 剪贴板历史工具"
 publish = false
@@ -55,6 +55,10 @@ version = "0.101"
 
 [build-dependencies]
 winresource = "0.1"
+
+[build-dependencies.windows]
+version = "0.101"
+features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc"]
 
 [profile.release]
 opt-level = "s"

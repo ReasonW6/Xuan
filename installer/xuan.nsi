@@ -65,6 +65,7 @@ Section
     ExecWait '"$INSTDIR\xuan.exe" --quit'
   ${EndIf}
   File "..\target\release\xuan.exe"
+  File "..\LICENSES.md"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Xuan.lnk" "$INSTDIR\xuan.exe"
   ; Explorer remembers icons, so it has to be told that they may have changed.
@@ -106,6 +107,7 @@ Section Uninstall
   Delete "$SMPROGRAMS\Xuan.lnk"
   Delete "$INSTDIR\xuan.exe"
   Delete "$INSTDIR\uninstall.exe"
+  Delete "$INSTDIR\LICENSES.md"
   ; Stays when the history is still in it.
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTALL}"

@@ -14,8 +14,70 @@ pub const FAST: f32 = 26.0;
 pub const SMOOTH: f32 = 17.0;
 pub const GENTLE: f32 = 12.0;
 
+/// A value on a damped spring: it starts and stops softly, and can swing past its target.
+#[derive(Clone, Copy, Debug)]
+pub struct Spring {
+    /// How fast it is.
+    omega: f32,
+    /// How soon it comes to rest. From 1 on it does not swing.
+    zeta: f32,
+}
+
+impl Spring {
+    pub const fn new(omega: f32, zeta: f32) -> Self {
+        Self { omega, zeta }
+    }
+
+    /// One that swings once within `period` seconds. `bounce` is 0 to 1.
+    pub const fn lasting(period: f32, bounce: f32) -> Self {
+        Self::new(std::f32::consts::TAU / period, 1.0 - bounce)
+    }
+}
+
+/// Where something on a [`Spring`] is and how fast it moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Swing {
+    pub value: f32,
+    pub speed: f32,
+}
+
+impl Swing {
+    pub const fn at(value: f32) -> Self {
+        Self { value, speed: 0.0 }
+    }
+
+    /// Goes on by `time` seconds and tells whether it still moves. Exact for any time, so nothing
+    /// depends on the number of frames.
+    pub fn step(&mut self, target: f32, spring: Spring, time: f32) -> bool {
+        let Spring { omega, zeta } = spring;
+        let away = self.value - target;
+        if zeta > 0.9995 {
+            let rate = self.speed + omega * away;
+            let rest = (-omega * time).exp();
+            self.value = target + (away + rate * time) * rest;
+            self.speed = (self.speed - omega * rate * time) * rest;
+        } else {
+            let swings = omega * (1.0 - zeta * zeta).sqrt();
+            let rate = (self.speed + zeta * omega * away) / swings;
+            let rest = (-zeta * omega * time).exp();
+            let (sin, cos) = (swings * time).sin_cos();
+            let left = (away * cos + rate * sin) * rest;
+            self.value = target + left;
+            self.speed = rest * swings * (rate * cos - away * sin) - zeta * omega * left;
+        }
+        let size = target.abs().max(1.0);
+        let moves = (self.value - target).abs() > 5e-4 * size || self.speed.abs() > 5e-3 * size;
+        if !moves {
+            *self = Self::at(target);
+        }
+        moves
+    }
+}
+
 struct Value {
     current: f32,
+    /// Only of values on springs.
+    speed: f32,
     frame: u64,
 }
 
@@ -81,6 +143,7 @@ impl Motion {
         name.hash(&mut hasher);
         let value = self.values.entry(hasher.finish()).or_insert(Value {
             current: if self.enabled { start } else { target },
+            speed: 0.0,
             frame: 0,
         });
         if value.frame == self.frame {
@@ -106,6 +169,57 @@ impl Motion {
     /// Like [`approach`](Self::approach), for values that appear without moving.
     pub fn follow(&mut self, name: impl Hash, target: f32, speed: f32) -> f32 {
         self.approach(name, target, target, speed)
+    }
+
+    /// Like [`approach`](Self::approach), on a spring.
+    pub fn swing(&mut self, name: impl Hash, start: f32, target: f32, spring: Spring) -> f32 {
+        self.swing_with_speed(name, start, target, spring).value
+    }
+
+    pub fn swing_with_speed(
+        &mut self,
+        name: impl Hash,
+        start: f32,
+        target: f32,
+        spring: Spring,
+    ) -> Swing {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        let value = self.values.entry(hasher.finish()).or_insert(Value {
+            current: if self.enabled { start } else { target },
+            speed: 0.0,
+            frame: 0,
+        });
+        let mut swing = Swing {
+            value: value.current,
+            speed: value.speed,
+        };
+        if value.frame == self.frame {
+            return swing;
+        }
+        value.frame = self.frame;
+        if !self.enabled || self.rigid {
+            swing = Swing::at(target);
+        } else if swing.step(target, spring, self.step) {
+            self.moving = true;
+        }
+        (value.current, value.speed) = (swing.value, swing.speed);
+        swing
+    }
+
+    /// Seconds since the last frame, for things that keep their own [`Swing`]s. Endless if nothing
+    /// is animated, so that they are at their targets at once.
+    pub fn time(&self) -> f32 {
+        if self.enabled { self.step } else { 1e3 }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Asks for another frame.
+    pub fn go_on(&mut self, moves: bool) {
+        self.moving |= moves && self.enabled;
     }
 
     /// 0 to 1 depending on `on`.
@@ -135,6 +249,31 @@ mod tests {
         }
         assert_eq!(previous, 1.0);
         assert!(!motion.is_moving());
+    }
+
+    #[test]
+    fn springs_swing_past_their_target_only_if_they_bounce() {
+        let highest = |spring, step: f32| {
+            let (mut swing, mut highest, mut time) = (Swing::default(), 0.0f32, 0.0);
+            while swing.step(1.0, spring, step) {
+                highest = highest.max(swing.value);
+                time += step;
+                assert!(time < 3.0);
+            }
+            assert_eq!(swing, Swing::at(1.0));
+            highest
+        };
+        assert!(highest(Spring::lasting(0.4, 0.0), 0.01) <= 1.0);
+        let bouncing = highest(Spring::new(16.0, 0.6), 0.001);
+        assert!((1.05..1.15).contains(&bouncing), "{bouncing}");
+        // Slow computers see the same motion.
+        let (mut slow, mut fast) = (Swing::default(), Swing::default());
+        let spring = Spring::new(16.0, 0.6);
+        slow.step(1.0, spring, 0.1);
+        (0..100).for_each(|_| {
+            fast.step(1.0, spring, 0.001);
+        });
+        assert!((slow.value - fast.value).abs() < 1e-3);
     }
 
     #[test]

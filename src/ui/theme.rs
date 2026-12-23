@@ -4,12 +4,12 @@
 //! mouse is on, links and the most important button, so that it always means something.
 
 use super::canvas::{Color, INKS};
-use crate::settings::{Settings, Theme as Choice};
+use crate::settings::{Material, Settings, Theme as Choice};
 use crate::win::read_registry_bytes;
 
 const PERSONALIZE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
     pub dark: bool,
     pub text: Color,
@@ -73,10 +73,109 @@ pub struct Theme {
     pub inks: [Color; INKS],
     /// Covers the material as strongly as the settings say.
     pub backdrop: Color,
+    /// The panel and its controls are made of glass.
+    pub glass: bool,
+    /// What tints that glass.
+    pub pane: Color,
+    /// How round the panel itself is if it draws its own corners, what lies on it, pictures within
+    /// that, and controls.
+    pub corner: f32,
+    pub slip: f32,
+    pub inner: f32,
+    pub round: f32,
 }
 
 impl Theme {
     pub fn new(settings: &Settings) -> Self {
+        let theme = Self::plain(settings);
+        if settings.material == Material::Glass {
+            theme.into_glass()
+        } else {
+            theme
+        }
+    }
+
+    /// Space between the button that leads back and the title. One of glass has an edge.
+    pub fn beside_back(&self) -> f32 {
+        if self.glass { 9.0 } else { 1.0 }
+    }
+
+    /// The colors of the original of the glass: clear greys and a bright blue.
+    fn into_glass(self) -> Self {
+        let (white, black) = (Color::hex(0xffffff), Color::hex(0));
+        let shape = Self {
+            glass: true,
+            corner: 26.0,
+            // As far inside of the corner of the panel as they are away from it.
+            slip: 14.0,
+            inner: 9.0,
+            // Controls end in half circles.
+            round: 100.0,
+            ..self
+        };
+        if self.dark {
+            let (text, blue) = (Color::hex(0xf5f5f7), Color::hex(0x0091ff));
+            let accent = Color::hex(0x6cb8ff);
+            Self {
+                text,
+                secondary: text.alpha(0.8),
+                tertiary: text.alpha(0.66),
+                accent,
+                icon: Color::hex(0xc4c6cc),
+                primary: blue,
+                on_primary: white,
+                tinted: white.alpha(0.13),
+                found: blue.alpha(0.46),
+                chosen: Color::hex(0x2c4a6b),
+                ring: accent.alpha(0.5),
+                control: white.alpha(0.08),
+                control_hover: white.alpha(0.14),
+                sheet: white.alpha(0.07),
+                sheet_hover: white.alpha(0.12),
+                edge: white.alpha(0.06),
+                raised: white.alpha(0.16),
+                track: Color::hex(0x7a7c85).alpha(0.5),
+                surface: Color::hex(0x2a2c31),
+                veil: black.alpha(0.3),
+                shade: 0.34,
+                danger: Color::hex(0xff7a74),
+                danger_fill: Color::hex(0xff4245),
+                pane: Color::hex(0x141519),
+                ..shape
+            }
+        } else {
+            let (text, blue) = (Color::hex(0x1d1d1f), Color::hex(0x0088ff));
+            let accent = Color::hex(0x0060c0);
+            Self {
+                text,
+                secondary: text.alpha(0.78),
+                tertiary: text.alpha(0.7),
+                accent,
+                icon: Color::hex(0x55585f),
+                primary: blue,
+                on_primary: white,
+                tinted: black.alpha(0.07),
+                found: blue.alpha(0.3),
+                chosen: Color::hex(0xd6e9ff),
+                ring: blue.alpha(0.5),
+                control: black.alpha(0.05),
+                control_hover: black.alpha(0.09),
+                sheet: white.alpha(0.46),
+                sheet_hover: white.alpha(0.72),
+                edge: white.alpha(0.5),
+                track: Color::hex(0xa9a9b0).alpha(0.66),
+                veil: black.alpha(0.18),
+                shade: 0.105,
+                danger: Color::hex(0xd01f26),
+                danger_fill: Color::hex(0xff383c),
+                // Not quite white, so that sheets show on it without a desktop.
+                pane: Color::hex(0xf2f3f6),
+                ..shape
+            }
+        }
+    }
+
+    fn plain(settings: &Settings) -> Self {
         let dark = match settings.theme {
             Choice::Light => false,
             Choice::Dark => true,
@@ -126,6 +225,12 @@ impl Theme {
                 star: Color::hex(0xf0c063),
                 inks: [0x9cc1ee, 0x9cc1ee, 0xe0b98c, 0xe0b98c, 0xa1a9b3, 0xe8ebef].map(Color::hex),
                 backdrop: Color::hex(0x1b1e22).alpha(settings.tint()),
+                glass: false,
+                pane: Color::hex(0x1b1e22),
+                corner: 0.0,
+                slip: 8.0,
+                inner: 4.0,
+                round: 8.0,
             }
         } else {
             let text = Color::hex(0x1d232b);
@@ -169,6 +274,12 @@ impl Theme {
                 star: Color::hex(0xc17c08),
                 inks: [0x2a5da0, 0x2a5da0, 0x96612a, 0x96612a, 0x69727e, 0x1d232b].map(Color::hex),
                 backdrop: Color::hex(0xf6f8fa).alpha(settings.tint()),
+                glass: false,
+                pane: Color::hex(0xf6f8fa),
+                corner: 0.0,
+                slip: 8.0,
+                inner: 4.0,
+                round: 8.0,
             }
         }
     }

@@ -408,7 +408,7 @@ impl App {
         size.pixels(self.scale)
     }
 
-    fn window_area(&self) -> RECT {
+    pub fn window_area(&self) -> RECT {
         let mut area = RECT::default();
         unsafe {
             let _ = GetWindowRect(self.window, &mut area);

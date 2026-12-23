@@ -7,12 +7,11 @@ use super::app::{Action, App, Drag, Focus, View};
 use super::canvas::{Align, Canvas, Color, Rect, Style, rect};
 use super::frame::BORDER;
 use super::icons::Icon;
+use super::liquid::{Glass, Rest, smooth};
 use super::motion::{FAST, SMOOTH};
 
 /// Distance of everything from the left and right edge of the panel.
 pub const MARGIN: f32 = 12.0;
-/// How round fields and buttons are.
-pub const ROUND: f32 = 8.0;
 /// Half the size of the knob of a slider. Its middle never gets closer to the ends.
 pub const KNOB: f32 = 8.0;
 /// Space for the arrow of a tab that opens a menu.
@@ -64,15 +63,19 @@ impl App {
         let focused = self.focus == Some(focus) && self.menu.is_none();
         let hover = self.hover(canvas, focus, area);
         let resting = theme.outline.fade(1.5 + 0.7 * hover);
+        let round = theme.round;
         // The search always has the focus, so showing that would only be noise.
-        if focus == Focus::Search {
-            canvas.fill(area, ROUND, theme.sheet.mix(theme.sheet_hover, hover * 0.5));
-            canvas.stroke(area, ROUND, resting, 1.0);
+        if focus == Focus::Search && theme.glass {
+            let has_text = !self.search.display().is_empty();
+            self.glass_field(canvas, "search", area, has_text);
+        } else if focus == Focus::Search {
+            canvas.fill(area, round, theme.sheet.mix(theme.sheet_hover, hover * 0.5));
+            canvas.stroke(area, round, resting, 1.0);
         } else {
-            canvas.fill(area, ROUND, theme.field);
-            canvas.stroke(area, ROUND, resting, 1.0);
+            canvas.fill(area, round, theme.field);
+            canvas.stroke(area, round, resting, 1.0);
             let line = self.motion.toggle(("focus", focus), focused, FAST);
-            canvas.stroke(area, ROUND, theme.primary.fade(line), 1.5);
+            canvas.stroke(area, round, theme.primary.fade(line), 1.5);
         }
         self.on_click(canvas, area, Action::Edit(focus));
 
@@ -147,6 +150,9 @@ impl App {
         action: Action,
     ) {
         let theme = self.theme;
+        if theme.glass {
+            return self.draw_glass_button(canvas, area, label, kind, action);
+        }
         let hover = self.hover(canvas, ("button", label), area);
         let pressed = self.pressed.as_ref() == Some(&action);
         let press = self.motion.toggle(("press", label), pressed, FAST);
@@ -161,25 +167,26 @@ impl App {
                 theme.text.alpha(if theme.dark { 0.36 } else { 0.46 }),
             ),
         };
+        let round = theme.round;
         if kind == Button::Off {
-            canvas.stroke(area, ROUND, theme.outline.fade(1.5), 1.0);
+            canvas.stroke(area, round, theme.outline.fade(1.5), 1.0);
             draw_button_label(canvas, label, Style::LabelMedium, area, color);
             return;
         }
         let lighter = Color::hex(0xffffff).alpha(0.1 * hover * (1.0 - press));
-        canvas.fill(area, ROUND, fill.mix(theme.text, 0.1 * press));
+        canvas.fill(area, round, fill.mix(theme.text, 0.1 * press));
         let is_quiet = matches!(kind, Button::Plain | Button::Loose);
         if is_quiet {
-            canvas.fill(area, ROUND, theme.hover.fade(hover * (1.0 - press)));
+            canvas.fill(area, round, theme.hover.fade(hover * (1.0 - press)));
             let strength = if kind == Button::Loose && !theme.dark {
                 2.3
             } else {
                 1.5
             };
             let line = theme.outline.fade(strength + 0.7 * hover);
-            canvas.stroke(area, ROUND, line, 1.0);
+            canvas.stroke(area, round, line, 1.0);
         } else {
-            canvas.fill(area, ROUND, lighter);
+            canvas.fill(area, round, lighter);
         }
         let style = if is_quiet {
             Style::Label
@@ -187,6 +194,35 @@ impl App {
             Style::LabelMedium
         };
         draw_button_label(canvas, label, style, area, color);
+        self.on_click(canvas, area, action);
+    }
+
+    fn draw_glass_button(
+        &mut self,
+        canvas: &mut Canvas,
+        area: Rect,
+        label: &str,
+        kind: Button,
+        action: Action,
+    ) {
+        let theme = self.theme;
+        let white = Color::hex(0xffffff);
+        let (glass, style, color) = match kind {
+            Button::Off => {
+                canvas.fill(area, theme.round, theme.control);
+                let color = theme.text.alpha(0.4);
+                draw_button_label(canvas, label, Style::LabelMedium, area, color);
+                return;
+            }
+            Button::Primary => (Glass::Colored(theme.primary), Style::LabelMedium, white),
+            Button::Danger => (Glass::Colored(theme.danger_fill), Style::LabelMedium, white),
+            Button::Plain | Button::Loose => (Glass::Clear(0.6), Style::Label, theme.text),
+        };
+        let place = (area, kind == Button::Loose);
+        let pose = self.glass_button(canvas, ("button", label), place, glass, &action);
+        pose.draw(canvas, |canvas| {
+            draw_button_label(canvas, label, style, area, color);
+        });
         self.on_click(canvas, area, action);
     }
 
@@ -215,7 +251,12 @@ impl App {
         // Small ones are close together and to the text above them.
         let is_small = area.width < 30.0;
         let lit = area.inset(if is_small { 1.5 } else { 0.0 });
-        canvas.fill(lit, if is_small { 5.0 } else { 6.0 }, fill.fade(hover));
+        let round = match (theme.glass, is_small) {
+            (true, _) => theme.round,
+            (_, true) => 5.0,
+            _ => 6.0,
+        };
+        canvas.fill(lit, round, fill.fade(hover));
         canvas.icon(icon, 16.0, area, theme.icon.mix(color, hover));
         self.on_click(canvas, area, action);
     }
@@ -232,8 +273,16 @@ impl App {
         let theme = self.theme;
         let hover = self.hover(canvas, ("header", icon), area);
         self.explain(canvas, area, tip);
-        canvas.fill(area, ROUND, theme.tinted.fade(hover));
-        canvas.icon(icon, 20.0, area, theme.icon.mix(theme.accent, hover));
+        let color = theme.icon.mix(theme.accent, hover);
+        if theme.glass {
+            let glass = Glass::Clear(0.6);
+            let place = (area, true);
+            let pose = self.glass_button(canvas, ("header", icon), place, glass, &action);
+            pose.draw(canvas, |canvas| canvas.icon(icon, 20.0, area, color));
+        } else {
+            canvas.fill(area, theme.round, theme.tinted.fade(hover));
+            canvas.icon(icon, 20.0, area, color);
+        }
         self.on_click(canvas, area, action);
     }
 
@@ -258,7 +307,11 @@ impl App {
         self.explain(canvas, area, tip);
         let is_small = area.width < 30.0;
         let lit = area.inset(if is_small { 1.5 } else { 0.0 });
-        let radius = if is_small { 5.0 } else { 6.0 };
+        let radius = match (theme.glass, is_small) {
+            (true, _) => theme.round,
+            (_, true) => 5.0,
+            _ => 6.0,
+        };
         canvas.fill(lit, radius, theme.tinted.fade(hover));
         let line = theme.icon.mix(theme.accent, hover).mix(theme.star, filled);
         canvas.icon(Icon::Star, 16.0, area, line);
@@ -276,6 +329,9 @@ impl App {
         tabs: Vec<Tab>,
         chosen: usize,
     ) {
+        if self.theme.glass {
+            return self.draw_glass_tabs(canvas, name, tabs, chosen);
+        }
         let theme = self.theme;
         let target = tabs[chosen].area;
         let x = self.motion.follow((name, "x"), target.x, SMOOTH);
@@ -303,26 +359,85 @@ impl App {
                 .mix(theme.accent, chosen);
             let resting = theme.hover.fade(hover * (1.0 - chosen) * (1.0 - open));
             canvas.fill(area, area.height / 2.0, resting);
-            let mut text = area;
-            if tab.opens {
-                // A long name ends before the arrow.
-                text.x += tab.padding;
-                text.width -= OPENS + 2.0 * tab.padding;
-                // It keeps its distance to the text, however wide the tab is.
-                let x = area.right() - tab.padding - OPENS + 3.5;
-                let arrow = rect(x, area.y + 0.5, 13.0, area.height);
-                let icon = if is_open { Icon::Up } else { Icon::Down };
-                canvas.icon(icon, 13.0, arrow, color);
-            }
             let style = if chosen > 0.5 {
                 Style::LabelMedium
             } else {
                 Style::Label
             };
-            canvas.text(&tab.label, style, text, Align::Center, color);
+            draw_tab_label(canvas, &tab, style, is_open, color);
             // A little above and below as well, because tabs are small.
             let target = rect(area.x, area.y - 4.0, area.width, area.height + 8.0);
             self.on_click(canvas, target, tab.action);
+        }
+    }
+
+    /// Tabs in a groove, with a slip that becomes clear glass while it slides or is dragged.
+    fn draw_glass_tabs(
+        &mut self,
+        canvas: &mut Canvas,
+        name: &'static str,
+        tabs: Vec<Tab>,
+        chosen: usize,
+    ) {
+        let theme = self.theme;
+        let (first, last) = (tabs[0].area, tabs[tabs.len() - 1].area);
+        let groove = rect(first.x, first.y, last.right() - first.x, first.height);
+        canvas.fill(groove.inset(-3.0), theme.round, theme.control);
+
+        let is_held = |tab: &Tab| self.pressed.as_ref() == Some(&tab.action);
+        let held = tabs.iter().position(is_held).filter(|_| self.interactive);
+        let places: Vec<_> = tabs
+            .iter()
+            .map(|tab| (tab.area, tab.action.clone()))
+            .collect();
+        let dragged = self.dragged_tab(canvas, &places, held, chosen);
+        let target = dragged.unwrap_or(tabs[chosen].area);
+        let is_dragged = dragged.is_some();
+        let is_held = is_dragged || held == Some(chosen);
+        let slip = self.slide(canvas, name, target, is_held, is_dragged);
+
+        let rest = 1.0 - slip.press;
+        for (index, tab) in tabs.iter().enumerate() {
+            let hover = self.hover(canvas, (name, index), tab.area);
+            // It stays lit while its menu is open.
+            let is_open = tab.opens && self.shows_groups();
+            let open = self.motion.toggle((name, "open", index), is_open, FAST);
+            let color = theme.secondary.mix(theme.text, hover.max(open));
+            draw_tab_label(canvas, tab, Style::Label, is_open, color);
+        }
+        let rest_look = Rest {
+            color: if theme.dark {
+                Color::hex(0x72757e)
+            } else {
+                Color::hex(0xffffff)
+            },
+            strength: 0.0,
+        };
+        self.draw_slide(canvas, &slip, rest_look);
+        // The name of the chosen one lies on the slip, and below the glass while it moves.
+        if rest > 0.0 {
+            let opacity = canvas.opacity;
+            canvas.opacity *= smooth(0.0, 1.0, rest);
+            let is_open = tabs[chosen].opens && self.shows_groups();
+            canvas.clip(slip.area.inset(1.0), |canvas| {
+                draw_tab_label(
+                    canvas,
+                    &tabs[chosen],
+                    Style::LabelMedium,
+                    is_open,
+                    theme.accent,
+                );
+            });
+            canvas.opacity = opacity;
+        }
+        for tab in tabs {
+            let Rect {
+                x,
+                y,
+                width,
+                height,
+            } = tab.area;
+            self.on_click(canvas, rect(x, y - 4.0, width, height + 8.0), tab.action);
         }
     }
 
@@ -335,6 +450,10 @@ impl App {
         on: bool,
         action: Action,
     ) {
+        if self.theme.glass {
+            self.draw_glass_switch(canvas, name, row, on, &action);
+            return self.on_click(canvas, row, action);
+        }
         let theme = self.theme;
         let area = rect(
             row.right() - 14.0 - 36.0,
@@ -360,6 +479,10 @@ impl App {
         let around = area
             .inset(-8.0)
             .intersect(&rect(0.0, area.y, self.frame.width, area.height));
+        if theme.glass {
+            self.draw_glass_slider(canvas, area, at, value);
+            return self.on_click(canvas, around, action);
+        }
         let hover = self.hover(canvas, "slider", around);
         canvas.fill(track, 2.0, theme.text.alpha(0.14));
         let filled = rect(track.x, track.y, at - track.x, track.height);
@@ -474,20 +597,38 @@ impl App {
         let area = rect(x, y, width, 26.0);
         let opacity = canvas.opacity;
         canvas.opacity *= appear;
-        canvas.shadow(area.offset(0.0, 2.0), 6.0, 8.0, theme.shade * 0.6);
-        canvas.fill(area, 6.0, theme.tip);
-        canvas.stroke(area, 6.0, theme.ink_rim, 1.0);
+        let (ink, faint) = if theme.glass {
+            theme.float_shadow(canvas, area, theme.round, 0.7);
+            canvas.glass(&theme.floating(area, theme.round, self.frame.full()));
+            (theme.text, theme.secondary)
+        } else {
+            canvas.shadow(area.offset(0.0, 2.0), 6.0, 8.0, theme.shade * 0.6);
+            canvas.fill(area, 6.0, theme.tip);
+            canvas.stroke(area, 6.0, theme.ink_rim, 1.0);
+            (theme.on_ink, theme.on_ink.alpha(0.78))
+        };
         let line = rect(area.x + 9.0, area.y, area.width - 18.0, area.height);
-        canvas.text(text, Style::Caption, line, Align::Start, theme.on_ink);
-        canvas.text(
-            key,
-            Style::Caption,
-            line,
-            Align::End,
-            theme.on_ink.alpha(0.78),
-        );
+        canvas.text(text, Style::Caption, line, Align::Start, ink);
+        canvas.text(key, Style::Caption, line, Align::End, faint);
         canvas.opacity = opacity;
     }
+}
+
+/// The text of a tab and the arrow of one that opens a menu.
+fn draw_tab_label(canvas: &mut Canvas, tab: &Tab, style: Style, is_open: bool, color: Color) {
+    let area = tab.area;
+    let mut text = area;
+    if tab.opens {
+        // A long name ends before the arrow.
+        text.x += tab.padding;
+        text.width -= OPENS + 2.0 * tab.padding;
+        // It keeps its distance to the text, however wide the tab is.
+        let x = area.right() - tab.padding - OPENS + 3.5;
+        let arrow = rect(x, area.y + 0.5, 13.0, area.height);
+        let icon = if is_open { Icon::Up } else { Icon::Down };
+        canvas.icon(icon, 13.0, arrow, color);
+    }
+    canvas.text(&tab.label, style, text, Align::Center, color);
 }
 
 /// Space between keys compared to their height.

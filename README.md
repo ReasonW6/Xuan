@@ -9,7 +9,7 @@ Windows 11 的剪贴板历史工具，用 Rust 和系统自带的绘图接口编
 - 代码着色，颜色值、链接、图片和文件各有适合自己的显示方式
 - 顺序粘贴：连续复制几项，再用 `Alt+V` 依次粘贴
 - 面板可以用鼠标拖动和缩放，并记住大小
-- 云母、云母 Alt、亚克力材质，浓度可调，支持浅色和深色
+- 云母、云母 Alt、亚克力和液态玻璃材质，浓度可调，支持浅色和深色
 - 历史加密保存在本机，只有当前 Windows 账户能读取，不联网
 
 需要 Windows 11 22H2 或更高版本。界面为简体中文。
@@ -52,3 +52,5 @@ cargo test
 ```
 
 方案见 [docs/spec.md](docs/spec.md)，术语见 [GLOSSARY.md](GLOSSARY.md)，技术决策见 [docs/adr](docs/adr)。
+
+液态玻璃的着色器和动效移植自 [Liquid Glass UI](https://github.com/bilalgursen/liquid-glass)，许可见 [LICENSES.md](LICENSES.md)。

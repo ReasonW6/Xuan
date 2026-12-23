@@ -3,18 +3,21 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use super::app::{Action, App, Focus, View};
-use super::canvas::{Align, Canvas, Rect, Style, rect};
+use super::canvas::{Align, Canvas, Color, Layout, Rect, Style, rect};
 use super::field::Field;
+use super::glass::{Lean, Lens};
 use super::icons::Icon;
-use super::motion::{FAST, GENTLE, SMOOTH};
+use super::liquid::{mix, smooth};
+use super::motion::{FAST, GENTLE, SMOOTH, Spring};
 use super::options::{Choice, shortcut_keys};
-use super::widgets::{BUTTON, Button, MARGIN, ROUND, keys_width};
+use super::widgets::{BUTTON, Button, MARGIN, keys_width};
 
 const ITEM: f32 = 32.0;
 const TITLE: f32 = 27.0;
 const SEPARATOR: f32 = 9.0;
 const MENU_PADDING: f32 = 5.0;
 const MENU_ROUND: f32 = 8.0;
+const MENU_ROUND_GLASS: f32 = 18.0;
 /// Space between a menu and what it belongs to, and between it and the edges of the panel.
 const MENU_GAP: f32 = 6.0;
 const MENU_MARGIN: f32 = MARGIN;
@@ -223,6 +226,9 @@ impl Dialog {
 
 impl App {
     pub fn draw_toast(&mut self, canvas: &mut Canvas) {
+        if self.theme.glass {
+            return self.draw_glass_toast(canvas);
+        }
         let theme = self.theme;
         let shown = self.motion.toggle("toast", self.toast.is_some(), SMOOTH);
         if let Some(toast) = &self.toast {
@@ -242,30 +248,135 @@ impl App {
             width,
             height,
         );
-        let radius = ROUND;
+        let radius = theme.round;
         let opacity = canvas.opacity;
         canvas.opacity *= shown;
         canvas.shadow(area.offset(0.0, 4.0), radius, 14.0, theme.shade);
         canvas.fill(area, radius, theme.ink);
         canvas.stroke(area, radius, theme.ink_rim, 1.0);
-        canvas.draw_layout(&layout, area.x + 16.0, area.y + 10.0, theme.on_ink);
+        self.draw_message(
+            canvas,
+            &layout,
+            area,
+            undo,
+            [theme.on_ink, theme.ink_accent],
+        );
+        canvas.opacity = opacity;
+    }
+
+    /// What is written on a message, in the colors of the text and of its button.
+    fn draw_message(
+        &mut self,
+        canvas: &mut Canvas,
+        layout: &Layout,
+        area: Rect,
+        undo: bool,
+        [ink, accent]: [Color; 2],
+    ) {
+        canvas.draw_layout(layout, area.x + 16.0, area.y + 10.0, ink);
         self.on_click(canvas, area, Action::Nothing);
         if undo && self.toast.is_some() {
-            let undo = rect(area.right() - 108.0, area.y + 5.0, 102.0, height - 10.0);
-            let hover = self.hover(canvas, "undo", undo);
-            canvas.fill(undo, 6.0, theme.on_ink.alpha(0.12 * hover));
-            let line = rect(undo.x + 12.0, undo.y, undo.width - 24.0, undo.height);
-            canvas.text(
-                "撤销",
-                Style::LabelMedium,
-                line,
-                Align::Start,
-                theme.ink_accent,
+            let undo = rect(
+                area.right() - 108.0,
+                area.y + 5.0,
+                102.0,
+                area.height - 10.0,
             );
-            let color = theme.on_ink.alpha(0.78);
+            let hover = self.hover(canvas, "undo", undo);
+            let round = if self.theme.glass { undo.height } else { 6.0 };
+            canvas.fill(undo, round, ink.alpha(0.12 * hover));
+            let line = rect(undo.x + 12.0, undo.y, undo.width - 24.0, undo.height);
+            canvas.text("撤销", Style::LabelMedium, line, Align::Start, accent);
+            let color = ink.alpha(0.78);
             canvas.text("Ctrl+Z", Style::Caption, line, Align::End, color);
             self.on_click(canvas, undo, Action::Undo);
         }
+    }
+
+    /// A message on glass. The panel leans in to the place where it is about to appear, and a
+    /// ripple runs across it as it lets go.
+    fn draw_glass_toast(&mut self, canvas: &mut Canvas) {
+        const LEAN: f32 = 0.36;
+        const RIPPLE: f32 = 1.1;
+        const RELEASE: f32 = 0.22;
+        let theme = self.theme;
+        let time = self.motion.time();
+        if let Some(toast) = &self.toast {
+            self.last_toast = Some((toast.text.clone(), toast.undo));
+            // Another message takes the place of the last one without a stir.
+            let start = if self.motion.is_enabled() { 0.0 } else { 10.0 };
+            self.toast_time.get_or_insert(start);
+        }
+        let is_shown = self.toast.is_some();
+        let Some((text, undo)) = self.last_toast.clone() else {
+            return;
+        };
+        let layout = canvas.layout(&text, Style::Label, self.frame.width - 96.0, 3);
+        let button = if undo { 108.0 } else { 0.0 };
+        let (width, height) = (layout.width + 32.0 + button, layout.height + 20.0);
+        let area = rect(
+            (self.frame.width - width) / 2.0,
+            self.frame.height - MARGIN - height,
+            width,
+            height,
+        );
+        let middle = (area.x + width / 2.0, area.y + height / 2.0);
+
+        if let Some(at) = self.toast_time {
+            let ease = |part: f32| smooth(0.0, 1.0, part);
+            let since = at - LEAN;
+            let (pull, crest) = if since < 0.0 {
+                let part = at / LEAN;
+                (ease(part) * part, (0.0, 0.0))
+            } else {
+                let part = (since / RIPPLE).min(1.0);
+                let reach = 420.0 * 1.15;
+                let front = (0.08 + 0.92 * (1.0 - (1.0 - part).powf(2.4))) * reach;
+                let strength = (1.0 - part).powf(1.2) * ease(since / 0.14) * ease(since / 0.12);
+                ((1.0 - since / RELEASE).max(0.0).powi(2), (front, strength))
+            };
+            if since < RIPPLE {
+                canvas.lean(&Lean {
+                    point: middle,
+                    span: 420.0,
+                    pull,
+                    haze: 24.0 * pull,
+                    crest: (crest.0, 28.0, crest.1),
+                });
+            }
+            let ends = since >= RIPPLE && !is_shown;
+            self.toast_time = Some(at + time.min(10.0)).filter(|_| !ends);
+            self.motion.go_on(since < RIPPLE);
+        }
+        // It grows once the panel is halfway in.
+        let is_due = is_shown && self.toast_time.is_none_or(|at| at >= LEAN / 2.0);
+        let goal = f32::from(u8::from(is_due));
+        let growth = self
+            .motion
+            .swing("toast size", 0.0, goal, Spring::new(16.0, 0.6));
+        let shown = self.motion.toggle("message", is_due, 24.0);
+        if shown <= 0.01 {
+            if !is_shown {
+                self.toast_time = self.toast_time.filter(|at| *at < LEAN + RIPPLE);
+            }
+            return;
+        }
+        // It leaves out of focus and slightly larger.
+        let (factor, blur) = if is_shown {
+            (0.8 + 0.2 * growth, 0.0)
+        } else {
+            (1.03 - 0.03 * shown, 10.0 * (1.0 - shown))
+        };
+        let opacity = canvas.opacity;
+        canvas.opacity *= shown;
+        canvas.zoom(factor, middle, |canvas| {
+            let radius = 22.0f32.min(height / 2.0);
+            theme.float_shadow(canvas, area, radius, 1.0);
+            canvas.glass(&theme.floating(area, radius, self.frame.full()));
+            canvas.blurred(blur, |canvas| {
+                self.draw_message(canvas, &layout, area, undo, [theme.text, theme.accent]);
+            });
+        });
         canvas.opacity = opacity;
     }
 
@@ -302,6 +413,9 @@ impl App {
     }
 
     pub fn draw_menu(&mut self, canvas: &mut Canvas) {
+        if self.theme.glass {
+            return self.draw_glass_menus(canvas);
+        }
         if let Some(mut menu) = self.leaving_menu.take() {
             let name = ("menu", menu.serial);
             let shown = self.motion.approach(name, 0.0, 0.0, 1.3 * FAST);
@@ -320,6 +434,127 @@ impl App {
             self.draw_menu_at(canvas, &mut menu, shown);
             self.menu = Some(menu);
         }
+    }
+
+    fn draw_glass_menus(&mut self, canvas: &mut Canvas) {
+        if let Some(mut menu) = self.leaving_menu.take() {
+            self.interactive = false;
+            let stays = self.draw_glass_menu(canvas, &mut menu, false);
+            self.interactive = true;
+            if stays {
+                self.leaving_menu = Some(menu);
+            }
+        }
+        if let Some(mut menu) = self.menu.take() {
+            self.on_click(canvas, self.frame.full(), Action::CloseMenu);
+            self.draw_glass_menu(canvas, &mut menu, true);
+            self.menu = Some(menu);
+        }
+    }
+
+    /// The button that a menu belongs to grows into the menu, thrown towards the side on which it
+    /// lies. Returns whether there is still something to see.
+    fn draw_glass_menu(&mut self, canvas: &mut Canvas, menu: &mut Menu, is_open: bool) -> bool {
+        const CLOSE: Spring = Spring::lasting(0.56, 0.1);
+        let theme = self.theme;
+        let (area, has_icons) = self.menu_area(canvas, menu);
+        let content = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
+        menu.scroll = menu.scroll.clamp(0.0, (content - area.height).max(0.0));
+        menu.visible = area.height;
+
+        let goal = f32::from(u8::from(is_open));
+        let serial = menu.serial;
+        let mut swing = |part: &str, period: f32, bounce: f32| {
+            let spring = if is_open {
+                Spring::lasting(period, bounce)
+            } else {
+                CLOSE
+            };
+            self.motion.swing((part, serial), 0.0, goal, spring)
+        };
+        let open = swing("menu", 0.94, 0.18);
+        // The side it is thrown to and its size, along the way to the button and across it.
+        let along = (swing("edge", 0.43, 0.47), swing("size", 0.33, 0.0));
+        let across = (
+            swing("edge across", 0.54, 0.28),
+            swing("size across", 0.58, 0.2),
+        );
+        if !is_open && open < 0.012 {
+            return false;
+        }
+        let far = open.clamp(0.0, 1.0);
+
+        let from = menu.anchor;
+        let apart = |start: f32, end: f32, other: f32, other_end: f32| {
+            start >= other_end - 0.5 || end <= other + 0.5
+        };
+        let is_apart_down = apart(area.y, area.bottom(), from.y, from.bottom());
+        let is_apart_across = apart(area.x, area.right(), from.x, from.right());
+        let is_down = is_apart_down || !is_apart_across;
+        let axis = |from: (f32, f32), to: (f32, f32), (edge, size): (f32, f32)| {
+            let half = |(_, length): (f32, f32)| length / 2.0;
+            let middle = |(start, length): (f32, f32)| start + length / 2.0;
+            let growth = half(to) - half(from);
+            let way = middle(to) - middle(from);
+            let one_sided = (way.abs() / growth.abs().max(1.0)).min(1.0);
+            let sized = mix(edge, size, one_sided);
+            let half = (half(from) + growth * sized).max(0.5);
+            let side = if way == 0.0 { 0.0 } else { way.signum() };
+            let middle = middle(from) + way * edge + one_sided * side * growth * (edge - sized);
+            (middle - half, 2.0 * half)
+        };
+        let (x, width) = axis(
+            (from.x, from.width),
+            (area.x, area.width),
+            if is_down { across } else { along },
+        );
+        let (y, height) = axis(
+            (from.y, from.height),
+            (area.y, area.height),
+            if is_down { along } else { across },
+        );
+        let body = rect(x, y, width, height);
+        // Round like a drop for most of the way.
+        let half = width.min(height) / 2.0;
+        let own = MENU_ROUND_GLASS.min(half);
+        let radius = mix(half, own, smooth(0.55, 0.85, far));
+
+        self.on_click(canvas, area, Action::Nothing);
+        let shown = smooth(0.0, 0.1, far);
+        let opacity = canvas.opacity;
+        canvas.opacity *= shown;
+        theme.float_shadow(canvas, body, radius, smooth(0.1, 0.7, far));
+        let frost = smooth(0.0, 0.3, far);
+        let lens = theme.floating(body, radius, self.frame.full());
+        canvas.glass(&Lens {
+            tint: lens.tint * frost,
+            frost_mix: lens.frost_mix * frost,
+            ..lens
+        });
+        // What is written on it comes into focus as the glass settles.
+        let text = if is_open {
+            smooth(0.3, 0.7, far)
+        } else {
+            smooth(0.55, 0.95, far)
+        };
+        if text > 0.0 {
+            canvas.opacity = opacity * text;
+            let clip = self.clip;
+            self.clip = area;
+            let size = 1.0 - 0.22 * (1.0 - far).powf(1.5) * (1.0 - text);
+            let origin = (x + width / 2.0, y + height / 2.0);
+            let inside = body.intersect(&area).inset(1.0);
+            canvas.clip(inside, |canvas| {
+                canvas.zoom(size, origin, |canvas| {
+                    canvas.blurred(8.0 * (1.0 - text), |canvas| {
+                        self.draw_menu_items(canvas, menu, area, has_icons, 1.0);
+                    });
+                });
+            });
+            self.clip = clip;
+        }
+        canvas.opacity = opacity;
+        true
     }
 
     /// Where a menu is with all of its items, and whether they have a column for icons.
@@ -413,7 +648,8 @@ impl App {
             } else {
                 theme.tinted
             };
-            canvas.fill(highlight, 6.0, color.fade(light));
+            let round = if theme.glass { 13.0 } else { 6.0 };
+            canvas.fill(highlight, round, color.fade(light));
         }
 
         let opacity = canvas.opacity;
@@ -462,8 +698,11 @@ impl App {
     }
 
     /// `on` is 0 to 1.
-    fn draw_checkbox(&self, canvas: &mut Canvas, area: Rect, on: f32) {
+    fn draw_checkbox(&mut self, canvas: &mut Canvas, area: Rect, on: f32) {
         let theme = self.theme;
+        if theme.glass {
+            return self.draw_glass_checkbox(canvas, area, on);
+        }
         canvas.stroke(area, 4.5, theme.tertiary.fade(1.0 - on), 1.4);
         canvas.fill(area, 4.5, theme.primary.fade(on));
         if on > 0.0 {
@@ -521,19 +760,35 @@ impl App {
 
     pub fn draw_dialog(&mut self, canvas: &mut Canvas) {
         let theme = self.theme;
+        let is_open = self.dialog.is_some();
+        // On glass it leaves as softly as it came.
+        if theme.glass && !is_open && self.leaving_dialog.is_some() {
+            self.interactive = false;
+            std::mem::swap(&mut self.dialog, &mut self.leaving_dialog);
+        }
         let Some(dialog) = &self.dialog else { return };
         let (title, message, confirm) =
             (dialog.title.clone(), dialog.message.clone(), dialog.confirm);
         let (has_field, danger) = (dialog.field.is_some(), dialog.danger);
         let needs_control = dialog.needs_control;
 
-        let open = self.motion.approach(("dialog", &title), 0.0, 1.0, FAST);
+        let goal = f32::from(u8::from(is_open));
+        let open = self.motion.approach(
+            ("dialog", &title),
+            0.0,
+            goal,
+            if is_open { FAST } else { 34.0 },
+        );
+        if !is_open && open < 0.02 {
+            (self.dialog, self.interactive) = (None, true);
+            return;
+        }
         let page = self.frame.full();
         canvas.fill(page, 0.0, theme.veil.fade(open));
         self.on_click(canvas, page, Action::Nothing);
 
         const PADDING: f32 = 20.0;
-        const ROUNDING: f32 = 12.0;
+        let rounding = if theme.glass { 30.0 } else { 12.0 };
         let width = 308.0;
         let inner = width - 2.0 * PADDING;
         let heading = canvas.layout(&title, Style::Heading, inner, 3);
@@ -550,10 +805,24 @@ impl App {
         let opacity = canvas.opacity;
         canvas.opacity *= open;
         let center = (self.frame.width / 2.0, area.y + height / 2.0);
-        canvas.zoom(0.96 + 0.04 * open, center, |canvas| {
-            canvas.shadow(area.offset(0.0, 12.0), ROUNDING, 32.0, theme.shade * 1.5);
-            canvas.fill(area, ROUNDING, theme.surface);
-            canvas.stroke(area, ROUNDING, theme.rim, 1.0);
+        let size = if theme.glass {
+            let spring = Spring::new(16.0, 0.6);
+            let start = if is_open { 0.92 } else { 0.97 };
+            let goal = if is_open { 1.0 } else { 0.97 };
+            self.motion
+                .swing(("dialog size", &title), start, goal, spring)
+        } else {
+            0.96 + 0.04 * open
+        };
+        canvas.zoom(size, center, |canvas| {
+            if theme.glass {
+                theme.float_shadow(canvas, area, rounding, 1.4);
+                canvas.glass(&theme.floating(area, rounding, page));
+            } else {
+                canvas.shadow(area.offset(0.0, 12.0), rounding, 32.0, theme.shade * 1.5);
+                canvas.fill(area, rounding, theme.surface);
+                canvas.stroke(area, rounding, theme.rim, 1.0);
+            }
             let x = area.x + PADDING;
             canvas.draw_layout(&heading, x, area.y + PADDING - 2.0, theme.text);
             let y = area.y + PADDING + heading.height + 8.0;
@@ -577,6 +846,10 @@ impl App {
             self.draw_button(canvas, cancel, "取消\tEsc", Button::Plain, Action::Cancel);
         });
         canvas.opacity = opacity;
+        if !is_open {
+            std::mem::swap(&mut self.dialog, &mut self.leaving_dialog);
+            self.interactive = true;
+        }
     }
 
     /// First start: introduces Xuan and asks whether it may use Win+V.
@@ -638,8 +911,8 @@ impl App {
             };
             let fill = theme.sheet.mix(theme.sheet_hover, hover);
             let line = theme.outline.fade(1.5).mix(theme.primary, hover);
-            canvas.fill(card, ROUND, fill);
-            canvas.stroke(card, ROUND, line, 1.0);
+            canvas.fill(card, theme.slip, fill);
+            canvas.stroke(card, theme.slip, line, 1.0);
             let inner = rect(LEFT, card.y, space, card.height);
             let middle = card.y + 34.0;
             let width = keys_width(canvas, keys, 32.0);

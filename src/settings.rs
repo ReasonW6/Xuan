@@ -10,6 +10,8 @@ pub enum Material {
     Mica = 0,
     MicaAlt = 1,
     Acrylic = 2,
+    /// Drawn by the panel itself, together with controls that look and move like glass.
+    Glass = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +65,7 @@ pub struct Settings {
     /// How strongly the theme color covers the material, 0 to 1.
     pub mica_tint: f32,
     pub acrylic_tint: f32,
+    pub glass_tint: f32,
     pub theme: Theme,
     pub panel_size: PanelSize,
     pub autostart: bool,
@@ -91,6 +94,7 @@ impl Default for Settings {
             material: Material::Mica,
             mica_tint: 0.0,
             acrylic_tint: 0.55,
+            glass_tint: 0.6,
             theme: Theme::System,
             panel_size: PanelSize::default(),
             autostart: true,
@@ -139,12 +143,26 @@ impl Settings {
         }
     }
 
-    pub fn tint(&self) -> f32 {
-        if self.material == Material::Acrylic {
-            self.acrylic_tint
-        } else {
-            self.mica_tint
+    /// How strongly the theme color covers this material.
+    pub fn tint_of(&self, material: Material) -> f32 {
+        match material {
+            Material::Mica | Material::MicaAlt => self.mica_tint,
+            Material::Acrylic => self.acrylic_tint,
+            Material::Glass => self.glass_tint,
         }
+    }
+
+    pub fn set_tint(&mut self, tint: f32) {
+        let value = match self.material {
+            Material::Mica | Material::MicaAlt => &mut self.mica_tint,
+            Material::Acrylic => &mut self.acrylic_tint,
+            Material::Glass => &mut self.glass_tint,
+        };
+        *value = tint;
+    }
+
+    pub fn tint(&self) -> f32 {
+        self.tint_of(self.material)
     }
 
     pub fn excludes(&self, program: &Path) -> bool {
@@ -168,6 +186,7 @@ impl Settings {
         visit("material", &mut self.material)?;
         visit("mica_tint", &mut self.mica_tint)?;
         visit("acrylic_tint", &mut self.acrylic_tint)?;
+        visit("glass_tint", &mut self.glass_tint)?;
         visit("theme", &mut self.theme)?;
         visit("panel_size", &mut self.panel_size)?;
         visit("autostart", &mut self.autostart)?;
@@ -252,6 +271,7 @@ impl Field for Material {
         *self = match text {
             "1" => Self::MicaAlt,
             "2" => Self::Acrylic,
+            "3" => Self::Glass,
             _ => Self::Mica,
         };
     }
@@ -370,6 +390,7 @@ mod tests {
                 height: 700,
             },
             acrylic_tint: 0.25,
+            glass_tint: 0.75,
             sequence_shortcut: Shortcut {
                 modifiers: 6,
                 key: 0x51,

@@ -58,6 +58,7 @@ cargo fmt
 - 窗口过程只把消息放进 `EVENTS` 队列，随后由 `App::handle` 依次处理，避免 Windows 回调时重入。
 - 界面是即时模式：`App::draw` 每帧重新画出全部内容，控件在绘制时用 `on_click(区域, Action)` 登记自己可以点击的位置，后画的在上层。没有控件树，状态都在 `App` 中。`App` 的方法按页面分在 `list.rs`、`preview.rs`、`edit.rs`、`options.rs` 和 `overlay.rs`。
 - 动画值按名称保存在 `Motion` 中，绘制时取当前值；没有动画也没有变化时不绘制。
+- 液态玻璃（`Material::Glass`）的着色器在 `glass.hlsl`，由 `build.rs` 编译，`glass.rs` 负责调用；控件的玻璃样式和触感在 `liquid.rs`，面板下面的桌面和阴影在 `desktop.rs`。玻璃折射它之前画的内容，所以绘制顺序会影响结果；下面只有面板的玻璃用 `still_glass`，不变时不重画。见 [ADR 0004](docs/adr/0004-liquid-glass-on-a-desktop-picture.md)。
 - 界面坐标是与缩放无关的像素。`scale` 只用于换算窗口大小、对齐到实际像素，以及按显示大小准备图片。
 - 读取磁盘、网络路径或系统图标等慢操作交给 `loader.rs` 的线程，结果以 `Loaded` 返回。返回时条目可能已被修改、删除或合并，使用前要检查；图片的请求和结果带同一个编号（`App::ticket`），编号不再有人等待的结果直接丢弃。大图逐个读取，访问网络驱动器和保存图片各用一个线程，都不会让其他请求等待。
 - 条目看起来像什么（代码、颜色、链接、图片等）由 `look.rs` 判断，比 `Kind` 更细。

@@ -5,29 +5,31 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, KillTimer, SW_HIDE, SetTimer, ShowWindow,
+    GetForegroundWindow, IsWindowVisible, KillTimer, SW_HIDE, SetTimer, ShowWindow,
 };
 
-use super::canvas::{Align, Bitmap, Canvas, Rect, rect};
+use super::canvas::{Align, Backdrop, Bitmap, Canvas, Rect, rect};
+use super::desktop::{Camera, Screen, Shadow};
 use super::edit::{Command, Editor, Opening};
 use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
 use super::icons::Icon;
+use super::liquid::{TabDrag, Touch};
 use super::list::file_name;
 use super::list::{ListPicture, Row};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
 use super::look::{Passage, has_files, is_picture};
-use super::motion::{FAST, Motion, SMOOTH};
+use super::motion::{FAST, Motion, SMOOTH, Spring};
 use super::options::{Choice, Options};
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
 use super::preview::Preview;
 use super::sample::Samples;
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
-use super::{Event, KeyPress, TIMER_TIP, apply_material};
+use super::{Event, KeyPress, TIMER_TIP, apply_material, screen_around};
 use crate::arguments::Arguments;
 use crate::clipboard::{self, Content};
 use crate::hint::Hint;
@@ -141,6 +143,13 @@ pub struct App {
     /// The settings as this process last read or wrote them.
     pub stored: Settings,
     pub theme: Theme,
+    /// What is below the panel while that is made of glass, and whether it may look different now.
+    pub screen: Option<Screen>,
+    camera: Camera,
+    is_uncovered: bool,
+    /// Where the panel was when its glass was made, and with which tint.
+    glass_at: Option<(RECT, Theme, f32)>,
+    shadow: Option<Shadow>,
     pub motion: Motion,
     pub loader: Loader,
 
@@ -190,7 +199,11 @@ pub struct App {
     /// Counts all menus.
     pub menus: u32,
     pub dialog: Option<Dialog>,
+    /// The last one while it fades out, which it only does on glass.
+    pub leaving_dialog: Option<Dialog>,
     pub toast: Option<Toast>,
+    /// Seconds since the panel began to lean in to a message.
+    pub toast_time: Option<f32>,
     /// Text of the last message and whether it could be undone, while it moves out.
     pub last_toast: Option<(String, bool)>,
     /// The button below the mouse that has an explanation.
@@ -220,6 +233,12 @@ pub struct App {
     pub unreadable: HashSet<i64>,
 
     pub mouse: Option<(f32, f32)>,
+    /// Where it was before it left the panel, and where a button was pressed last.
+    pub last_mouse: Option<(f32, f32)>,
+    pub pressed_at: (f32, f32),
+    /// What the pieces of glass are doing, by their names.
+    pub touches: HashMap<u64, Touch>,
+    pub tab_drag: Option<TabDrag>,
     /// Whether the mouse was used more recently than the keys that select entries.
     pub by_mouse: bool,
     pub hits: Vec<(Rect, Action)>,
@@ -267,6 +286,11 @@ impl App {
             frame,
             resized: false,
             theme: Theme::new(&settings),
+            screen: None,
+            camera: Camera::new(),
+            is_uncovered: false,
+            glass_at: None,
+            shadow: None,
             motion: Motion::new(),
             loader: Loader::start(window),
             entries: Vec::new(),
@@ -297,7 +321,9 @@ impl App {
             leaving_menu: None,
             menus: 0,
             dialog: None,
+            leaving_dialog: None,
             toast: None,
+            toast_time: None,
             last_toast: None,
             tip: None,
             tip_visible: false,
@@ -316,6 +342,10 @@ impl App {
             examined: HashSet::new(),
             unreadable: HashSet::new(),
             mouse: None,
+            last_mouse: None,
+            pressed_at: (0.0, 0.0),
+            touches: HashMap::new(),
+            tab_drag: None,
             by_mouse: false,
             hits: Vec::new(),
             explained: Vec::new(),
@@ -580,9 +610,108 @@ impl App {
         self.clip = self.frame.full();
         let tip = self.tip.take();
         canvas.set_inks(&self.theme);
-        canvas.frame(self.theme.backdrop, |canvas| self.draw_content(canvas))?;
+        self.make_glass(canvas)?;
+        let backdrop = if self.theme.glass {
+            Backdrop::Glass(self.theme.corner)
+        } else {
+            Backdrop::Color(self.theme.backdrop)
+        };
+        canvas.frame(backdrop, |canvas| self.draw_content(canvas))?;
+        self.set_stance(canvas)?;
+        self.retain_touches();
         self.schedule_tip(tip);
         Ok(())
+    }
+
+    /// Takes over what the panel begins with, so that it is not made again.
+    pub fn begin_on(&mut self, screen: Screen) {
+        self.screen = Some(screen);
+        self.glass_at = Some((self.window_area(), self.theme, self.settings.glass_tint));
+    }
+
+    /// Makes the panel a piece of glass where it is now, if it should be one.
+    fn make_glass(&mut self, canvas: &mut Canvas) -> win::Result<()> {
+        if !self.theme.glass {
+            if self.glass_at.take().is_some() {
+                canvas.set_panel(None)?;
+                (self.screen, self.shadow) = (None, None);
+                self.camera = Camera::new();
+            }
+            return Ok(());
+        }
+        let area = self.window_area();
+        let around = screen_around(area);
+        let mut is_new = false;
+        while let Some(picture) = self.camera.next() {
+            // Without a new one the last one is still better than none.
+            if let Ok(picture) = picture {
+                self.screen = Some(picture);
+                is_new = true;
+            } else if !self
+                .screen
+                .as_ref()
+                .is_some_and(|screen| screen.is_enough(area, around))
+            {
+                // Asking again and again would not help.
+                self.screen = Some(Screen::plain(around, self.theme.pane));
+                is_new = true;
+            }
+        }
+        let color = self.theme.pane;
+        let window = self.window;
+        // After a change from another material. Anything but glass would only flash up.
+        let screen = self.screen.get_or_insert_with(|| {
+            let picture = Screen::capture_below(area, around, &[window]);
+            picture.unwrap_or_else(|_| Screen::plain(around, color))
+        });
+        let is_enough = screen.is_enough(area, around);
+        if (!is_enough || self.is_uncovered) && !self.camera.is_busy() {
+            self.is_uncovered = false;
+            // A panel that has moved once will move on.
+            let wanted = if is_enough { screen.area() } else { around };
+            let mut windows = vec![window];
+            windows.extend(self.shadow.as_ref().map(|shadow| shadow.window));
+            self.camera.take(wanted, &windows);
+        }
+        let state = (area, self.theme, self.settings.glass_tint);
+        if self.glass_at != Some(state) || is_new {
+            let whole = self.frame.full();
+            let lens = self.theme.panel(whole, self.settings.glass_tint);
+            canvas.set_panel(Some((&screen.below(area), &lens)))?;
+            self.glass_at = Some(state);
+        }
+        Ok(())
+    }
+
+    /// Glass comes up as a whole, and its shadow with it.
+    fn set_stance(&mut self, canvas: &mut Canvas) -> win::Result<()> {
+        if !self.theme.glass {
+            return canvas.set_stance(1.0, 1.0);
+        }
+        let is_open = !self.closing;
+        let open = self.openness();
+        let goal = if is_open { 1.0 } else { 0.97 };
+        let spring = Spring::new(16.0, 0.6);
+        let size = self.motion.swing("size", 0.94, goal, spring);
+        // The window ends where the panel does.
+        canvas.set_stance(size.min(1.0), open)?;
+        let is_visible = unsafe { IsWindowVisible(self.window) }.as_bool();
+        if is_visible && self.shadow.is_none() {
+            self.shadow = Shadow::new().ok();
+        }
+        let area = self.window_area();
+        if let Some(shadow) = self.shadow.as_mut().filter(|_| is_visible) {
+            let shape = (self.theme.corner * self.scale, self.scale);
+            // A panel without its shadow is still usable.
+            let _ = shadow.place(self.window, area, shape, self.theme.dark, open);
+        }
+        Ok(())
+    }
+
+    /// 0 to 1 while the panel appears, and back while it closes.
+    fn openness(&mut self) -> f32 {
+        let goal = f32::from(u8::from(!self.closing));
+        self.motion.approach("open", 0.35, goal, 20.0)
     }
 
     /// Tips wait for the mouse to rest, but the next one follows at once.
@@ -604,11 +733,13 @@ impl App {
     }
 
     fn draw_content(&mut self, canvas: &mut Canvas) {
-        let open = self
-            .motion
-            .approach("open", 0.35, f32::from(u8::from(!self.closing)), 20.0);
+        let mut open = self.openness();
         if self.closing && open < 0.06 {
             self.finished = true;
+        }
+        if self.theme.glass {
+            // Its content does not move on the panel, but with it.
+            open = 1.0;
         }
         let rise = (1.0 - open) * if self.closing { 6.0 } else { 14.0 };
         let covered = self.menu.is_some() || self.dialog.is_some();
@@ -704,7 +835,8 @@ impl App {
                     _ => self.drag.is_some(),
                 };
                 let changed = self.touched() != before || self.by_mouse != was_by_mouse;
-                self.dirty = was_dirty || drags || changed;
+                // Light follows the mouse on glass.
+                self.dirty = was_dirty || drags || changed || (self.theme.glass && moved);
             }
             Event::MouseLeave => self.mouse = None,
             Event::MouseDown(x, y) => self.mouse_down(x, y),
@@ -712,6 +844,12 @@ impl App {
                 self.mouse = Some((x, y));
                 self.finish_drag();
                 let pressed = self.pressed.take();
+                if let Some(tab) = self.tab_drag.take() {
+                    if !tab.is_chosen {
+                        self.perform(tab.action);
+                    }
+                    return;
+                }
                 if let Some(action) =
                     pressed.filter(|action| self.action_at(x, y).as_ref() == Some(action))
                 {
@@ -736,6 +874,12 @@ impl App {
             Event::Deactivated => {
                 if self.is_left() && matches!(self.view, View::List | View::Preview) {
                     self.close();
+                }
+            }
+            Event::Uncovered => {
+                self.is_uncovered = true;
+                if let Some(shadow) = &mut self.shadow {
+                    shadow.follow();
                 }
             }
             Event::Refresh => {
@@ -835,6 +979,7 @@ impl App {
 
     fn mouse_down(&mut self, x: f32, y: f32) {
         self.mouse = Some((x, y));
+        self.pressed_at = (x, y);
         self.by_mouse = true;
         self.tip_visible = false;
         let action = self.action_at(x, y);
@@ -1578,7 +1723,7 @@ impl App {
     }
 
     pub fn close_dialog(&mut self) {
-        self.dialog = None;
+        self.leaving_dialog = self.dialog.take().filter(|_| self.theme.glass);
         self.set_focus(self.page_focus());
     }
 

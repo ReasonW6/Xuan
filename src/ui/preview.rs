@@ -10,8 +10,7 @@ use super::edit::can_change;
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
 use super::list::{
-    BESIDE_ICON, CORNER, RADIUS, SOURCE_ICON, describe_day, describe_time, file_name, local_time,
-    site_letter,
+    BESIDE_ICON, SOURCE_ICON, describe_day, describe_time, file_name, local_time, site_letter,
 };
 use super::loader::{Original, Request, View};
 use super::look::{Look, has_files, is_code, split_link};
@@ -281,7 +280,7 @@ impl App {
             .approach(("preview", entry.id), 0.0, preview.scroll, SMOOTH);
         let clip = self.clip;
         self.clip = clip.intersect(&self.frame.sheet());
-        canvas.fill(self.frame.sheet(), RADIUS, theme.sheet);
+        canvas.fill(self.frame.sheet(), theme.slip, theme.sheet);
         // Clips have square corners, so the content stays clear of the round ones of the sheet.
         let visible = rect(
             self.frame.sheet().x,
@@ -426,7 +425,7 @@ impl App {
                     self.finish_preview(canvas, &entry, preview, scroll, clip);
                     return;
                 };
-                let radius = picture_radius(size);
+                let radius = picture_radius(size, theme.inner);
                 // Long ones move behind a frame.
                 let visible = area.intersect(&stage);
                 canvas.part(bitmap, area, visible, radius);
@@ -514,7 +513,7 @@ impl App {
         clip: Rect,
     ) {
         let theme = self.theme;
-        canvas.stroke(self.frame.sheet(), RADIUS, theme.edge, 1.0);
+        canvas.stroke(self.frame.sheet(), theme.slip, theme.edge, 1.0);
         self.clip = clip;
         self.draw_sheet_scrollbar(canvas, scroll, preview.height);
 
@@ -542,7 +541,7 @@ impl App {
             let area = rect(start, star.y, star.width, star.height);
             self.draw_icon_button(canvas, "preview", area, icon, tip, action);
         }
-        let x = back.right() + 1.0;
+        let x = back.right() + self.theme.beside_back();
         let header = self.frame.header();
         let line = rect(x, header.y - 1.0, start - 6.0 - x, 22.0);
         let look = Look::of(entry);
@@ -594,8 +593,8 @@ impl App {
             sheet.width,
             sheet.height - 4.0 * VALUE - AROUND,
         );
-        canvas.fill(swatch, CORNER, color);
-        canvas.stroke(swatch, CORNER, theme.outline, 1.0);
+        canvas.fill(swatch, theme.inner, color);
+        canvas.stroke(swatch, theme.inner, theme.outline, 1.0);
         if let Some(written) = written {
             let (white, black) = contrast(color);
             let ink = Color::hex(if white > black { 0xffffff } else { 0x000000 });
@@ -697,8 +696,8 @@ impl App {
 }
 
 /// Small pictures keep nearly all of their corners.
-pub fn picture_radius(size: [f32; 2]) -> f32 {
-    (size[0].min(size[1]) * 0.1).min(CORNER)
+pub fn picture_radius(size: [f32; 2], most: f32) -> f32 {
+    (size[0].min(size[1]) * 0.1).min(most)
 }
 
 /// Facts with a dot between them, as in the list.

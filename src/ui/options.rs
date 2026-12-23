@@ -13,13 +13,12 @@ use super::app::{Action, App, Focus, View};
 use super::canvas::{Align, BOTTOM_FADE, Canvas, Color, Edge, Rect, Style, TOP_FADE, rect};
 use super::field::Field;
 use super::icons::Icon;
-use super::list::RADIUS;
 use super::loader::{Done, Request};
 use super::motion::SMOOTH;
 use super::overlay::{Dialog, DialogKind, MenuItem};
 use super::preview::{format_size, shorten_path};
 use super::sample;
-use super::widgets::{Button, CARET, KNOB, MARGIN, ROUND, Tab, keys_width};
+use super::widgets::{Button, CARET, KNOB, MARGIN, Tab, keys_width};
 use crate::settings::{Material, PanelSize, Settings, Shortcut, Theme};
 use crate::store::{self, Store};
 use crate::win::{self, Lock, Result};
@@ -216,7 +215,7 @@ impl App {
         } else {
             let back = self.frame.back();
             self.draw_header_button(canvas, back, Icon::Back, "返回\tEsc", Action::Back);
-            title.x = back.right() + 1.0;
+            title.x = back.right() + theme.beside_back();
         }
         canvas.text("设置", Style::Name, title, Align::Start, theme.text);
 
@@ -256,8 +255,8 @@ impl App {
     fn sheet(&self, canvas: &mut Canvas, y: f32, height: f32) -> Rect {
         let area = rect(MARGIN, y, self.frame.width - 2.0 * MARGIN, height);
         let area = canvas.snap(area);
-        canvas.fill(area, RADIUS, self.theme.sheet);
-        canvas.stroke(area, RADIUS, self.theme.edge, 1.0);
+        canvas.fill(area, self.theme.slip, self.theme.sheet);
+        canvas.stroke(area, self.theme.slip, self.theme.edge, 1.0);
         area
     }
 
@@ -298,11 +297,10 @@ impl App {
         let y = title(canvas, y + 6.0, "主题");
         let sheet = self.sheet(canvas, y, 110.0);
         let inner = rect(sheet.x + PADDING, sheet.y, sheet.width - 2.0 * PADDING, 0.0);
-        // Three choices side by side, each with a picture of it.
-        let width = (inner.width - 2.0 * 10.0) / 3.0;
-        let card = |index: usize, y: f32| {
-            let x = inner.x + (width + 10.0) * index as f32;
-            rect(x, y, width, CARD)
+        // Choices side by side, each with a picture of it.
+        let card = |count: usize, index: usize, y: f32| {
+            let width = (inner.width - 10.0 * (count - 1) as f32) / count as f32;
+            rect(inner.x + (width + 10.0) * index as f32, y, width, CARD)
         };
         for (index, (label, choice)) in [
             ("浅色", Theme::Light),
@@ -312,7 +310,7 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let area = card(index, sheet.y + 14.0);
+            let area = card(3, index, sheet.y + 14.0);
             // The third one is half light and half dark.
             let half = (area.width / 2.0).round();
             let (left, right) = match choice {
@@ -334,11 +332,12 @@ impl App {
             ("云母", Material::Mica),
             ("云母 Alt", Material::MicaAlt),
             ("亚克力", Material::Acrylic),
+            ("液态玻璃", Material::Glass),
         ]
         .into_iter()
         .enumerate()
         {
-            let area = card(index, sheet.y + 14.0);
+            let area = card(4, index, sheet.y + 14.0);
             let samples = &mut self.samples;
             sample::draw(canvas, samples, area, choice, &self.settings, &theme);
             let chosen = self.settings.material == choice;
@@ -445,8 +444,8 @@ impl App {
                 let text = "请按新的快捷键…";
                 let width = canvas.layout(text, Style::Label, 200.0, 1).width + 24.0;
                 let area = rect(right - width, middle - 16.0, width, 32.0);
-                canvas.fill(area, ROUND, theme.tinted);
-                canvas.stroke(area, ROUND, theme.primary, 1.5);
+                canvas.fill(area, theme.round, theme.tinted);
+                canvas.stroke(area, theme.round, theme.primary, 1.5);
                 canvas.text(text, Style::Label, area, Align::Center, theme.accent);
             } else {
                 let keys = shortcut_keys(shortcut);
@@ -455,8 +454,8 @@ impl App {
                 let width = keys_width(canvas, &keys, 20.0) + 14.0;
                 let area = rect(right - width, middle - 16.0, width, 32.0);
                 let line = theme.outline.fade(1.5).mix(theme.primary, hover);
-                canvas.fill(area, ROUND, theme.field);
-                canvas.stroke(area, ROUND, line, 1.0);
+                canvas.fill(area, theme.round, theme.field);
+                canvas.stroke(area, theme.round, line, 1.0);
                 self.draw_keys(canvas, &keys, area.right() - 7.0, middle, 20.0);
                 self.explain(canvas, row, "单击更换");
             }
@@ -645,12 +644,8 @@ impl App {
     }
 
     pub fn change_tint(&mut self, tint: f32) {
-        let value = match self.settings.material {
-            Material::Acrylic => &mut self.settings.acrylic_tint,
-            _ => &mut self.settings.mica_tint,
-        };
         // Steps of one percent.
-        *value = (tint * 100.0).round() / 100.0;
+        self.settings.set_tint((tint * 100.0).round() / 100.0);
         self.apply_appearance();
     }
 
