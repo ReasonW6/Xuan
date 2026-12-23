@@ -10,7 +10,8 @@ use super::edit::can_change;
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
 use super::list::{
-    BESIDE_ICON, CORNER, RADIUS, SOURCE_ICON, describe_time, file_name, local_time, site_letter,
+    BESIDE_ICON, CORNER, RADIUS, SOURCE_ICON, describe_day, describe_time, file_name, local_time,
+    site_letter,
 };
 use super::loader::{Original, Request, View};
 use super::look::{Look, has_files, is_code, split_link};
@@ -31,6 +32,9 @@ const BETWEEN_PARAGRAPHS: f32 = 11.0;
 /// Sentences up to this length are shown large.
 const SHORT: usize = 60;
 const FILE_ROW: f32 = 52.0;
+/// The same with the folder of the file below its name.
+const FILE_IN_FOLDER: f32 = 70.0;
+/// The folder above files that share it.
 const FOLDER_ROW: f32 = 40.0;
 /// Direct2D draws nothing larger.
 const MAX_PICTURE: f32 = 16_000.0;
@@ -38,10 +42,11 @@ const MAX_PICTURE: f32 = 16_000.0;
 enum Body {
     /// The layouts of its paragraphs, or of the whole text if that is shown exactly as it is.
     Text(Document, Vec<Layout>),
-    /// A sentence, or an address with the letter of its site.
-    Short(String, Option<Layout>),
+    /// A sentence, or an address with the letter of its site. Its lines are balanced for a width.
+    Short(String, Option<(f32, Layout)>),
     Code(String, Option<Layout>),
-    Color(Color),
+    /// A color, and how it was written if that is none of the ways below it.
+    Color(Color, Option<String>),
     Image(Picture),
     /// They are in this folder, if it is the same for all of them.
     Files(Vec<ListedFile>, Option<PathBuf>),
@@ -140,10 +145,9 @@ impl Preview {
                 let plain = payload(Format::Text)?.map(text).unwrap_or_default();
                 let rich = payload(Format::Html)?.map(|data| html::parse(&data));
                 if let Look::Color(color, text) = Look::of(entry) {
-                    // The first of the notations below is often what was copied.
                     let is_shown = notations(color).iter().any(|(_, value)| *value == text);
-                    let details = if is_shown { contrast(color) } else { text };
-                    return Ok(Self::new(entry.id, Body::Color(color), details));
+                    let body = Body::Color(color, (!is_shown).then_some(text));
+                    return Ok(Self::new(entry.id, body, describe_contrast(color)));
                 }
                 // Some programs provide HTML that contains nothing readable.
                 let document = rich.filter(|document| !document.text.trim().is_empty());
@@ -152,17 +156,22 @@ impl Preview {
                     runs: Vec::new(),
                 });
                 let mut details = format!("{} 个字符", entry.length);
+                // Browsers copy addresses with emphasis that says nothing.
+                if entry.kind == Kind::Link {
+                    let body = Body::Short(plain.trim().to_owned(), None);
+                    return Ok(Self::new(entry.id, body, details));
+                }
                 if entry.length > MAX_LENGTH {
                     details += " · 只显示开头";
                 }
                 // Editors copy code as HTML too, but the original keeps its indentation.
-                if entry.kind == Kind::Text && is_code(&plain) {
+                if is_code(&plain) {
                     let code = plain.chars().take(MAX_LENGTH).collect();
                     let count = plain.trim_end().lines().count();
                     let details = format!("{count} 行 · {details}");
                     (Body::Code(code, None), details)
                 } else if document.runs.is_empty()
-                    && entry.length <= if entry.kind == Kind::Link { 200 } else { SHORT }
+                    && entry.length <= SHORT
                     && !document.text.trim().contains('\n')
                 {
                     (Body::Short(document.text.trim().to_owned(), None), details)
@@ -299,17 +308,12 @@ impl App {
                         layout
                     }));
                 }
-                let color = if entry.kind == Kind::Link {
-                    theme.accent
-                } else {
-                    theme.text
-                };
                 let mut y = y;
                 canvas.clip(visible, |canvas| {
                     for layout in layouts.iter_mut() {
                         layout.fit(width);
                         if y < visible.bottom() && y + layout.height > visible.y {
-                            canvas.draw_layout(layout, x, y, color);
+                            canvas.draw_layout(layout, x, y, theme.text);
                         }
                         y += layout.height + BETWEEN_PARAGRAPHS;
                     }
@@ -317,7 +321,7 @@ impl App {
                 let top = self.frame.sheet().y + PADDING - scroll;
                 preview.height = y - BETWEEN_PARAGRAPHS - top + 2.0 * PADDING;
             }
-            Body::Short(text, layout) => {
+            Body::Short(text, balanced) => {
                 let ends_wide = text.ends_with(|end| "，。、；：！？".contains(end));
                 let is_link = entry.kind == Kind::Link;
                 let (style, space) = if is_link {
@@ -325,29 +329,37 @@ impl App {
                 } else {
                     (Style::Large, width - 8.0)
                 };
-                // Lines are only balanced for the width that the panel has now.
-                let text = layout.get_or_insert_with(|| canvas.document(text, style, space));
-                text.balance(space);
-                preview.height = 0.0;
-                let above = if is_link { 108.0 } else { 0.0 };
-                let sheet = self.frame.sheet();
-                // A little above the middle looks centered.
-                let y = sheet.y + (sheet.height - above - text.height) * 0.46;
-                if is_link {
-                    let (site, _) = split_link(&entry.preview);
-                    let middle = sheet.x + sheet.width / 2.0;
-                    let tile = rect(middle - 28.0, y, 56.0, 56.0);
-                    canvas.fill(tile, 14.0, theme.tinted);
-                    let letter = site_letter(site);
-                    canvas.text(&letter, Style::Title, tile, Align::Center, theme.accent);
-                    let line = rect(x, tile.bottom() + 16.0, width, 24.0);
-                    canvas.text(site, Style::Heading, line, Align::Center, theme.text);
+                let (balance, text) =
+                    balanced.get_or_insert_with(|| (0.0, canvas.document(text, style, space)));
+                if *balance != space {
+                    text.balance(space);
+                    *balance = space;
                 }
+                let above = if is_link { 108.0 } else { 0.0 };
+                let height = above + text.height;
+                preview.height = height + 2.0 * PADDING;
+                let sheet = self.frame.sheet();
+                let y = if preview.height > sheet.height {
+                    y
+                } else {
+                    // A little above the middle looks centered.
+                    sheet.y + (sheet.height - height) * 0.46
+                };
                 let color = if is_link { theme.secondary } else { theme.text };
                 // More than half of a wide mark is empty, so the text would look shifted.
                 let shift = if ends_wide { style.size() * 0.6 } else { 0.0 };
                 let left = sheet.x + (sheet.width - text.width + shift) / 2.0;
                 canvas.clip(visible, |canvas| {
+                    if is_link {
+                        let (site, _) = split_link(&entry.preview);
+                        let middle = sheet.x + sheet.width / 2.0;
+                        let tile = rect(middle - 28.0, y, 56.0, 56.0);
+                        canvas.fill(tile, 14.0, theme.tinted);
+                        let letter = site_letter(site);
+                        canvas.text(&letter, Style::Title, tile, Align::Center, theme.accent);
+                        let line = rect(x, tile.bottom() + 16.0, width, 24.0);
+                        canvas.text(site, Style::Heading, line, Align::Center, theme.text);
+                    }
                     canvas.draw_layout(text, left, y + above, color)
                 });
             }
@@ -359,9 +371,9 @@ impl App {
                     canvas.draw_layout(layout, x, y, theme.text)
                 });
             }
-            Body::Color(color) => {
+            Body::Color(color, written) => {
                 preview.height = 0.0;
-                self.draw_color(canvas, *color);
+                self.draw_color(canvas, *color, written.as_deref());
             }
             Body::Image(picture) => {
                 let stage = self.frame.sheet().inset(AROUND);
@@ -422,7 +434,12 @@ impl App {
             }
             Body::Files(files, folder) => {
                 let above = if folder.is_some() { FOLDER_ROW } else { 0.0 };
-                preview.height = above + FILE_ROW * files.len() as f32 + 16.0;
+                let height = if folder.is_some() {
+                    FILE_ROW
+                } else {
+                    FILE_IN_FOLDER
+                };
+                preview.height = above + height * files.len() as f32 + 16.0;
                 let sheet = self.frame.sheet();
                 canvas.clip(visible, |canvas| {
                     let top = sheet.y + 8.0 - scroll;
@@ -431,8 +448,8 @@ impl App {
                         self.draw_folder(canvas, folder, row);
                     }
                     for (index, file) in files.iter().enumerate() {
-                        let y = top + above + FILE_ROW * index as f32;
-                        if y > sheet.y - FILE_ROW && y < sheet.bottom() {
+                        let y = top + above + height * index as f32;
+                        if y > sheet.y - height && y < sheet.bottom() {
                             self.draw_file(canvas, file, folder.is_some(), y);
                         }
                     }
@@ -477,7 +494,13 @@ impl App {
             line.x += SOURCE_ICON + BESIDE_ICON;
             line.width -= SOURCE_ICON + BESIDE_ICON;
         }
-        let time = describe_time(local_time(entry.time), local_time(now_ms()));
+        let (copied, now) = (local_time(entry.time), local_time(now_ms()));
+        let mut time = describe_time(copied, now);
+        let day = describe_day(copied, now);
+        let width = canvas.layout(&time, Style::Caption, 1000.0, 1).width;
+        if width > line.width && !day.is_empty() {
+            time = day;
+        }
         canvas.text(&time, Style::Caption, line, Align::Start, theme.tertiary);
     }
 
@@ -522,7 +545,8 @@ impl App {
         let x = back.right() + 1.0;
         let header = self.frame.header();
         let line = rect(x, header.y - 1.0, start - 6.0 - x, 22.0);
-        let title = describe(entry, &Look::of(entry));
+        let look = Look::of(entry);
+        let title = describe(entry, &look);
         canvas.text(&title, Style::Name, line, Align::Start, theme.text);
         self.draw_origin(
             canvas,
@@ -541,6 +565,8 @@ impl App {
         let other = match entry.kind {
             Kind::Link => Some(("打开链接", Action::OpenLink(entry.id))),
             _ if has_files(entry) => Some(("打开位置", Action::ShowInFolder(entry.id))),
+            // The space belongs to the contrast. Colors have no formatting to speak of.
+            _ if matches!(look, Look::Color(..)) => None,
             _ if entry.rich => Some(("粘贴为纯文本", Action::PastePlain(entry.id))),
             _ => None,
         };
@@ -557,7 +583,8 @@ impl App {
         self.preview = Some(preview);
     }
 
-    fn draw_color(&mut self, canvas: &mut Canvas, color: Color) {
+    /// `written` is how the color was copied, if that is worth knowing.
+    fn draw_color(&mut self, canvas: &mut Canvas, color: Color, written: Option<&str>) {
         let theme = self.theme;
         let sheet = self.frame.sheet().inset(AROUND);
         // The values below it always have the same height.
@@ -569,6 +596,18 @@ impl App {
         );
         canvas.fill(swatch, CORNER, color);
         canvas.stroke(swatch, CORNER, theme.outline, 1.0);
+        if let Some(written) = written {
+            let (white, black) = contrast(color);
+            let ink = Color::hex(if white > black { 0xffffff } else { 0x000000 });
+            let side = PADDING - AROUND;
+            let line = rect(
+                swatch.x + side,
+                swatch.bottom() - side - 18.0,
+                swatch.width - 2.0 * side,
+                18.0,
+            );
+            canvas.text(written, Style::Label, line, Align::Start, ink.alpha(0.86));
+        }
         for (index, (name, value)) in notations(color).iter().enumerate() {
             let row = rect(
                 swatch.x,
@@ -613,7 +652,12 @@ impl App {
     fn draw_file(&mut self, canvas: &mut Canvas, file: &ListedFile, knows_folder: bool, y: f32) {
         let theme = self.theme;
         let sheet = self.frame.sheet();
-        let icon = rect(sheet.x + PADDING, y + 8.0, 36.0, 36.0);
+        let height = if knows_folder {
+            FILE_ROW
+        } else {
+            FILE_IN_FOLDER
+        };
+        let icon = rect(sheet.x + PADDING, y + (height - 36.0) / 2.0, 36.0, 36.0);
         self.draw_file_tile(canvas, &[&file.path], icon, !file.exists);
         let mut x = icon.right() + 12.0;
         let right = sheet.right() - PADDING;
@@ -625,20 +669,23 @@ impl App {
         let name = rect(x, y + 6.0, right - x, 21.0);
         let text = file_name(&file.path);
         canvas.text(&text, Style::Body, name, Align::Start, color);
+        let mut below = y + 28.0;
+        // Drives are in no folder.
+        let folder = file.path.parent().filter(|_| !knows_folder);
+        if let Some(folder) = folder {
+            let line = rect(x, below, right - x, 16.0);
+            let folder = shorten_path(folder, |text| {
+                canvas.layout(text, Style::Caption, 5000.0, 1).width <= line.width
+            });
+            canvas.text(&folder, Style::Caption, line, Align::Start, theme.tertiary);
+            below += 18.0;
+        }
         if !file.exists {
-            let mark = rect(x, y + 28.0, 100.0, 16.0);
+            let mark = rect(x, below, 100.0, 16.0);
             x += canvas.text("已失效", Style::Caption, mark, Align::Start, theme.danger) + 9.0;
         }
-        let line = rect(x, y + 28.0, right - x, 16.0);
-        let facts = if knows_folder {
-            file.facts.clone()
-        } else {
-            let folder = file.path.parent().unwrap_or(Path::new(""));
-            shorten_path(folder, |text| {
-                canvas.layout(text, Style::Caption, 5000.0, 1).width <= line.width
-            })
-        };
-        draw_facts(canvas, &facts, line, theme.tertiary);
+        let line = rect(x, below, right - x, 16.0);
+        draw_facts(canvas, &file.facts, line, theme.tertiary);
     }
 
     /// The scrollbar of a page whose sheet has content of this height. It is beside the sheet.
@@ -673,12 +720,13 @@ fn describe(entry: &Entry, look: &Look) -> String {
 
 fn draw_facts(canvas: &mut Canvas, facts: &str, mut line: Rect, color: Color) {
     for (index, fact) in facts.split(" · ").enumerate() {
+        let before = if index > 0 { 16.0 } else { 0.0 };
+        if line.width < before + 24.0 {
+            return;
+        }
         if index > 0 {
             draw_dot(canvas, line.x + 7.0, line.y + line.height / 2.0, color);
-            line = rect(line.x + 16.0, line.y, line.width - 16.0, line.height);
-        }
-        if line.width < 24.0 {
-            return;
+            line = rect(line.x + before, line.y, line.width - before, line.height);
         }
         let width = canvas.text(fact, Style::Caption, line, Align::Start, color);
         line = rect(line.x + width, line.y, line.width - width, line.height);
@@ -751,13 +799,17 @@ fn oklch(color: Color) -> (f32, f32, f32) {
 }
 
 /// How well white and black texts can be read on a color, by the measure of the WCAG.
-fn contrast(color: Color) -> String {
+fn contrast(color: Color) -> (f32, f32) {
     let linear = |value: f32| match value {
         ..=0.04045 => value / 12.92,
         _ => ((value + 0.055) / 1.055).powf(2.4),
     };
     let light = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
-    let (white, black) = (1.05 / (light + 0.05), (light + 0.05) / 0.05);
+    (1.05 / (light + 0.05), (light + 0.05) / 0.05)
+}
+
+fn describe_contrast(color: Color) -> String {
+    let (white, black) = contrast(color);
     format!("对比度 白字 {white:.1} · 黑字 {black:.1}")
 }
 
@@ -787,10 +839,13 @@ mod tests {
     #[test]
     fn colors_tell_how_well_texts_can_be_read_on_them() {
         assert_eq!(
-            contrast(Color::hex(0xffffff)),
+            describe_contrast(Color::hex(0xffffff)),
             "对比度 白字 1.0 · 黑字 21.0"
         );
-        assert_eq!(contrast(Color::hex(0x6e9bd8)), "对比度 白字 2.9 · 黑字 7.3");
+        assert_eq!(
+            describe_contrast(Color::hex(0x6e9bd8)),
+            "对比度 白字 2.9 · 黑字 7.3"
+        );
     }
 
     #[test]

@@ -4,12 +4,16 @@ use std::path::Path;
 
 use super::canvas::{Color, Ink};
 use crate::image;
-use crate::store::{Entry, Kind};
+use crate::store::{Entry, Kind, PREVIEW_LENGTH};
 
 /// Lines of text that are enough to fill an entry of the list, and lines of code that one shows at
 /// most.
 const MOST_LINES: usize = 12;
 const MOST_CODE_LINES: usize = 6;
+/// Characters before and behind a found word that are kept of a long text, and those that stand
+/// before it in an entry.
+const AROUND_FOUND: usize = 200;
+const BEFORE_FOUND: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Look {
@@ -42,6 +46,11 @@ pub fn is_picture(entry: &Entry) -> bool {
     entry.kind == Kind::Image || has_picture_files(entry)
 }
 
+/// Whether the text of an entry goes on behind its preview.
+pub fn is_cut(entry: &Entry) -> bool {
+    entry.length > PREVIEW_LENGTH && entry.preview.chars().count() >= PREVIEW_LENGTH
+}
+
 impl Look {
     pub fn of(entry: &Entry) -> Self {
         match entry.kind {
@@ -66,22 +75,26 @@ impl Look {
                 } else if is_code(text) {
                     Self::Code(tidy_code(&entry.preview, MOST_CODE_LINES))
                 } else {
-                    Self::Text(tidy(text, MOST_LINES))
+                    let mut shown = tidy(text, MOST_LINES);
+                    if is_cut(entry) && !shown.ends_with('…') {
+                        shown.push('…');
+                    }
+                    Self::Text(shown)
                 }
             }
         }
     }
 }
 
-/// Text as shown in the list: without empty lines and indentation.
-fn tidy(text: &str, lines: usize) -> String {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(lines)
-        .collect();
-    lines.join("\n").replace('\t', "  ")
+/// Text as shown in the list: without empty lines and indentation. An ellipsis stands for the lines
+/// behind the first `count` ones.
+fn tidy(text: &str, count: usize) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut shown: Vec<&str> = lines.by_ref().take(count).collect();
+    if lines.next().is_some() {
+        shown.push("…");
+    }
+    shown.join("\n").replace('\t', "  ")
 }
 
 /// Where `terms`, given in lower case, are in `text`: ranges of UTF-16 units that do not touch.
@@ -150,9 +163,54 @@ pub fn fold(text: &str, lines: usize) -> String {
     folded
 }
 
-/// The part of a text around the first found word, unless its first two lines show that already.
-/// `width` is how many Chinese characters fit into a line.
-pub fn excerpt(text: &str, terms: &[String], width: f32) -> Option<String> {
+/// A part of a long text around a found word.
+pub struct Passage {
+    pub text: String,
+    /// Whether there is more behind it.
+    pub goes_on: bool,
+}
+
+impl Passage {
+    /// `lower` is `text` in lower case, and has the first of `terms` at the place to show.
+    pub fn new(text: &str, lower: &str, terms: &[String]) -> Option<Self> {
+        let places = terms
+            .iter()
+            .filter_map(|term| Some((lower.find(term.as_str())?, term)));
+        let (place, term) = places.min()?;
+        // Lower case can have more characters.
+        let mut before = lower[..place].chars().count();
+        let (place, _) = text.char_indices().find(|(_, character)| {
+            let count = character.to_lowercase().count();
+            let is_there = before < count;
+            before = before.saturating_sub(count);
+            is_there
+        })?;
+        let start = text[..place]
+            .char_indices()
+            .rev()
+            .take(AROUND_FOUND)
+            .take_while(|(_, character)| *character != '\n')
+            .last()
+            .map_or(place, |(start, _)| start);
+        let length = text[start..place].chars().count() + term.chars().count() + AROUND_FOUND;
+        let (end, _) = text[start..]
+            .char_indices()
+            .nth(length)
+            .unwrap_or((text.len() - start, ' '));
+        let (text, rest) = text[start..].split_at(end);
+        Some(Self {
+            text: text.to_owned(),
+            goes_on: !rest.trim().is_empty(),
+        })
+    }
+}
+
+/// The part of a text around the first found word. `width` is how many Chinese characters fit into
+/// a line. `None` if the text begins an entry and its first two lines show the word already.
+pub fn excerpt(text: &str, terms: &[String], width: f32, begins: bool) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
     let whole = tidy(text, usize::MAX);
     let (first, _) = *find_terms(&whole, terms).first()?;
     let (mut unit, mut line, mut column) = (0, 0, 0.0);
@@ -175,14 +233,58 @@ pub fn excerpt(text: &str, terms: &[String], width: f32) -> Option<String> {
         }
     }
     // The end of the second line may be covered by an ellipsis.
-    if line == 0 || (line == 1 && column < width * 0.7) {
+    if begins && (line == 0 || (line == 1 && column < width * 0.7)) {
         return None;
     }
     let start = before
-        .get(before.len().saturating_sub(8))
+        .get(before.len().saturating_sub(BEFORE_FOUND))
         .copied()
         .unwrap_or(start);
     Some(format!("…{}", &whole[start..]))
+}
+
+/// Code from the line with the first found word on. `width` is how many Latin letters fit into a
+/// line. `None` if the code begins an entry and its first `lines` show the word already.
+pub fn code_excerpt(
+    text: &str,
+    terms: &[String],
+    lines: usize,
+    width: f32,
+    begins: bool,
+) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let code = tidy_code(text, text.len());
+    let mut found = code
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| Some((index, line, *find_terms(line, terms).first()?)));
+    let (index, line, (from, to)) = found.next()?;
+    // What stands too far to the right is not seen either.
+    let (mut unit, mut end, mut start) = (0, 0.0, 0);
+    for (at, character) in line.char_indices() {
+        if unit < from {
+            start = at + character.len_utf8();
+        }
+        if unit < to {
+            end += if character.is_ascii() { 1.0 } else { 1.9 };
+        }
+        unit += character.len_utf16();
+    }
+    let is_beside = end > width;
+    if begins && index < lines && !is_beside {
+        return None;
+    }
+    let mut shown: Vec<&str> = code.lines().skip(index).collect();
+    let cut;
+    if is_beside {
+        let before = line[..start].char_indices().rev().take(BEFORE_FOUND);
+        let start = before.last().map_or(start, |(start, _)| start);
+        cut = format!("…{}", &line[start..]);
+        shown[0] = &cut;
+    }
+    Some(tidy_code(&shown.join("\n"), MOST_CODE_LINES))
 }
 
 /// Code keeps its indentation, but only as far as lines differ in it.
@@ -225,23 +327,55 @@ pub fn split_link(link: &str) -> (&str, &str) {
 }
 
 /// What follows a site without its middle parts, if all of it does not fit. The end says more about
-/// a page than the folders before it.
-pub fn shorten_link(rest: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+/// a page than the folders before it, but the first of the found `terms` stays visible.
+pub fn shorten_link(rest: &str, terms: &[String], mut fits: impl FnMut(&str) -> bool) -> String {
     if fits(rest) {
         return rest.to_owned();
     }
+    // Fonts for Chinese have the ellipsis in the middle of the line.
+    let from = |at: usize| format!("/...{}", &rest[at..]);
     let inner = rest.strip_suffix('/').unwrap_or(rest);
     let mut short = None;
     for (at, _) in inner.match_indices('/').skip(1) {
-        // Fonts for Chinese have the ellipsis in the middle of the line.
-        let text = format!("/...{}", &rest[at..]);
+        let text = from(at);
         let done = fits(&text);
         short = Some(text);
         if done {
             break;
         }
     }
-    short.unwrap_or_else(|| rest.to_owned())
+    let short = short.unwrap_or_else(|| rest.to_owned());
+    let found = find_terms(rest, terms);
+    let Some((first, _)) = found.first() else {
+        return short;
+    };
+    // The end of what is too long is cut off later.
+    let mut shows = |text: &str| {
+        find_terms(text, terms).first().is_some_and(|(_, end)| {
+            let units: Vec<u16> = text.encode_utf16().take(*end).collect();
+            fits(text) || fits(&format!("{}…", String::from_utf16_lossy(&units)))
+        })
+    };
+    if find_terms(&short, terms).len() == found.len() && shows(&short) {
+        return short;
+    }
+    if shows(rest) {
+        return rest.to_owned();
+    }
+    let mut unit = 0;
+    let start = rest.char_indices().find(|(_, character)| {
+        let is_there = unit >= *first;
+        unit += character.len_utf16();
+        is_there
+    });
+    let start = start.map_or(0, |(start, _)| start);
+    let folders = rest[..start].match_indices('/').skip(1);
+    let mut parts = folders.map(|(at, _)| from(at));
+    parts.find(|text| shows(text)).unwrap_or_else(|| {
+        let before = rest[..start].char_indices().rev().take(BEFORE_FOUND);
+        let start = before.last().map_or(start, |(start, _)| start);
+        format!("...{}", &rest[start..])
+    })
 }
 
 /// Understands `#rgb`, `#rrggbb`, `#rrggbbaa` and `rgb(…)`.
@@ -513,7 +647,7 @@ mod tests {
 
     #[test]
     fn long_links_keep_their_ends() {
-        let short = |rest, most| shorten_link(rest, |text| text.chars().count() <= most);
+        let short = |rest, most| shorten_link(rest, &[], |text| text.chars().count() <= most);
         assert_eq!(short("/a/b", 4), "/a/b");
         assert_eq!(short("/apps/design/style/mica", 16), "/.../style/mica");
         assert_eq!(short("/apps/design/style/mica/", 11), "/.../mica/");
@@ -527,6 +661,21 @@ mod tests {
     }
 
     #[test]
+    fn long_links_show_what_was_found_in_them() {
+        let short = |rest, word, most| {
+            shorten_link(rest, &terms(word), |text| text.chars().count() <= most)
+        };
+        let rest = "/microsoft/windows-rs/issues/1234/comments/needle/and/more?tab=needle";
+        assert_eq!(short(rest, "nothing", 30), "/.../and/more?tab=needle");
+        assert_eq!(short(rest, "more", 30), "/.../and/more?tab=needle");
+        assert_eq!(short(rest, "microsoft", 30), rest);
+        let part = "/.../1234/comments/needle/and/more?tab=needle";
+        assert_eq!(short(rest, "needle", 30), part);
+        let long = "/a/b?q=one-very-long-word-with-a-needle-inside-of-it";
+        assert_eq!(short(long, "needle", 24), "...-with-a-needle-inside-of-it");
+    }
+
+    #[test]
     fn words_are_found_in_any_case() {
         assert_eq!(find_terms("Win+V 和 WIN", &terms("win")), [(0, 3), (8, 11)]);
         assert_eq!(find_terms("😀周四下午", &terms("周四 四下")), [(2, 5)]);
@@ -537,17 +686,86 @@ mod tests {
 
     #[test]
     fn texts_begin_near_a_word_that_would_not_be_seen() {
+        let excerpt = |text: &str, words: &str, width| excerpt(text, &terms(words), width, true);
         let text = "第一行\n第二行\n第三行里有要找的词，还有别的";
-        assert_eq!(excerpt(text, &terms("第二"), 20.0), None);
-        let part = excerpt(text, &terms("要找"), 20.0);
+        assert_eq!(excerpt(text, "第二", 20.0), None);
+        let part = excerpt(text, "要找", 20.0);
         assert_eq!(part.as_deref(), Some("…第三行里有要找的词，还有别的"));
         let long = format!("{}词 end", "一二三四五六七八九十".repeat(6));
         assert_eq!(
-            excerpt(&long, &terms("词"), 24.0).as_deref(),
+            excerpt(&long, "词", 24.0).as_deref(),
             Some("…三四五六七八九十词 end")
         );
-        assert_eq!(excerpt(&long, &terms("一"), 24.0), None);
-        assert_eq!(excerpt(&long, &terms("nothing"), 24.0), None);
+        assert_eq!(excerpt(&long, "一", 24.0), None);
+        assert_eq!(excerpt(&long, "nothing", 24.0), None);
+    }
+
+    #[test]
+    fn words_far_behind_the_preview_are_shown() {
+        let text = format!("İ{}\n发票Needle{}", "字".repeat(900), "后".repeat(900));
+        let passage = Passage::new(&text, &text.to_lowercase(), &terms("needle")).unwrap();
+        assert!(passage.text.starts_with("发票Needle后"));
+        assert_eq!(passage.text.chars().count(), 8 + AROUND_FOUND);
+        assert!(passage.goes_on);
+        // It does not begin the entry, so it is always shown.
+        let part = excerpt(&passage.text, &terms("needle"), 24.0, false).unwrap();
+        assert!(part.starts_with("…发票Needle后"));
+
+        let text = format!("{}needle ", "字".repeat(900));
+        let passage = Passage::new(&text, &text, &terms("x needle")).unwrap();
+        assert_eq!(passage.text.chars().count(), AROUND_FOUND + 7);
+        assert!(!passage.goes_on);
+        assert!(Passage::new(&text, &text, &terms("x")).is_none());
+    }
+
+    #[test]
+    fn code_begins_at_the_line_with_a_word_that_would_not_be_seen() {
+        let code =
+            "fn a() {\n    one();\n    two();\n    if b {\n        three(\"long\");\n    }\n}";
+        let excerpt = |word, width, begins| code_excerpt(code, &terms(word), 4, width, begins);
+        assert_eq!(excerpt("two", 40.0, true), None);
+        assert_eq!(excerpt("nothing", 40.0, true), None);
+        assert_eq!(
+            excerpt("three", 40.0, true).as_deref(),
+            Some("        three(\"long\");\n    }\n}")
+        );
+        assert_eq!(
+            excerpt("two", 40.0, false)
+                .as_deref()
+                .map(|part| part.lines().count()),
+            Some(5)
+        );
+        let long = format!("let a = \"{}needle\";\nb();", "x".repeat(90));
+        let part = code_excerpt(&long, &terms("needle"), 4, 40.0, true);
+        assert_eq!(part.as_deref(), Some("…xxxxxxxxneedle\";\nb();"));
+    }
+
+    #[test]
+    fn texts_tell_that_they_go_on() {
+        let look = |text: &str| {
+            Look::of(&Entry {
+                id: 1,
+                kind: Kind::Text,
+                time: 0,
+                source: None,
+                favorite: false,
+                length: text.chars().count(),
+                width: 0,
+                height: 0,
+                rich: false,
+                preview: text.chars().take(PREVIEW_LENGTH).collect(),
+                groups: Vec::new(),
+            })
+        };
+        let numbers = |count: usize| {
+            let lines: Vec<String> = (1..=count).map(|line| line.to_string()).collect();
+            lines.join("\n")
+        };
+        assert_eq!(look(&numbers(12)), Look::Text(numbers(12)));
+        assert_eq!(look(&numbers(13)), Look::Text(numbers(12) + "\n…"));
+        let text = "字".repeat(PREVIEW_LENGTH);
+        assert_eq!(look(&text), Look::Text(text.clone()));
+        assert_eq!(look(&(text.clone() + "字")), Look::Text(text + "…"));
     }
 
     #[test]

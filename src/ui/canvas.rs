@@ -772,7 +772,8 @@ impl Canvas {
             let mut inner = create(&units);
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let _ = inner.GetMetrics(&mut metrics);
-            let cut = metrics.lineCount > lines || (!wrap && metrics.width > width);
+            // Widths that were measured before may come back with a rounding error.
+            let cut = metrics.lineCount > lines || (!wrap && metrics.width > width + 0.05);
             if lines > 1 && metrics.lineCount > lines {
                 // Windows adds no ellipsis to a line that ends on its own, as if that was all.
                 let mut all = vec![DWRITE_LINE_METRICS::default(); metrics.lineCount as usize];
@@ -1336,7 +1337,9 @@ impl Layout {
     /// single word is left over for the last one.
     pub fn balance(&mut self, width: f32) {
         self.fit(width);
-        let (height, mut least, mut most) = (self.height, 0.0, width);
+        // Without spaces to break at, lines would become narrower than their characters.
+        let least = unsafe { self.inner.DetermineMinWidth() }.unwrap_or(width);
+        let (height, mut least, mut most) = (self.height, least.min(width), width);
         while most - least > 2.0 {
             let middle = (least + most) / 2.0;
             self.fit(middle);

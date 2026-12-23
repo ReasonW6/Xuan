@@ -228,6 +228,7 @@ impl App {
                 label: label.to_owned(),
                 area: rect(x, self.frame.tabs().y, width, self.frame.tabs().height),
                 action: Action::Option(Choice::Page(page)),
+                padding: PADDING,
                 opens: false,
             });
             x += width + 2.0;

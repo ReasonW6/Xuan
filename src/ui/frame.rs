@@ -84,10 +84,11 @@ impl Frame {
         if self.height >= 700.0 { (3, 6) } else { (2, 4) }
     }
 
-    /// Space to the left and right of the text of the filters. Narrow panels have less of it. The
-    /// first one always has [`SIDE`], so that its text stands above those of the entries.
-    pub fn tab_padding(&self) -> f32 {
-        ((self.tabs().width - 200.0 - 2.0 * SIDE) / 12.0).clamp(6.0, SIDE)
+    /// Space to the left and right of the text of the filters, whose texts have this width in all.
+    /// Narrow panels have less of it. The first one always has [`SIDE`], so that its text stands
+    /// above those of the entries.
+    pub fn tab_padding(&self, texts: f32) -> f32 {
+        ((self.tabs().width - texts - 2.0 * SIDE) / 12.0).clamp(5.0, SIDE)
     }
 
     /// The edges at a point: -1 for left or top, 1 for right or bottom.

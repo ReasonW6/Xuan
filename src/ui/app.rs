@@ -18,7 +18,7 @@ use super::frame::{Frame, WindowDrag};
 use super::icons::Icon;
 use super::list::{ListPicture, Row};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
-use super::look::{has_files, is_picture};
+use super::look::{Passage, has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH};
 use super::options::{Choice, Options};
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
@@ -120,6 +120,12 @@ pub struct Toast {
     pub until: Instant,
 }
 
+/// The text of an entry that is longer than its preview.
+struct LongText {
+    text: String,
+    lower: String,
+}
+
 pub struct App {
     pub arguments: Arguments,
     pub window: HWND,
@@ -165,7 +171,9 @@ pub struct App {
     /// their new places.
     pub arrangement: u32,
     /// Lowercase full text of long entries, read on the first search.
-    full_text: HashMap<i64, String>,
+    full_text: HashMap<i64, LongText>,
+    /// The parts of them to show, if what is searched for is not in their previews.
+    pub passages: HashMap<i64, Passage>,
 
     pub preview: Option<Preview>,
     /// Also while its page moves out.
@@ -276,6 +284,7 @@ impl App {
             entrance: 0,
             arrangement: 0,
             full_text: HashMap::new(),
+            passages: HashMap::new(),
             preview: None,
             editor: None,
             options: Options::new(&settings),
@@ -353,6 +362,7 @@ impl App {
     pub fn forget(&mut self, id: i64) {
         self.pictures.remove(&id);
         self.full_text.remove(&id);
+        self.passages.remove(&id);
         self.missing.remove(&id);
         self.requested.remove(&id);
         self.unreadable.remove(&id);
@@ -422,6 +432,7 @@ impl App {
             shown.extend(others);
             self.shown = shown;
         }
+        self.find_passages();
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
         self.rows.clear();
     }
@@ -429,7 +440,7 @@ impl App {
     /// What an entry contains, in lower case.
     fn searched_text(&self, entry: &Entry) -> Cow<'_, str> {
         match self.full_text.get(&entry.id) {
-            Some(text) => text.into(),
+            Some(text) => (&text.lower).into(),
             None => entry.preview.to_lowercase().into(),
         }
     }
@@ -444,8 +455,31 @@ impl App {
             if !self.full_text.contains_key(&entry.id)
                 && let Ok(Some(text)) = self.store.payload(entry.id, format)
             {
-                let text = String::from_utf8_lossy(&text).to_lowercase();
-                self.full_text.insert(entry.id, text);
+                let text = String::from_utf8_lossy(&text).into_owned();
+                let lower = text.to_lowercase();
+                self.full_text.insert(entry.id, LongText { text, lower });
+            }
+        }
+    }
+
+    /// Long texts show the part in which something was found.
+    fn find_passages(&mut self) {
+        self.passages.clear();
+        if self.terms.is_empty() {
+            return;
+        }
+        for index in &self.shown {
+            let entry = &self.entries[*index];
+            let Some(long) = self.full_text.get(&entry.id) else {
+                continue;
+            };
+            let preview = entry.preview.to_lowercase();
+            let is_seen = self.terms.iter().any(|term| preview.contains(term));
+            if entry.kind != Kind::Files
+                && !is_seen
+                && let Some(passage) = Passage::new(&long.text, &long.lower, &self.terms)
+            {
+                self.passages.insert(entry.id, passage);
             }
         }
     }

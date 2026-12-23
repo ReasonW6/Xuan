@@ -37,6 +37,8 @@ pub struct Tab {
     pub label: String,
     pub area: Rect,
     pub action: Action,
+    /// Space to the left and right of the label.
+    pub padding: f32,
     /// Opens a menu.
     pub opens: bool,
 }
@@ -303,9 +305,11 @@ impl App {
             canvas.fill(area, area.height / 2.0, resting);
             let mut text = area;
             if tab.opens {
-                text.width -= OPENS;
+                // A long name ends before the arrow.
+                text.x += tab.padding;
+                text.width -= OPENS + 2.0 * tab.padding;
                 // It keeps its distance to the text, however wide the tab is.
-                let x = area.right() - self.frame.tab_padding() - OPENS + 3.5;
+                let x = area.right() - tab.padding - OPENS + 3.5;
                 let arrow = rect(x, area.y + 0.5, 13.0, area.height);
                 let icon = if is_open { Icon::Up } else { Icon::Down };
                 canvas.icon(icon, 13.0, arrow, color);

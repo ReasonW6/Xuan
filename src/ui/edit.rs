@@ -1069,7 +1069,8 @@ impl App {
         );
         let (offset_x, offset_y) = canvas.offset();
         body.area = area.offset(offset_x, offset_y);
-        self.on_click(canvas, sheet, Action::Editor(Command::Surface));
+        // The edges of a crop can be taken from outside as well.
+        self.on_click(canvas, stage, Action::Editor(Command::Surface));
         let Some(bitmap) = &body.bitmap else {
             canvas.icon(Icon::Image, 40.0, sheet, theme.icon);
             return height;

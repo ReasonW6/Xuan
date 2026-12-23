@@ -12,11 +12,13 @@ use super::canvas::{BOTTOM_FADE, MESSAGE_FADE, TOP_FADE};
 use super::edit::can_change;
 use super::icons::Icon;
 use super::loader::{Original, Request};
-use super::look::{Look, excerpt, find_terms, fold, heading_length, shorten_link};
+use super::look::{
+    Look, code_excerpt, excerpt, find_terms, fold, has_files, heading_length, is_cut, shorten_link,
+};
 use super::motion::{FAST, GENTLE, SMOOTH};
 use super::widgets::{MARGIN, OPENS, Tab, draw_dot, keys_width};
 use crate::image::Pixels;
-use crate::store::{Entry, Kind, PREVIEW_LENGTH};
+use crate::store::{Entry, Kind};
 use crate::win::now_ms;
 
 /// Space within the slip of an entry: above and below, and at the sides.
@@ -43,6 +45,8 @@ pub const BESIDE_ICON: f32 = 6.0;
 /// Space between two facts with a dot in its middle, and before the mark, which has none.
 const BETWEEN_FACTS: f32 = 12.0;
 const BESIDE_MARK: f32 = 7.0;
+/// Width of the names of groups at most.
+const MOST_NAME: f32 = 150.0;
 /// Names of files are only cut off if this much of them is left.
 const LEAST_NAME: f32 = 90.0;
 
@@ -52,6 +56,8 @@ enum Fact {
     /// The program it was copied from. Its name is a tip.
     Icon,
     Time,
+    /// Shorter than the time, for when there is not enough space for that.
+    Day,
     Missing,
     File,
     Extra,
@@ -60,9 +66,10 @@ enum Fact {
 }
 
 impl Fact {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Icon,
         Self::Time,
+        Self::Day,
         Self::Missing,
         Self::File,
         Self::Extra,
@@ -80,9 +87,16 @@ struct Place {
 }
 
 /// Places the facts that have a width. Without enough space the details that the preview shows as
-/// well are left out. The program, the time and the mark always stay.
+/// well are left out, and the time becomes shorter. The program and the mark always stay.
 fn arrange(widths: &[(Fact, f32)], space: f32) -> Vec<Place> {
-    const LEFT_OUT: [&[Fact]; 3] = [&[], &[Fact::Extra], &[Fact::Extra, Fact::File]];
+    use Fact::{Day, Extra, File, Time};
+    const LEFT_OUT: [&[Fact]; 5] = [
+        &[Day],
+        &[Day, Extra],
+        &[Day, Extra, File],
+        &[Time, Extra, File],
+        &[Time, Day, Extra, File],
+    ];
     let mut places = Vec::new();
     for left_out in LEFT_OUT {
         places.clear();
@@ -244,15 +258,32 @@ impl App {
 
     /// Pictures that Windows cannot read are shown like other files.
     fn look(&self, entry: &Entry) -> Look {
+        let passage = self.passages.get(&entry.id);
+        let begins = passage.is_none();
+        let (text, goes_on) = match passage {
+            Some(passage) => (passage.text.as_str(), passage.goes_on),
+            None => (entry.preview.as_str(), is_cut(entry)),
+        };
         match Look::of(entry) {
             Look::Image if entry.kind == Kind::Files && self.unreadable.contains(&entry.id) => {
                 Look::File
             }
-            Look::Text(text) => {
+            Look::Text(whole) => {
                 let width = self.text_width() / Style::Body.size();
-                let text = excerpt(&entry.preview, &self.terms, width).unwrap_or(text);
-                Look::Text(fold(&text, self.frame.most_lines().0 as usize))
+                let shown = match excerpt(text, &self.terms, width, begins) {
+                    Some(part) if goes_on => part + "…",
+                    Some(part) => part,
+                    None => whole,
+                };
+                Look::Text(fold(&shown, self.frame.most_lines().0 as usize))
             }
+            Look::Code(code) => {
+                let lines = self.frame.most_lines().1 as usize;
+                let width = self.text_width() / (Style::Code.size() * 0.55);
+                let part = code_excerpt(text, &self.terms, lines, width, begins);
+                Look::Code(part.unwrap_or(code))
+            }
+            Look::Link(site, _) if !begins => Look::Link(site, format!("/...{text}")),
             look => look,
         }
     }
@@ -378,24 +409,39 @@ impl App {
     }
 
     fn draw_filters(&mut self, canvas: &mut Canvas) {
-        let row = self.frame.tabs();
-        let padding = self.frame.tab_padding();
-        let mut tabs = Vec::new();
-        let mut x = row.x;
-        for (label, filter) in [
+        const FILTERS: [(&str, Filter); 6] = [
             ("全部", Filter::All),
             ("文本", Filter::Text),
             ("链接", Filter::Links),
             ("图片", Filter::Images),
             ("文件", Filter::Files),
             ("收藏", Filter::Favorites),
-        ] {
+        ];
+        let row = self.frame.tabs();
+        // The last tab stands for all groups and takes the name of the chosen one.
+        let label = match self.filter {
+            Filter::Group(group) => self.group_name(group),
+            _ => "分组".to_owned(),
+        };
+        // It is a little wider when it is chosen.
+        let name = canvas
+            .layout(&label, Style::LabelMedium, MOST_NAME, 1)
+            .width;
+        let mut texts = name + OPENS;
+        for (label, _) in FILTERS {
+            texts += canvas.layout(label, Style::Label, 100.0, 1).width;
+        }
+        let padding = self.frame.tab_padding(texts);
+        let mut tabs = Vec::new();
+        let mut x = row.x;
+        for (label, filter) in FILTERS {
             let padding = if filter == Filter::All { SIDE } else { padding };
             let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * padding;
             tabs.push(Tab {
                 label: label.to_owned(),
                 area: rect(x, row.y, width, row.height),
                 action: Action::Show(filter),
+                padding,
                 opens: false,
             });
             x += width;
@@ -403,19 +449,14 @@ impl App {
         let chosen = tabs
             .iter()
             .position(|tab| tab.action == Action::Show(self.filter));
-        // The last tab stands for all groups and takes the name of the chosen one.
-        let label = match self.filter {
-            Filter::Group(group) => self.group_name(group),
-            _ => "分组".to_owned(),
-        };
-        // In a wide panel it stays with the others.
-        let space = (row.right() - x - 4.0).min(200.0);
         let around = 2.0 * padding + OPENS;
-        let width = canvas.layout(&label, Style::Label, space - around, 1).width + around;
+        let width = name.min(row.right() - x - around) + around;
         tabs.push(Tab {
             label,
+            // In a wide panel it stays with the others.
             area: rect((row.right() - width).min(x + 6.0), row.y, width, row.height),
             action: Action::GroupsMenu,
+            padding,
             opens: true,
         });
         let last = tabs.len() - 1;
@@ -682,7 +723,7 @@ impl App {
                 let lines = (code.lines().count() as u32).min(self.frame.most_lines().1);
                 let layout = canvas.code(&code, self.text_width(), lines);
                 let count = entry.preview.trim_end().lines().count();
-                if entry.preview.chars().count() >= PREVIEW_LENGTH {
+                if is_cut(entry) {
                     extra = format!("超过 {count} 行");
                 } else if count > lines as usize {
                     extra = format!("{count} 行");
@@ -701,19 +742,17 @@ impl App {
                 canvas.fill(tile, INNER, theme.tinted);
                 let letter = site_letter(&site);
                 canvas.text(&letter, Style::Heading, tile, Align::Center, theme.accent);
-                let width = self.draw_found(canvas, &site, Style::Body, name, theme.text);
+                // What was found behind a long site stays visible.
+                let is_behind = find_terms(&site, &self.terms).is_empty()
+                    && !find_terms(&rest, &self.terms).is_empty();
+                let room = name.width - if is_behind { LEAST_NAME } else { 0.0 };
+                let place = rect(name.x, name.y, room, name.height);
+                let width = self.draw_found(canvas, &site, Style::Body, place, theme.text);
                 let space = rect(name.x + width, name.y, name.width - width, name.height);
                 if space.width > 24.0 {
-                    let short = shorten_link(&rest, |text| {
+                    let rest = shorten_link(&rest, &self.terms, |text| {
                         canvas.layout(text, Style::Body, 5000.0, 1).width <= space.width
                     });
-                    // What was found stays visible.
-                    let found = |text: &str| find_terms(text, &self.terms).len();
-                    let rest = if found(&short) < found(&rest) {
-                        rest
-                    } else {
-                        short
-                    };
                     self.draw_found(canvas, &rest, Style::Body, space, theme.tertiary);
                 }
                 line = beside_tile(details);
@@ -731,8 +770,7 @@ impl App {
                 if entry.height > entry.width * 2 {
                     extra = format!("长图 {extra}");
                 }
-                let is_file = entry.kind == Kind::Files;
-                file = is_file.then(|| file_name(Path::new(entry.preview.trim())));
+                file = has_files(entry).then(|| file_name(Path::new(entry.preview.trim())));
                 if is_tile {
                     let color = if missing { theme.tertiary } else { theme.text };
                     if let Some(file) = file.take() {
@@ -953,7 +991,16 @@ impl App {
     ) {
         let theme = self.theme;
         let color = if missing { theme.tertiary } else { theme.text };
-        let files: Vec<&Path> = entry.preview.lines().take(2).map(Path::new).collect();
+        let files: Vec<&Path> = entry.preview.lines().map(Path::new).collect();
+        // The one that is searched for stands for all of them.
+        let is_found = |file: &&Path| !find_terms(&file_name(file), &self.terms).is_empty();
+        let first = files.iter().position(is_found).unwrap_or(0);
+        let files: Vec<&Path> = files[first..]
+            .iter()
+            .chain(&files[..first])
+            .take(2)
+            .copied()
+            .collect();
         let Some(first) = files.first() else { return };
         self.draw_file_tile(canvas, &files, tile, missing);
         let first = file_name(first);
@@ -1040,11 +1087,14 @@ impl App {
         let icon = entry.source.map(|id| self.source_icon(canvas, id));
         let source = entry.source.and_then(|source| self.sources.get(&source));
         let source = source.map_or_else(String::new, |source| source.name.clone());
-        let time = describe_time(local_time(entry.time), local_time(now_ms()));
+        let (copied, now) = (local_time(entry.time), local_time(now_ms()));
+        let time = describe_time(copied, now);
+        let day = describe_day(copied, now);
         let file = file.unwrap_or_default();
         let text = |fact: Fact| match fact {
             Fact::Icon => "",
             Fact::Time => &time,
+            Fact::Day => &day,
             Fact::Missing => missing,
             Fact::File => &file,
             Fact::Extra => extra,
@@ -1113,7 +1163,7 @@ impl App {
                     continue;
                 }
                 Fact::Missing => theme.danger,
-                Fact::Time => theme.secondary,
+                Fact::Time | Fact::Day => theme.secondary,
                 Fact::File | Fact::Extra => faint,
             };
             let text = text(place.fact);
@@ -1302,6 +1352,16 @@ pub fn describe_time(time: SYSTEMTIME, now: SYSTEMTIME) -> String {
     }
 }
 
+/// The day without the clock, and without the year if that is the current one. Nothing for today.
+pub fn describe_day(time: SYSTEMTIME, now: SYSTEMTIME) -> String {
+    match day(&now) - day(&time) {
+        0 => String::new(),
+        1 => "昨天".to_owned(),
+        _ if time.wYear == now.wYear => format!("{}月{}日", time.wMonth, time.wDay),
+        _ => format!("{}年{}月{}日", time.wYear, time.wMonth, time.wDay),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1319,24 +1379,32 @@ mod tests {
     }
 
     #[test]
-    fn the_program_the_time_and_the_mark_always_stay() {
-        let widths = [
-            (Fact::Icon, 16.0),
-            (Fact::Time, 31.0),
-            (Fact::File, 0.0),
-            (Fact::Extra, 25.0),
-            (Fact::Mark, 46.0),
-        ];
-        let facts = |space: f32| -> Vec<Fact> {
-            let places = arrange(&widths, space);
+    fn the_program_and_the_mark_always_stay() {
+        use Fact::{Day, Extra, Icon, Mark, Time};
+        let widths = |time: f32, day: f32| {
+            [
+                (Icon, 16.0),
+                (Time, time),
+                (Day, day),
+                (Extra, 25.0),
+                (Mark, 46.0),
+            ]
+        };
+        let facts = |widths: &[(Fact, f32)], space: f32| -> Vec<Fact> {
+            let places = arrange(widths, space);
+            let end = places.last().map_or(0.0, |place| place.x + place.width);
+            assert!(end <= space, "{end} > {space}");
             places.iter().map(|place| place.fact).collect()
         };
-        assert_eq!(
-            facts(300.0),
-            [Fact::Icon, Fact::Time, Fact::Extra, Fact::Mark]
-        );
-        assert_eq!(facts(120.0), [Fact::Icon, Fact::Time, Fact::Mark]);
-        assert_eq!(facts(10.0), [Fact::Icon, Fact::Time, Fact::Mark]);
+        let today = widths(31.0, 0.0);
+        assert_eq!(facts(&today, 300.0), [Icon, Time, Extra, Mark]);
+        assert_eq!(facts(&today, 120.0), [Icon, Time, Mark]);
+        assert_eq!(facts(&today, 80.0), [Icon, Mark]);
+        // Beside the buttons there is seldom enough space for a whole date.
+        let earlier = widths(127.0, 52.0);
+        assert_eq!(facts(&earlier, 203.0), [Icon, Time, Mark]);
+        assert_eq!(facts(&earlier, 155.0), [Icon, Day, Mark]);
+        assert_eq!(facts(&earlier, 115.0), [Icon, Mark]);
     }
 
     #[test]
