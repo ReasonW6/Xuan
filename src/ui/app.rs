@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -16,6 +16,7 @@ use super::edit::{Command, Editor, Opening};
 use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
 use super::icons::Icon;
+use super::list::file_name;
 use super::list::{ListPicture, Row};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
 use super::look::{Passage, has_files, is_picture};
@@ -172,8 +173,10 @@ pub struct App {
     pub arrangement: u32,
     /// Lowercase full text of long entries, read on the first search.
     full_text: HashMap<i64, LongText>,
-    /// The parts of them to show, if what is searched for is not in their previews.
+    /// The parts of them around what is searched for.
     pub passages: HashMap<i64, Passage>,
+    /// The file that is searched for, of entries with several ones.
+    pub found_files: HashMap<i64, PathBuf>,
 
     pub preview: Option<Preview>,
     /// Also while its page moves out.
@@ -285,6 +288,7 @@ impl App {
             arrangement: 0,
             full_text: HashMap::new(),
             passages: HashMap::new(),
+            found_files: HashMap::new(),
             preview: None,
             editor: None,
             options: Options::new(&settings),
@@ -363,6 +367,7 @@ impl App {
         self.pictures.remove(&id);
         self.full_text.remove(&id);
         self.passages.remove(&id);
+        self.found_files.remove(&id);
         self.missing.remove(&id);
         self.requested.remove(&id);
         self.unreadable.remove(&id);
@@ -432,7 +437,7 @@ impl App {
             shown.extend(others);
             self.shown = shown;
         }
-        self.find_passages();
+        self.locate_found();
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
         self.rows.clear();
     }
@@ -455,28 +460,41 @@ impl App {
             if !self.full_text.contains_key(&entry.id)
                 && let Ok(Some(text)) = self.store.payload(entry.id, format)
             {
-                let text = String::from_utf8_lossy(&text).into_owned();
+                // Previews begin at the same place.
+                let text = String::from_utf8_lossy(&text).trim_start().to_owned();
                 let lower = text.to_lowercase();
                 self.full_text.insert(entry.id, LongText { text, lower });
             }
         }
     }
 
-    /// Long texts show the part in which something was found.
-    fn find_passages(&mut self) {
+    /// Notes where it is in long texts and in several files, so that the list can show it.
+    fn locate_found(&mut self) {
         self.passages.clear();
+        self.found_files.clear();
         if self.terms.is_empty() {
             return;
         }
         for index in &self.shown {
             let entry = &self.entries[*index];
-            let Some(long) = self.full_text.get(&entry.id) else {
-                continue;
-            };
-            let preview = entry.preview.to_lowercase();
-            let is_seen = self.terms.iter().any(|term| preview.contains(term));
-            if entry.kind != Kind::Files
-                && !is_seen
+            let long = self.full_text.get(&entry.id);
+            if entry.kind == Kind::Files && entry.length > 1 {
+                let files = long.map_or(&entry.preview, |long| &long.text);
+                let has = |file: &&str, term: &String| {
+                    let name = file_name(Path::new(file)).to_lowercase();
+                    name.contains(term)
+                };
+                let found = files
+                    .lines()
+                    .find(|file| self.terms.iter().all(|term| has(file, term)))
+                    .or_else(|| {
+                        let mut files = files.lines();
+                        files.find(|file| self.terms.iter().any(|term| has(file, term)))
+                    });
+                if let Some(file) = found {
+                    self.found_files.insert(entry.id, file.into());
+                }
+            } else if let Some(long) = long
                 && let Some(passage) = Passage::new(&long.text, &long.lower, &self.terms)
             {
                 self.passages.insert(entry.id, passage);

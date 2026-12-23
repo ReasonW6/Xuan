@@ -13,7 +13,8 @@ use super::edit::can_change;
 use super::icons::Icon;
 use super::loader::{Original, Request};
 use super::look::{
-    Look, code_excerpt, excerpt, find_terms, fold, has_files, heading_length, is_cut, shorten_link,
+    Look, code_excerpt, code_shows, excerpt, find_terms, fold, found_word, has_files,
+    heading_length, is_cut, shorten_link, show_found,
 };
 use super::motion::{FAST, GENTLE, SMOOTH};
 use super::widgets::{MARGIN, OPENS, Tab, draw_dot, keys_width};
@@ -87,18 +88,28 @@ struct Place {
 }
 
 /// Places the facts that have a width. Without enough space the details that the preview shows as
-/// well are left out, and the time becomes shorter. The program and the mark always stay.
-fn arrange(widths: &[(Fact, f32)], space: f32) -> Vec<Place> {
+/// well are left out, and the time becomes shorter. The program and the mark always stay, and so
+/// does the name of a file that `is_found`.
+fn arrange(widths: &[(Fact, f32)], space: f32, is_found: bool) -> Vec<Place> {
     use Fact::{Day, Extra, File, Time};
-    const LEFT_OUT: [&[Fact]; 5] = [
-        &[Day],
-        &[Day, Extra],
-        &[Day, Extra, File],
-        &[Time, Extra, File],
-        &[Time, Day, Extra, File],
-    ];
+    let has = |wanted: Fact| {
+        let mut widths = widths.iter();
+        widths.any(|(fact, width)| *fact == wanted && *width > 0.0)
+    };
+    let mut steps: Vec<&[Fact]> = vec![&[Day], &[Day, Extra]];
+    if has(File) && has(Day) {
+        steps.push(&[Time, Extra]);
+    }
+    if has(File) && is_found {
+        steps.push(&[Time, Day, Extra]);
+    } else {
+        steps.push(&[Day, Extra, File]);
+        steps.push(&[Time, Extra, File]);
+        steps.push(&[Time, Day, Extra, File]);
+    }
     let mut places = Vec::new();
-    for left_out in LEFT_OUT {
+    let last = steps.len() - 1;
+    for (step, left_out) in steps.into_iter().enumerate() {
         places.clear();
         let mut x = 0.0;
         for &(fact, width) in widths {
@@ -131,9 +142,9 @@ fn arrange(widths: &[(Fact, f32)], space: f32) -> Vec<Place> {
         // Only the names of files can be cut off, and nothing but the size stands behind them.
         if let Some(file) = places.last_mut()
             && file.fact == Fact::File
-            && file.width - missing >= LEAST_NAME
+            && (file.width - missing >= LEAST_NAME || step == last)
         {
-            file.width -= missing;
+            file.width = (file.width - missing).max(1.0);
             break;
         }
     }
@@ -245,6 +256,11 @@ impl Framing {
             is_tile: false,
         }
     }
+
+    /// Whether a long picture goes on below what is shown of it.
+    fn ends_early(&self, entry: &Entry) -> bool {
+        is_long(entry) && self.area.3 < self.size.1
+    }
 }
 
 impl App {
@@ -256,10 +272,11 @@ impl App {
         self.frame.width - 2.0 * (MARGIN + INSET)
     }
 
-    /// Pictures that Windows cannot read are shown like other files.
-    fn look(&self, entry: &Entry) -> Look {
+    /// What an entry shows. Pictures that Windows cannot read are shown like other files, and texts
+    /// begin near what is searched for if it would not be seen otherwise.
+    fn look(&self, canvas: &mut Canvas, entry: &Entry) -> Look {
+        let (lines, code_lines) = self.frame.most_lines();
         let passage = self.passages.get(&entry.id);
-        let begins = passage.is_none();
         let (text, goes_on) = match passage {
             Some(passage) => (passage.text.as_str(), passage.goes_on),
             None => (entry.preview.as_str(), is_cut(entry)),
@@ -269,21 +286,36 @@ impl App {
                 Look::File
             }
             Look::Text(whole) => {
-                let width = self.text_width() / Style::Body.size();
-                let shown = match excerpt(text, &self.terms, width, begins) {
-                    Some(part) if goes_on => part + "…",
-                    Some(part) => part,
-                    None => whole,
+                let whole = fold(&whole, lines as usize);
+                if self.terms.is_empty() {
+                    return Look::Text(whole);
+                }
+                let found = find_terms(&whole, &self.terms);
+                let width = self.text_width();
+                let layout = canvas.layout(&whole, Style::Body, width, lines);
+                if found.first().is_some_and(|(_, end)| *end <= layout.shown) {
+                    return Look::Text(whole);
+                }
+                let Some(mut part) = excerpt(text, &self.terms) else {
+                    return Look::Text(whole);
                 };
-                Look::Text(fold(&shown, self.frame.most_lines().0 as usize))
+                if goes_on {
+                    part.push('…');
+                }
+                Look::Text(fold(&part, lines as usize))
             }
-            Look::Code(code) => {
-                let lines = self.frame.most_lines().1 as usize;
-                let width = self.text_width() / (Style::Code.size() * 0.55);
-                let part = code_excerpt(text, &self.terms, lines, width, begins);
-                Look::Code(part.unwrap_or(code))
+            Look::Code(code) if !self.terms.is_empty() => {
+                let width = self.text_width();
+                let mut fits =
+                    |text: &str| canvas.layout(text, Style::Code, 9000.0, 1).width <= width;
+                if code_shows(&code, &self.terms, code_lines as usize, &mut fits) {
+                    return Look::Code(code);
+                }
+                Look::Code(code_excerpt(text, &self.terms, fits).unwrap_or(code))
             }
-            Look::Link(site, _) if !begins => Look::Link(site, format!("/...{text}")),
+            Look::Link(site, _) if passage.is_some_and(|passage| passage.is_late) => {
+                Look::Link(site, format!("/...{text}"))
+            }
             look => look,
         }
     }
@@ -296,7 +328,7 @@ impl App {
     }
 
     fn content_height(&self, canvas: &mut Canvas, entry: &Entry) -> f32 {
-        match self.look(entry) {
+        match self.look(canvas, entry) {
             Look::Text(text) => {
                 let lines = canvas.layout(
                     &text,
@@ -702,7 +734,7 @@ impl App {
         let mut extra = String::new();
         let mut gone = if missing { "已失效" } else { "" };
         let mut file = None;
-        match self.look(entry) {
+        match self.look(canvas, entry) {
             Look::Text(text) => {
                 let found = find_terms(&text, &self.terms);
                 let width = self.text_width();
@@ -723,8 +755,9 @@ impl App {
                 let lines = (code.lines().count() as u32).min(self.frame.most_lines().1);
                 let layout = canvas.code(&code, self.text_width(), lines);
                 let count = entry.preview.trim_end().lines().count();
-                if is_cut(entry) {
-                    extra = format!("超过 {count} 行");
+                if is_cut(entry) && count > 1 {
+                    // The last one may be the last one of the whole text.
+                    extra = format!("{count} 行以上");
                 } else if count > lines as usize {
                     extra = format!("{count} 行");
                 }
@@ -743,9 +776,14 @@ impl App {
                 let letter = site_letter(&site);
                 canvas.text(&letter, Style::Heading, tile, Align::Center, theme.accent);
                 // What was found behind a long site stays visible.
-                let is_behind = find_terms(&site, &self.terms).is_empty()
-                    && !find_terms(&rest, &self.terms).is_empty();
-                let room = name.width - if is_behind { LEAST_NAME } else { 0.0 };
+                let room = match found_word(&rest, &self.terms) {
+                    Some(word) if find_terms(&site, &self.terms).is_empty() => {
+                        let part = format!("...{word}…");
+                        let needed = canvas.layout(&part, Style::Body, 5000.0, 1).width;
+                        name.width - needed.max(LEAST_NAME).min(name.width * 0.6)
+                    }
+                    _ => name.width,
+                };
                 let place = rect(name.x, name.y, room, name.height);
                 let width = self.draw_found(canvas, &site, Style::Body, place, theme.text);
                 let space = rect(name.x + width, name.y, name.width - width, name.height);
@@ -753,7 +791,13 @@ impl App {
                     let rest = shorten_link(&rest, &self.terms, |text| {
                         canvas.layout(text, Style::Body, 5000.0, 1).width <= space.width
                     });
-                    self.draw_found(canvas, &rest, Style::Body, space, theme.tertiary);
+                    // The ellipsis of the site stands for both.
+                    let whole = canvas.layout(&site, Style::Body, 5000.0, 1).width;
+                    let rest = match rest.strip_prefix("...") {
+                        Some(rest) if whole > place.width => rest,
+                        _ => &rest,
+                    };
+                    self.draw_found(canvas, rest, Style::Body, space, theme.tertiary);
                 }
                 line = beside_tile(details);
             }
@@ -790,6 +834,7 @@ impl App {
                 self.draw_pictures(canvas, entry, picture);
                 canvas.opacity = opacity;
                 extra = format!("{} 张图片", entry.length);
+                file = self.found_files.get(&entry.id).map(|file| file_name(file));
             }
             Look::File | Look::Files => {
                 self.draw_files(canvas, entry, tile, name, missing);
@@ -825,8 +870,11 @@ impl App {
         area: Rect,
         color: Color,
     ) -> f32 {
-        let found = find_terms(text, &self.terms);
-        let layout = canvas.layout_with(text, style, area.width, 1, &found);
+        let text = show_found(text, &self.terms, |text| {
+            canvas.layout(text, style, 5000.0, 1).width <= area.width
+        });
+        let found = find_terms(&text, &self.terms);
+        let layout = canvas.layout_with(&text, style, area.width, 1, &found);
         let y = area.y + (area.height - layout.height) / 2.0;
         canvas.mark(&layout, area.x, y, &found, self.theme.found);
         canvas.draw_layout(&layout, area.x, y, color);
@@ -915,7 +963,10 @@ impl App {
             else {
                 continue;
             };
-            if self.entry(id).is_some_and(is_long) {
+            let is_faded = self.entry(id).is_some_and(|entry| {
+                Framing::new(entry, self.picture_width(), self.scale).ends_early(entry)
+            });
+            if is_faded {
                 fade_out(&mut pixels, PAGE_END * self.scale);
             }
             if let Ok(bitmap) = canvas.create_bitmap(&pixels) {
@@ -946,7 +997,7 @@ impl App {
         use crate::store::Format;
         let thumbnail = self.store.payload(entry.id, Format::Thumbnail).ok()??;
         let mut bitmap = resize(&thumbnail, framing.size, framing.area).ok()?;
-        if is_long(entry) {
+        if framing.ends_early(entry) {
             fade_out(&mut bitmap, PAGE_END * self.scale);
         }
         let bitmap = canvas.create_bitmap(&bitmap).ok()?;
@@ -991,16 +1042,12 @@ impl App {
     ) {
         let theme = self.theme;
         let color = if missing { theme.tertiary } else { theme.text };
-        let files: Vec<&Path> = entry.preview.lines().map(Path::new).collect();
         // The one that is searched for stands for all of them.
-        let is_found = |file: &&Path| !find_terms(&file_name(file), &self.terms).is_empty();
-        let first = files.iter().position(is_found).unwrap_or(0);
-        let files: Vec<&Path> = files[first..]
-            .iter()
-            .chain(&files[..first])
-            .take(2)
-            .copied()
-            .collect();
+        let found = self.found_files.get(&entry.id).cloned();
+        let found = found.as_deref();
+        let others = entry.preview.lines().map(Path::new);
+        let others = others.filter(|file| Some(*file) != found);
+        let files: Vec<&Path> = found.into_iter().chain(others).take(2).collect();
         let Some(first) = files.first() else { return };
         self.draw_file_tile(canvas, &files, tile, missing);
         let first = file_name(first);
@@ -1108,9 +1155,10 @@ impl App {
             _ => canvas.layout(text(fact), Style::Caption, 1000.0, 1).width,
         };
         let widths = Fact::ALL.map(|fact| (fact, width(fact)));
-        let resting = arrange(&widths, end - area.x);
+        let is_found = !find_terms(&file, &self.terms).is_empty();
+        let resting = arrange(&widths, end - area.x, is_found);
         // Beside the buttons there may be less space.
-        let beside = arrange(&widths, (kept - 1.0).min(end) - area.x);
+        let beside = arrange(&widths, (kept - 1.0).min(end) - area.x, is_found);
 
         // On the color of the selection it needs more strength.
         let is_chosen = self
@@ -1166,13 +1214,16 @@ impl App {
                 Fact::Time | Fact::Day => theme.secondary,
                 Fact::File | Fact::Extra => faint,
             };
-            let text = text(place.fact);
-            let found = match place.fact {
-                Fact::File => find_terms(text, &self.terms),
-                _ => Vec::new(),
-            };
             let width = place.width + 1.0;
-            let layout = canvas.layout_with(text, Style::Caption, width, 1, &found);
+            let mut text = text(place.fact).to_owned();
+            let mut found = Vec::new();
+            if place.fact == Fact::File {
+                text = show_found(&text, &self.terms, |text| {
+                    canvas.layout(text, Style::Caption, 5000.0, 1).width <= width
+                });
+                found = find_terms(&text, &self.terms);
+            }
+            let layout = canvas.layout_with(&text, Style::Caption, width, 1, &found);
             canvas.mark(&layout, x, area.y, &found, theme.found);
             canvas.draw_layout(&layout, x, area.y, color);
         }
@@ -1391,7 +1442,7 @@ mod tests {
             ]
         };
         let facts = |widths: &[(Fact, f32)], space: f32| -> Vec<Fact> {
-            let places = arrange(widths, space);
+            let places = arrange(widths, space, false);
             let end = places.last().map_or(0.0, |place| place.x + place.width);
             assert!(end <= space, "{end} > {space}");
             places.iter().map(|place| place.fact).collect()
@@ -1409,23 +1460,37 @@ mod tests {
 
     #[test]
     fn the_size_of_a_picture_makes_room_for_the_name_of_its_file() {
-        let widths = [
-            (Fact::Icon, 16.0),
-            (Fact::Time, 31.0),
-            (Fact::File, 150.0),
-            (Fact::Extra, 62.0),
-        ];
-        let last = |space: f32| {
-            let places = arrange(&widths, space);
+        let widths = |time: f32, day: f32| {
+            [
+                (Fact::Icon, 16.0),
+                (Fact::Time, time),
+                (Fact::Day, day),
+                (Fact::File, 150.0),
+                (Fact::Extra, 62.0),
+            ]
+        };
+        let last = |widths: &[(Fact, f32)], space: f32, is_found: bool| {
+            let places = arrange(widths, space, is_found);
             let last = places.last().unwrap();
             assert!(last.x + last.width <= space);
             (places.len(), last.fact, last.width)
         };
-        assert_eq!(last(300.0), (4, Fact::Extra, 62.0));
-        assert_eq!(last(220.0), (3, Fact::File, 150.0));
+        let today = widths(31.0, 0.0);
+        assert_eq!(last(&today, 300.0, false), (4, Fact::Extra, 62.0));
+        assert_eq!(last(&today, 220.0, false), (3, Fact::File, 150.0));
         // The name is cut off as long as enough of it is left.
-        assert_eq!(last(165.0), (3, Fact::File, 100.0));
-        assert_eq!(last(150.0), (2, Fact::Time, 31.0));
+        assert_eq!(last(&today, 165.0, false), (3, Fact::File, 100.0));
+        assert_eq!(last(&today, 150.0, false), (2, Fact::Time, 31.0));
+        // What is searched for is worth more than the time.
+        assert_eq!(last(&today, 150.0, true), (2, Fact::File, 128.0));
+        assert_eq!(last(&today, 90.0, true), (2, Fact::File, 68.0));
+        // The name says more than the clock of a day that is over.
+        let earlier = widths(127.0, 52.0);
+        assert_eq!(last(&earlier, 203.0, false), (3, Fact::File, 117.0));
+        let places = arrange(&earlier, 203.0, false);
+        assert_eq!(places[1].fact, Fact::Day);
+        assert_eq!(last(&earlier, 160.0, false), (2, Fact::Time, 127.0));
+        assert_eq!(last(&earlier, 160.0, true), (2, Fact::File, 138.0));
     }
 
     #[test]

@@ -266,6 +266,8 @@ impl From<usize> for Place {
 #[derive(Clone)]
 pub struct Layout {
     pub inner: IDWriteTextLayout,
+    /// How much of a text with several lines is shown, in units of UTF-16.
+    pub shown: usize,
     pub width: f32,
     pub height: f32,
 }
@@ -770,6 +772,7 @@ impl Canvas {
         unsafe {
             let height = style.line_height() * lines as f32;
             let mut inner = create(&units);
+            let mut units_shown = units.len();
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let _ = inner.GetMetrics(&mut metrics);
             // Widths that were measured before may come back with a rounding error.
@@ -800,6 +803,7 @@ impl Canvas {
                         break;
                     }
                 }
+                units_shown = shown.encode_utf16().count();
             }
             if cut && let Ok(sign) = self.write.CreateEllipsisTrimmingSign(format) {
                 let trimming = DWRITE_TRIMMING {
@@ -815,6 +819,7 @@ impl Canvas {
             }
             Layout {
                 inner,
+                shown: units_shown,
                 width: metrics.width.min(width),
                 height: metrics.height.min(height),
             }
@@ -1486,6 +1491,7 @@ mod tests {
                 .unwrap();
             Layout {
                 inner,
+                shown: units.len(),
                 width,
                 height: 0.0,
             }

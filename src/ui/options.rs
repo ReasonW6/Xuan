@@ -604,7 +604,7 @@ impl App {
         let width = self.frame.width - 2.0 * (MARGIN + PADDING);
         let folder = self.arguments.home().data();
         let folder = shorten_path(&folder, |text| {
-            canvas.layout(text, Style::Caption, 5000.0, 1).width <= width - 50.0
+            canvas.layout(text, Style::Label, 5000.0, 1).width <= width - 50.0
         });
         self.row(canvas, sheet, 0, "数据位置", &folder);
         let half = (sheet.width - 2.0 * PADDING - 8.0) / 2.0;
