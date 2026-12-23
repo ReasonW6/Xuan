@@ -10,23 +10,30 @@ use windows::core::w;
 
 use super::KeyPress;
 use super::app::{Action, App, Focus, View};
-use super::canvas::{Align, Canvas, Color, Edge, Rect, Style, rect};
+use super::canvas::{Align, BOTTOM_FADE, Canvas, Color, Edge, Rect, Style, TOP_FADE, rect};
 use super::field::Field;
 use super::icons::Icon;
+use super::list::RADIUS;
 use super::loader::{Done, Request};
 use super::motion::SMOOTH;
 use super::overlay::{Dialog, DialogKind, MenuItem};
-use super::preview::format_size;
+use super::preview::{format_size, shorten_path};
 use super::sample;
-use super::widgets::{Button, MARGIN, Tab};
+use super::widgets::{Button, CARET, KNOB, MARGIN, ROUND, Tab, keys_width};
 use crate::settings::{Material, PanelSize, Settings, Shortcut, Theme};
 use crate::store::{self, Store};
 use crate::win::{self, Lock, Result};
 use crate::{recorder, system};
 
-const ROW: f32 = 54.0;
-const GAP: f32 = 10.0;
-const PADDING: f32 = 16.0;
+const ROW: f32 = 56.0;
+const GAP: f32 = 6.0;
+const PADDING: f32 = 14.0;
+/// Height of the pictures of choices.
+const CARD: f32 = sample::HEIGHT;
+/// Height of the rows that explain keys.
+const KEY_ROW: f32 = 26.0;
+/// Buttons within a row.
+const SMALL: f32 = 32.0;
 
 /// Parts of the settings, one tab each.
 #[derive(Clone, Copy, Debug, PartialEq, Hash)]
@@ -50,7 +57,7 @@ const KEYS: [(&[&str], &str); 9] = [
     (&["←", "→"], "切换类型和分组"),
     (&["Enter"], "粘贴"),
     (&["Shift", "Enter"], "粘贴为纯文本"),
-    (&["Ctrl", "1～9"], "粘贴第几条"),
+    (&["Ctrl", "1–9"], "按序号粘贴"),
     (&["Tab"], "预览"),
     (&["Ctrl", "E"], "修改"),
     (&["Ctrl", "D"], "收藏"),
@@ -177,62 +184,53 @@ impl App {
         let opacity = canvas.opacity;
         canvas.opacity *= appear;
         canvas.clip(self.frame.list(), |canvas| {
-            let y = self.frame.list().y + 6.0 - scroll + 10.0 * (1.0 - appear);
+            let y = self.frame.list().y + 2.0 - scroll + 10.0 * (1.0 - appear);
             let end = match page {
                 Page::Appearance => self.draw_appearance(canvas, y),
                 Page::Shortcuts => self.draw_shortcuts(canvas, y),
                 Page::History => self.draw_history(canvas, y),
                 Page::System => self.draw_system(canvas, y),
             };
-            self.options.height = end - y + 6.0 + 14.0;
+            self.options.height = end - y + 2.0 + MARGIN;
         });
         canvas.opacity = opacity;
         let height = self.options.height;
-        canvas.fade_edge(self.frame.list(), Edge::Top, scroll / 12.0);
+        canvas.fade_edge(self.frame.list(), Edge::Top, TOP_FADE, scroll / 12.0);
         let below = height - self.frame.list().height - scroll;
-        canvas.fade_edge(self.frame.list(), Edge::Bottom, below / 12.0);
+        canvas.fade_edge(self.frame.list(), Edge::Bottom, BOTTOM_FADE, below / 12.0);
         self.draw_scrollbar(canvas, self.frame.list(), scroll, height);
         self.clip = clip;
 
         // Opened from the tray, there is no list to go back to, so the button closes the window.
         let mut title = rect(
-            self.frame.header().x + 8.0,
+            self.frame.header().x + PADDING,
             self.frame.header().y,
             200.0,
             self.frame.header().height,
         );
         if self.arguments.settings {
-            let close = rect(
-                self.frame.header().right() - 40.0,
-                self.frame.header().y,
-                40.0,
-                40.0,
-            );
+            let header = self.frame.header();
+            let side = header.height;
+            let close = rect(header.right() - side - 3.0, header.y, side, side);
             self.draw_header_button(canvas, close, Icon::Close, "关闭", Action::Close);
         } else {
-            let back = rect(
-                self.frame.header().x - 6.0,
-                self.frame.header().y,
-                40.0,
-                40.0,
-            );
-            self.draw_header_button(canvas, back, Icon::Back, "返回", Action::Back);
-            title.x = back.right() + 4.0;
+            let back = self.frame.back();
+            self.draw_header_button(canvas, back, Icon::Back, "返回\tEsc", Action::Back);
+            title.x = back.right() + 1.0;
         }
-        canvas.text("设置", Style::Heading, title, Align::Start, theme.text);
+        canvas.text("设置", Style::Name, title, Align::Start, theme.text);
 
-        let padding = self.frame.tab_padding();
         let mut tabs = Vec::new();
         let mut x = self.frame.tabs().x;
         for (label, page) in PAGES {
-            let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * padding;
+            let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * PADDING;
             tabs.push(Tab {
                 label: label.to_owned(),
                 area: rect(x, self.frame.tabs().y, width, self.frame.tabs().height),
                 action: Action::Option(Choice::Page(page)),
                 opens: false,
             });
-            x += width + 4.0;
+            x += width + 2.0;
         }
         let chosen = PAGES.iter().position(|(_, other)| *other == page);
         self.draw_tabs(canvas, "pages", tabs, chosen.unwrap_or(0));
@@ -256,8 +254,9 @@ impl App {
 
     fn sheet(&self, canvas: &mut Canvas, y: f32, height: f32) -> Rect {
         let area = rect(MARGIN, y, self.frame.width - 2.0 * MARGIN, height);
-        canvas.fill(area, 11.0, self.theme.sheet);
-        canvas.stroke(area, 11.0, self.theme.outline.fade(0.6), 1.0);
+        let area = canvas.snap(area);
+        canvas.fill(area, RADIUS, self.theme.sheet);
+        canvas.stroke(area, RADIUS, self.theme.edge, 1.0);
         area
     }
 
@@ -280,29 +279,30 @@ impl App {
         if details.is_empty() {
             canvas.text(label, Style::Body, text, Align::Start, theme.text);
         } else {
-            let line = rect(text.x, row.y + 8.0, text.width, 21.0);
+            let line = rect(text.x, row.y + 8.0, text.width, 20.0);
             canvas.text(label, Style::Body, line, Align::Start, theme.text);
-            let line = rect(text.x, row.y + 29.0, text.width, 16.0);
-            canvas.text(details, Style::Caption, line, Align::Start, theme.tertiary);
+            let line = rect(text.x, row.y + 30.0, text.width, 16.0);
+            canvas.text(details, Style::Label, line, Align::Start, theme.tertiary);
         }
         row
     }
 
     fn draw_appearance(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
         let theme = self.theme;
-        let sheet = self.sheet(canvas, y, 166.0);
+        let title = |canvas: &mut Canvas, y: f32, text: &str| {
+            let line = rect(MARGIN + PADDING, y, 200.0, 16.0);
+            canvas.text(text, Style::Label, line, Align::Start, theme.tertiary);
+            y + 22.0
+        };
+        let y = title(canvas, y + 6.0, "主题");
+        let sheet = self.sheet(canvas, y, 110.0);
         let inner = rect(sheet.x + PADDING, sheet.y, sheet.width - 2.0 * PADDING, 0.0);
-        let heading = |canvas: &mut Canvas, y: f32, text: &str| {
-            let line = rect(inner.x, y, inner.width, 20.0);
-            canvas.text(text, Style::LabelMedium, line, Align::Start, theme.text);
-        };
         // Three choices side by side, each with a picture of it.
-        let width = (inner.width - 2.0 * 12.0) / 3.0;
+        let width = (inner.width - 2.0 * 10.0) / 3.0;
         let card = |index: usize, y: f32| {
-            let x = inner.x + (width + 12.0) * index as f32;
-            rect(x, y, width, 78.0)
+            let x = inner.x + (width + 10.0) * index as f32;
+            rect(x, y, width, CARD)
         };
-        heading(canvas, sheet.y + 13.0, "主题");
         for (index, (label, choice)) in [
             ("浅色", Theme::Light),
             ("深色", Theme::Dark),
@@ -311,19 +311,24 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let area = card(index, sheet.y + 42.0);
-            draw_miniature(canvas, area, choice == Theme::Dark);
-            if choice == Theme::System {
-                let half = area.width / 2.0;
-                let half = rect(area.x + half, area.y, half, area.height);
-                canvas.clip(half, |canvas| draw_miniature(canvas, area, true));
+            let area = card(index, sheet.y + 14.0);
+            // The third one is half light and half dark.
+            let half = (area.width / 2.0).round();
+            let (left, right) = match choice {
+                Theme::Light => (area.width, 0.0),
+                Theme::Dark => (0.0, area.width),
+                Theme::System => (half, area.width - half),
+            };
+            for (x, width, dark) in [(0.0, left, false), (left, right, true)] {
+                let part = rect(area.x + x, area.y, width, area.height);
+                canvas.clip(part, |canvas| draw_miniature(canvas, area, dark));
             }
             let chosen = self.settings.theme == choice;
             self.draw_card(canvas, area, label, chosen, Choice::Theme(choice));
         }
 
-        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 258.0);
-        heading(canvas, sheet.y + 13.0, "背景材质");
+        let y = title(canvas, sheet.bottom() + 14.0, "背景材质");
+        let sheet = self.sheet(canvas, y, 204.0);
         for (index, (label, choice)) in [
             ("云母", Material::Mica),
             ("云母 Alt", Material::MicaAlt),
@@ -332,32 +337,47 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let area = card(index, sheet.y + 42.0);
+            let area = card(index, sheet.y + 14.0);
             let samples = &mut self.samples;
             sample::draw(canvas, samples, area, choice, &self.settings, &theme);
             let chosen = self.settings.material == choice;
             self.draw_card(canvas, area, label, chosen, Choice::Material(choice));
         }
 
-        let y = sheet.y + 168.0;
-        heading(canvas, y, "着色浓度");
+        let y = sheet.y + 116.0;
+        canvas.fill(rect(inner.x, y, inner.width, 1.0), 0.0, theme.divider);
+        let y = y + 10.0;
         let tint = self.settings.tint();
         let percent = format!("{:.0}%", tint * 100.0);
         let line = rect(inner.x, y, inner.width, 20.0);
+        canvas.text("着色浓度", Style::Body, line, Align::Start, theme.text);
         canvas.text(&percent, Style::Label, line, Align::End, theme.secondary);
-        let track = rect(inner.x + 4.0, y + 26.0, inner.width - 8.0, 28.0);
-        self.options.slider = track.offset(canvas.offset().0, 0.0);
+        let track = rect(inner.x, y + 24.0, inner.width, 24.0);
+        let reach = rect(
+            track.x + KNOB,
+            track.y,
+            track.width - 2.0 * KNOB,
+            track.height,
+        );
+        self.options.slider = reach.offset(canvas.offset().0, 0.0);
         self.draw_slider(canvas, track, tint, Action::Option(Choice::Tint));
-        let line = rect(inner.x, y + 58.0, inner.width, 16.0);
+        let line = rect(inner.x, y + 51.0, inner.width, 16.0);
         for (text, align) in [("更通透", Align::Start), ("更接近纯色", Align::End)] {
             canvas.text(text, Style::Caption, line, align, theme.tertiary);
         }
 
         let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW);
         let row = self.row(canvas, sheet, 0, "窗口大小", "拖动窗口的边或角来调整");
-        let area = rect(inner.right() - 88.0, row.y + 12.0, 88.0, 30.0);
+        let area = rect(
+            inner.right() - 84.0,
+            row.y + (ROW - SMALL) / 2.0,
+            84.0,
+            SMALL,
+        );
         if self.settings.panel_size == PanelSize::default() {
-            canvas.text("默认", Style::Label, area, Align::End, theme.secondary);
+            let PanelSize { width, height } = PanelSize::default();
+            let size = format!("{width}×{height}");
+            canvas.text(&size, Style::Label, area, Align::End, theme.secondary);
         } else {
             let action = Action::Option(Choice::ResetSize);
             self.draw_button(canvas, area, "恢复默认", Button::Plain, action);
@@ -375,19 +395,19 @@ impl App {
         choice: Choice,
     ) {
         let theme = self.theme;
-        let target = rect(area.x, area.y, area.width, 114.0);
+        let target = rect(area.x, area.y, area.width, CARD + 30.0);
         let hover = self.hover(canvas, ("card", label), target);
         let chosen = self.motion.toggle(("card", label), chosen, SMOOTH);
-        canvas.stroke(area, 7.0, theme.outline.fade(1.2), 1.0);
+        canvas.stroke(area, 6.0, theme.outline.fade(1.2), 1.0);
         let ring = area.inset(-3.0);
         let resting = theme.text.alpha(0.14 * hover * (1.0 - chosen));
-        canvas.stroke(ring, 10.0, resting, 1.5);
-        canvas.stroke(ring, 10.0, theme.icon.fade(chosen), 2.0);
+        canvas.stroke(ring, 9.0, resting, 1.5);
+        canvas.stroke(ring, 9.0, theme.primary.fade(chosen), 2.0);
         let color = theme
             .secondary
             .mix(theme.text, hover)
             .mix(theme.accent, chosen);
-        let line = rect(area.x, area.bottom() + 11.0, area.width, 20.0);
+        let line = rect(area.x, area.bottom() + 7.0, area.width, 18.0);
         canvas.text(label, Style::Label, line, Align::Center, color);
         self.on_click(canvas, target, Action::Option(choice));
     }
@@ -403,7 +423,7 @@ impl App {
             (
                 1,
                 "打开面板",
-                "点一下可以更换",
+                "再按一次就关闭",
                 Recording::Panel,
                 self.settings.panel_shortcut,
             ),
@@ -418,20 +438,26 @@ impl App {
             let row = self.row(canvas, sheet, index, label, details);
             let active = self.options.recording == Some(recording);
             let hover = self.hover(canvas, ("shortcut", index), row);
-            canvas.fill(row, 0.0, theme.hover.fade(hover * 0.6));
             let right = row.right() - PADDING;
             let middle = row.y + ROW / 2.0;
             if active {
                 let text = "请按新的快捷键…";
                 let width = canvas.layout(text, Style::Label, 200.0, 1).width + 24.0;
-                let area = rect(right - width, middle - 15.0, width, 30.0);
-                canvas.fill(area, 8.0, theme.tinted);
-                canvas.stroke(area, 8.0, theme.icon, 1.5);
+                let area = rect(right - width, middle - 16.0, width, 32.0);
+                canvas.fill(area, ROUND, theme.tinted);
+                canvas.stroke(area, ROUND, theme.primary, 1.5);
                 canvas.text(text, Style::Label, area, Align::Center, theme.accent);
             } else {
                 let keys = shortcut_keys(shortcut);
                 let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-                self.draw_keys(canvas, &keys, right, middle, 26.0);
+                // It looks like the fields for numbers, because it can be changed as well.
+                let width = keys_width(canvas, &keys, 20.0) + 14.0;
+                let area = rect(right - width, middle - 16.0, width, 32.0);
+                let line = theme.outline.fade(1.5).mix(theme.primary, hover);
+                canvas.fill(area, ROUND, theme.field);
+                canvas.stroke(area, ROUND, line, 1.0);
+                self.draw_keys(canvas, &keys, area.right() - 7.0, middle, 20.0);
+                self.explain(canvas, row, "单击更换");
             }
             let action = Action::Option(Choice::Record(recording));
             self.on_click(canvas, row, action);
@@ -439,18 +465,18 @@ impl App {
 
         let line = rect(MARGIN + PADDING, sheet.bottom() + 12.0, 200.0, 16.0);
         let color = theme.tertiary;
-        canvas.text("面板里的按键", Style::Caption, line, Align::Start, color);
-        let height = 28.0 * KEYS.len() as f32 + 16.0;
+        canvas.text("面板里的按键", Style::Label, line, Align::Start, color);
+        let height = KEY_ROW * KEYS.len() as f32 + 12.0;
         let sheet = self.sheet(canvas, line.bottom() + 6.0, height);
         for (index, (keys, label)) in KEYS.iter().enumerate() {
             let row = rect(
                 sheet.x + PADDING,
-                sheet.y + 8.0 + 28.0 * index as f32,
+                sheet.y + 6.0 + KEY_ROW * index as f32,
                 sheet.width - 2.0 * PADDING,
-                28.0,
+                KEY_ROW,
             );
             canvas.text(label, Style::Label, row, Align::Start, theme.secondary);
-            self.draw_keys(canvas, keys, row.right(), row.y + 14.0, 20.0);
+            self.draw_keys(canvas, keys, row.right() - 1.0, row.y + KEY_ROW / 2.0, 18.0);
         }
         sheet.bottom()
     }
@@ -458,42 +484,44 @@ impl App {
     fn draw_history(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
         let theme = self.theme;
         let usage = self.usage;
-        let sheet = self.sheet(canvas, y, 108.0);
+        let sheet = self.sheet(canvas, y, 102.0);
         let inner = rect(
             sheet.x + PADDING,
             sheet.y,
             sheet.width - 2.0 * PADDING,
             sheet.height,
         );
-        let number = rect(inner.x, sheet.y + 10.0, 200.0, 34.0);
+        let number = rect(inner.x, sheet.y + 9.0, 200.0, 34.0);
         let count = usage.count.to_string();
         let width = canvas.text(&count, Style::Title, number, Align::Start, theme.text);
-        let unit = format!("条历史，占用 {}", format_size(usage.bytes));
-        let line = rect(inner.x + width + 7.0, sheet.y + 16.0, 0.0, 26.0);
-        let clear = rect(inner.right() - 64.0, sheet.y + 13.0, 64.0, 30.0);
+        let most = self.settings.max_count;
+        let unit = format!("/ {most} 条，占用 {}", format_size(usage.bytes));
+        // Both stand on the same line.
+        let line = rect(inner.x + width + 6.0, sheet.y + 16.7, 0.0, 26.0);
+        let clear = rect(inner.right() - 60.0, sheet.y + 11.0, 60.0, SMALL);
         let line = rect(line.x, line.y, clear.x - 8.0 - line.x, line.height);
         canvas.text(&unit, Style::Label, line, Align::Start, theme.secondary);
         let action = Action::Option(Choice::ClearHistory);
-        self.draw_button(canvas, clear, "清空", Button::Plain, action);
+        self.draw_button(canvas, clear, "清空…", Button::Plain, action);
 
         // Whichever limit is closer counts.
         let used = (usage.count as f32 / self.settings.max_count as f32)
             .max(usage.bytes as f32 / self.settings.max_bytes as f32)
             .clamp(0.0, 1.0);
         let used = self.motion.approach("used", 0.0, used, SMOOTH);
-        let bar = rect(inner.x, sheet.y + 58.0, inner.width, 5.0);
-        canvas.fill(bar, 2.5, theme.text.alpha(0.1));
+        let bar = rect(inner.x, sheet.y + 57.0, inner.width, 4.0);
+        canvas.fill(bar, 2.0, theme.text.alpha(0.1));
         if usage.count > 0 {
-            let filled = rect(bar.x, bar.y, (bar.width * used).max(5.0), bar.height);
-            canvas.fill(filled, 2.5, theme.icon);
+            let filled = rect(bar.x, bar.y, (bar.width * used).max(10.0), bar.height);
+            canvas.fill(filled, 2.0, theme.primary);
         }
         let kept = format!(
-            "收藏和分组另有 {} 条（{}），会一直保留",
+            "收藏和分组里还有 {} 条，共 {}，会一直保留",
             usage.kept_count,
             format_size(usage.kept_bytes)
         );
-        let line = rect(inner.x, sheet.y + 76.0, inner.width, 16.0);
-        canvas.text(&kept, Style::Caption, line, Align::Start, theme.tertiary);
+        let line = rect(inner.x, sheet.y + 74.0, inner.width, 16.0);
+        canvas.text(&kept, Style::Label, line, Align::Start, theme.tertiary);
 
         let sheet = self.sheet(canvas, sheet.bottom() + GAP, 2.0 * ROW);
         for (index, label, details, focus, unit) in [
@@ -507,10 +535,17 @@ impl App {
             (1, "最多占用", "两个上限，先到先算", Focus::MaxSpace, "GB"),
         ] {
             let row = self.row(canvas, sheet, index, label, details);
-            let line = rect(row.right() - PADDING - 22.0, row.y, 22.0, ROW);
-            canvas.text(unit, Style::Label, line, Align::Start, theme.secondary);
-            let field = rect(line.x - 88.0, row.y + 11.0, 80.0, 32.0);
-            self.draw_field(canvas, focus, field, "", (12.0, 8.0));
+            const FIELD: f32 = 82.0;
+            let y = row.y + (ROW - 32.0) / 2.0;
+            let field = rect(row.right() - PADDING - FIELD, y, FIELD, 32.0);
+            // The number ends beside its unit.
+            let after = canvas.layout(unit, Style::Label, FIELD, 1).width + 17.0;
+            let number = self.field(focus).map(|field| field.display());
+            let number = canvas.layout(&number.unwrap_or_default(), Style::Body, 1000.0, 1);
+            let before = (FIELD - after - number.width - CARET).max(11.0);
+            self.draw_field(canvas, focus, field, "", (before, after));
+            let unit_area = rect(field.x, field.y, field.width - 11.0, field.height);
+            canvas.text(unit, Style::Label, unit_area, Align::End, theme.tertiary);
         }
 
         let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW);
@@ -530,9 +565,14 @@ impl App {
             "这些应用里复制的内容不会留下"
         };
         self.row(canvas, sheet, 0, "不记录的应用", details);
-        let add = rect(inner.right() - 64.0, sheet.y + 12.0, 64.0, 30.0);
+        let add = rect(
+            inner.right() - 60.0,
+            sheet.y + (ROW - SMALL) / 2.0,
+            60.0,
+            SMALL,
+        );
         let action = Action::Option(Choice::AddExcluded);
-        self.draw_button(canvas, add, "添加", Button::Plain, action);
+        self.draw_button(canvas, add, "添加…", Button::Plain, action);
         for (index, path) in excluded.into_iter().enumerate() {
             let y = sheet.y + ROW + PROGRAM * index as f32;
             let icon = rect(inner.x, y + 8.0, 24.0, 24.0);
@@ -540,7 +580,7 @@ impl App {
             let name = win::program_name(&path);
             let label = rect(icon.right() + 10.0, y, inner.width - 80.0, PROGRAM);
             canvas.text(&name, Style::Label, label, Align::Start, theme.text);
-            let remove = rect(inner.right() - 30.0, y + 5.0, 30.0, 30.0);
+            let remove = rect(inner.right() - 21.0, y + 6.0, 28.0, 28.0);
             let action = Action::Option(Choice::Include(path));
             self.draw_icon_button(canvas, index, remove, Icon::Close, "恢复记录", action);
         }
@@ -559,14 +599,18 @@ impl App {
         let action = Action::Option(Choice::Admin);
         self.draw_switch(canvas, "admin", row, self.settings.run_as_admin, action);
 
-        let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW + 50.0);
-        let folder = self.arguments.home().data().display().to_string();
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW + SMALL + PADDING);
+        let width = self.frame.width - 2.0 * (MARGIN + PADDING);
+        let folder = self.arguments.home().data();
+        let folder = shorten_path(&folder, |text| {
+            canvas.layout(text, Style::Caption, 5000.0, 1).width <= width - 50.0
+        });
         self.row(canvas, sheet, 0, "数据位置", &folder);
-        let half = (sheet.width - 2.0 * PADDING - 10.0) / 2.0;
-        let open = rect(sheet.x + PADDING, sheet.y + ROW + 2.0, half, 34.0);
+        let half = (sheet.width - 2.0 * PADDING - 8.0) / 2.0;
+        let open = rect(sheet.x + PADDING, sheet.y + ROW, half, SMALL);
         let action = Action::Option(Choice::OpenData);
         self.draw_button(canvas, open, "打开文件夹", Button::Plain, action);
-        let change = open.offset(half + 10.0, 0.0);
+        let change = open.offset(half + 8.0, 0.0);
         let action = Action::Option(Choice::MoveData);
         self.draw_button(canvas, change, "更改位置…", Button::Plain, action);
 
@@ -580,7 +624,7 @@ impl App {
             self.frame.width - 2.0 * (MARGIN + PADDING),
             16.0,
         );
-        canvas.text(&text, Style::Caption, line, Align::Start, theme.tertiary);
+        canvas.text(&text, Style::Label, line, Align::Start, theme.tertiary);
         line.bottom()
     }
 
@@ -642,10 +686,14 @@ impl App {
                 self.save_settings();
             }
             Choice::ClearHistory => {
-                let message = "收藏和分组里的条目会保留，其他条目会被永久删除，无法恢复。";
+                let (count, kept) = (self.usage.count, self.usage.kept_count);
+                let mut message = format!("{count} 条会永久删除，无法恢复。");
+                if kept > 0 {
+                    message += &format!("\n收藏和分组里的 {kept} 条会保留。");
+                }
                 let kind = DialogKind::ClearHistory;
-                let dialog = Dialog::confirm(kind, "清空历史？", message, "清空");
-                self.open_dialog(dialog.danger());
+                let dialog = Dialog::confirm(kind, "清空历史？", &message, "清空");
+                self.open_dialog(dialog.irrevocable());
             }
             Choice::AddExcluded => {
                 let mut programs: Vec<_> = self
@@ -925,28 +973,32 @@ impl App {
 
 /// A tiny panel in light or dark colors.
 fn draw_miniature(canvas: &mut Canvas, area: Rect, dark: bool) {
-    let white = Color::hex(0xffffff);
-    let (back, field, chosen, line) = if dark {
+    let (white, black) = (Color::hex(0xffffff), Color::hex(0x1d232b));
+    let (back, slip, chosen, line) = if dark {
+        let blue = Color::hex(0x9cc1ee);
         (
             Color::hex(0x23272d),
-            white.alpha(0.1),
-            Color::hex(0x9cc1ee).alpha(0.24),
-            white.alpha(0.28),
+            white.alpha(0.08),
+            blue.alpha(0.34),
+            white.alpha(0.34),
         )
     } else {
+        let blue = Color::hex(0x5b97e0);
         (
-            Color::hex(0xf8fafc),
-            Color::hex(0x20262e).alpha(0.07),
-            Color::hex(0x6fa3e0).alpha(0.28),
-            Color::hex(0x20262e).alpha(0.22),
+            Color::hex(0xe9edf2),
+            white,
+            blue.alpha(0.34),
+            black.alpha(0.24),
         )
     };
-    canvas.fill(area, 7.0, back);
+    canvas.fill(area, 6.0, back);
     let (x, width) = (area.x + 8.0, area.width - 16.0);
-    canvas.fill(rect(x, area.y + 8.0, width, 9.0), 3.0, field);
-    canvas.fill(rect(x, area.y + 23.0, width, 21.0), 3.5, chosen);
-    for (y, part) in [(29.0, 0.7), (35.0, 0.4), (52.0, 0.8), (58.0, 0.5)] {
-        let bar = rect(x + 6.0, area.y + y, (width - 12.0) * part, 2.5);
+    canvas.fill(rect(x, area.y + 7.0, width, 8.0), 2.5, slip);
+    for (y, height, fill) in [(19.0, 14.0, chosen), (36.0, 9.0, slip), (48.0, 9.0, slip)] {
+        canvas.fill(rect(x, area.y + y, width, height), 2.5, fill);
+    }
+    for (y, part) in [(23.0, 0.66), (27.5, 0.36), (39.5, 0.74), (51.5, 0.5)] {
+        let bar = rect(x + 5.0, area.y + y, (width - 10.0) * part, 2.0);
         canvas.fill(bar, 1.0, line);
     }
 }

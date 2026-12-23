@@ -1,23 +1,36 @@
 //! Controls shared by the pages of the panel.
 
+use std::borrow::Cow;
 use std::hash::Hash;
 
-use super::app::{Action, App, Drag, Focus};
+use super::app::{Action, App, Drag, Focus, View};
 use super::canvas::{Align, Canvas, Color, Rect, Style, rect};
 use super::frame::BORDER;
 use super::icons::Icon;
 use super::motion::{FAST, SMOOTH};
 
 /// Distance of everything from the left and right edge of the panel.
-pub const MARGIN: f32 = 14.0;
+pub const MARGIN: f32 = 12.0;
 /// How round fields and buttons are.
-const ROUND: f32 = 9.0;
+pub const ROUND: f32 = 8.0;
+/// Half the size of the knob of a slider. Its middle never gets closer to the ends.
+pub const KNOB: f32 = 8.0;
+/// Space for the arrow of a tab that opens a menu.
+pub const OPENS: f32 = 17.0;
+/// Width of the line where text is typed.
+pub const CARET: f32 = 1.0;
+/// Height of the buttons at the bottom of pages and dialogs.
+pub const BUTTON: f32 = 36.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Button {
     Primary,
     Danger,
     Plain,
+    /// Lies on the background itself, where an edge has to be stronger to be seen.
+    Loose,
+    /// There is nothing to do for it now.
+    Off,
 }
 
 pub struct Tab {
@@ -32,7 +45,7 @@ pub struct Tab {
 #[derive(Clone, PartialEq)]
 pub struct Tip {
     pub area: Rect,
-    pub text: &'static str,
+    pub text: Cow<'static, str>,
 }
 
 impl App {
@@ -48,12 +61,16 @@ impl App {
         let theme = self.theme;
         let focused = self.focus == Some(focus) && self.menu.is_none();
         let hover = self.hover(canvas, focus, area);
-        let fill = theme.control.mix(theme.control_hover, hover * 0.4);
-        canvas.fill(area, ROUND, fill);
+        let resting = theme.outline.fade(1.5 + 0.7 * hover);
         // The search always has the focus, so showing that would only be noise.
-        if focus != Focus::Search {
-            let glow = self.motion.toggle(("focus", focus), focused, FAST);
-            canvas.stroke(area, ROUND, theme.icon.fade(glow), 1.5);
+        if focus == Focus::Search {
+            canvas.fill(area, ROUND, theme.sheet.mix(theme.sheet_hover, hover * 0.5));
+            canvas.stroke(area, ROUND, resting, 1.0);
+        } else {
+            canvas.fill(area, ROUND, theme.field);
+            canvas.stroke(area, ROUND, resting, 1.0);
+            let line = self.motion.toggle(("focus", focus), focused, FAST);
+            canvas.stroke(area, ROUND, theme.primary.fade(line), 1.5);
         }
         self.on_click(canvas, area, Action::Edit(focus));
 
@@ -73,7 +90,7 @@ impl App {
             canvas.text(
                 placeholder,
                 Style::Body,
-                inner.offset(3.0, 0.0),
+                inner,
                 Align::Start,
                 theme.tertiary,
             );
@@ -81,19 +98,19 @@ impl App {
         let layout = canvas.layout(&text, Style::Body, 100_000.0, 1);
         let caret = layout.position(field.caret_unit()).0;
         // Long text scrolls so that the caret stays visible.
-        let start = inner.x - (caret - inner.width + 2.0).max(0.0);
+        let start = inner.x - (caret - inner.width + CARET).max(0.0);
         let (x, y) = canvas.offset();
         let height = Style::Body.line_height();
         let line = rect(start, inner.y + (inner.height - height) / 2.0, 0.0, height);
         self.text_layouts
             .push((focus, layout.clone(), (start + x, line.y + y)));
         canvas.clip(
-            rect(inner.x - 1.0, inner.y, inner.width + 3.0, inner.height),
+            rect(inner.x - 4.0, inner.y, inner.width + 6.0, inner.height),
             |canvas| {
                 if let Some((from, to)) = field.selection_units().filter(|_| focused) {
                     let (from, to) = (layout.position(from).0, layout.position(to).0);
                     let selection = rect(start + from, line.y, to - from, line.height);
-                    canvas.fill(selection, 3.0, theme.icon.alpha(0.3));
+                    canvas.fill(selection, 3.0, theme.primary.alpha(0.3));
                 }
                 canvas.draw_layout(&layout, start, line.y, theme.text);
                 if !field.composition.is_empty() {
@@ -106,8 +123,10 @@ impl App {
                     );
                 }
                 if focused && caret_visible {
-                    let caret = rect(start + caret - 0.5, line.y + 1.5, 2.0, 18.0);
-                    canvas.fill(caret, 1.0, theme.accent);
+                    // Before the first character there is room for some distance.
+                    let shift = if caret == 0.0 { 3.0 } else { -0.5 };
+                    let caret = rect(start + caret - shift, line.y + 2.0, CARET, 17.0);
+                    canvas.fill(canvas.snap(caret), 0.5, theme.accent);
                 }
             },
         );
@@ -116,6 +135,7 @@ impl App {
         }
     }
 
+    /// The key that does the same can follow the label after a tab.
     pub fn draw_button(
         &mut self,
         canvas: &mut Canvas,
@@ -131,16 +151,40 @@ impl App {
         let (fill, color) = match kind {
             Button::Primary => (theme.primary, theme.on_primary),
             Button::Danger => (theme.danger_fill, Color::hex(0xffffff)),
-            Button::Plain => (theme.control, theme.text),
+            // White lies on everything, but only a hint of it in the dark.
+            Button::Plain | Button::Loose if theme.dark => (theme.sheet, theme.text),
+            Button::Plain | Button::Loose => (theme.raised, theme.text),
+            Button::Off => (
+                theme.sheet,
+                theme.text.alpha(if theme.dark { 0.36 } else { 0.46 }),
+            ),
         };
-        let fill = if kind == Button::Plain {
-            fill.mix(theme.control_hover, hover)
-        } else {
-            let white = Color::hex(0xffffff);
-            fill.mix(white, 0.1 * hover * (1.0 - press))
-        };
+        if kind == Button::Off {
+            canvas.stroke(area, ROUND, theme.outline.fade(1.5), 1.0);
+            draw_button_label(canvas, label, Style::LabelMedium, area, color);
+            return;
+        }
+        let lighter = Color::hex(0xffffff).alpha(0.1 * hover * (1.0 - press));
         canvas.fill(area, ROUND, fill.mix(theme.text, 0.1 * press));
-        canvas.text(label, Style::LabelMedium, area, Align::Center, color);
+        let is_quiet = matches!(kind, Button::Plain | Button::Loose);
+        if is_quiet {
+            canvas.fill(area, ROUND, theme.hover.fade(hover * (1.0 - press)));
+            let strength = if kind == Button::Loose && !theme.dark {
+                2.3
+            } else {
+                1.5
+            };
+            let line = theme.outline.fade(strength + 0.7 * hover);
+            canvas.stroke(area, ROUND, line, 1.0);
+        } else {
+            canvas.fill(area, ROUND, lighter);
+        }
+        let style = if is_quiet {
+            Style::Label
+        } else {
+            Style::LabelMedium
+        };
+        draw_button_label(canvas, label, style, area, color);
         self.on_click(canvas, area, action);
     }
 
@@ -164,9 +208,12 @@ impl App {
         let (fill, color) = if icon == Icon::Delete {
             (theme.danger.alpha(0.12), theme.danger)
         } else {
-            (theme.control_hover, theme.accent)
+            (theme.tinted, theme.accent)
         };
-        canvas.fill(area, 7.0, fill.fade(hover));
+        // Small ones are close together and to the text above them.
+        let is_small = area.width < 30.0;
+        let lit = area.inset(if is_small { 1.5 } else { 0.0 });
+        canvas.fill(lit, if is_small { 5.0 } else { 6.0 }, fill.fade(hover));
         canvas.icon(icon, 16.0, area, theme.icon.mix(color, hover));
         self.on_click(canvas, area, action);
     }
@@ -183,7 +230,7 @@ impl App {
         let theme = self.theme;
         let hover = self.hover(canvas, ("header", icon), area);
         self.explain(canvas, area, tip);
-        canvas.fill(area, ROUND, theme.control_hover.fade(hover));
+        canvas.fill(area, ROUND, theme.tinted.fade(hover));
         canvas.icon(icon, 20.0, area, theme.icon.mix(theme.accent, hover));
         self.on_click(canvas, area, action);
     }
@@ -197,8 +244,20 @@ impl App {
             favorite,
             SMOOTH,
         );
-        self.explain(canvas, area, if favorite { "取消收藏" } else { "收藏" });
-        canvas.fill(area, 7.0, theme.control_hover.fade(hover));
+        // The key only works in the list, for the entry that is chosen.
+        let has_key =
+            self.view == View::List && self.selected_entry().is_some_and(|entry| entry.id == id);
+        let tip = match (favorite, has_key) {
+            (true, true) => "取消收藏\tCtrl+D",
+            (true, false) => "取消收藏",
+            (false, true) => "收藏\tCtrl+D",
+            (false, false) => "收藏",
+        };
+        self.explain(canvas, area, tip);
+        let is_small = area.width < 30.0;
+        let lit = area.inset(if is_small { 1.5 } else { 0.0 });
+        let radius = if is_small { 5.0 } else { 6.0 };
+        canvas.fill(lit, radius, theme.tinted.fade(hover));
         let line = theme.icon.mix(theme.accent, hover).mix(theme.star, filled);
         canvas.icon(Icon::Star, 16.0, area, line);
         if filled > 0.0 {
@@ -207,7 +266,7 @@ impl App {
         self.on_click(canvas, area, Action::ToggleFavorite(id));
     }
 
-    /// Tabs with a line below the chosen one that glides along.
+    /// Tabs with a pale blue slip behind the chosen one that glides along.
     pub fn draw_tabs(
         &mut self,
         canvas: &mut Canvas,
@@ -216,34 +275,41 @@ impl App {
         chosen: usize,
     ) {
         let theme = self.theme;
-        let padding = self.frame.tab_padding();
         let target = tabs[chosen].area;
         let x = self.motion.follow((name, "x"), target.x, SMOOTH);
         let width = self.motion.follow((name, "width"), target.width, SMOOTH);
-        let line = rect(
-            x + padding,
-            target.bottom() - 2.5,
-            width - 2.0 * padding,
-            2.5,
-        );
-        canvas.fill(line, 1.25, theme.icon);
+        let slip = rect(x, target.y, width, target.height);
+        canvas.fill(slip, target.height / 2.0, theme.tinted);
         for (index, tab) in tabs.into_iter().enumerate() {
             let area = tab.area;
             let chosen = self
                 .motion
                 .toggle((name, "chosen", index), index == chosen, FAST);
             let hover = self.hover(canvas, (name, index), area);
+            // It stays lit while its menu is open.
+            let is_open = tab.opens && self.shows_groups();
+            let open = self.motion.toggle((name, "open", index), is_open, FAST);
+            canvas.fill(
+                area,
+                area.height / 2.0,
+                theme.control.fade(open * (1.0 - chosen)),
+            );
+            let hover = hover.max(open);
             let color = theme
-                .tertiary
-                .mix(theme.text, 0.7 * hover)
+                .secondary
+                .mix(theme.text, hover)
                 .mix(theme.accent, chosen);
+            let resting = theme.hover.fade(hover * (1.0 - chosen) * (1.0 - open));
+            canvas.fill(area, area.height / 2.0, resting);
             let mut text = area;
             if tab.opens {
-                text.width -= 15.0;
-                let arrow = rect(area.right() - 12.0 - padding, area.y, 12.0, area.height);
-                canvas.icon(Icon::Down, 12.0, arrow, color);
+                text.width -= OPENS;
+                // It keeps its distance to the text, however wide the tab is.
+                let x = area.right() - self.frame.tab_padding() - OPENS + 3.5;
+                let arrow = rect(x, area.y + 0.5, 13.0, area.height);
+                let icon = if is_open { Icon::Up } else { Icon::Down };
+                canvas.icon(icon, 13.0, arrow, color);
             }
-            text.height -= 2.0;
             let style = if chosen > 0.5 {
                 Style::LabelMedium
             } else {
@@ -267,32 +333,35 @@ impl App {
     ) {
         let theme = self.theme;
         let area = rect(
-            row.right() - 16.0 - 38.0,
-            row.y + (row.height - 22.0) / 2.0,
-            38.0,
-            22.0,
+            row.right() - 14.0 - 36.0,
+            row.y + (row.height - 20.0) / 2.0,
+            36.0,
+            20.0,
         );
         let hover = self.hover(canvas, ("switch", name), row);
         let slide = self.motion.toggle(("slide", name), on, SMOOTH);
-        let off = theme.text.alpha(0.16 + 0.06 * hover);
-        canvas.fill(area, 11.0, off.mix(theme.primary, slide));
-        let knob = rect(area.x + 3.0 + 16.0 * slide, area.y + 3.0, 16.0, 16.0);
-        canvas.fill(knob, 8.0, Color::hex(0xffffff).mix(theme.on_primary, slide));
+        let track = theme.track.fade(1.0 + 0.3 * hover);
+        canvas.fill(area, 10.0, track.mix(theme.primary, slide));
+        let knob = rect(area.x + 3.0 + 16.0 * slide, area.y + 3.0, 14.0, 14.0);
+        let color = Color::hex(0xffffff).mix(theme.on_primary, slide);
+        canvas.fill(knob, 7.0, color);
         self.on_click(canvas, row, action);
     }
 
     pub fn draw_slider(&mut self, canvas: &mut Canvas, area: Rect, value: f32, action: Action) {
         let theme = self.theme;
         let track = rect(area.x, area.y + area.height / 2.0 - 2.0, area.width, 4.0);
+        // The knob stays within the track.
+        let at = track.x + KNOB + (track.width - 2.0 * KNOB) * value;
         let around = area
             .inset(-8.0)
             .intersect(&rect(0.0, area.y, self.frame.width, area.height));
         let hover = self.hover(canvas, "slider", around);
         canvas.fill(track, 2.0, theme.text.alpha(0.14));
-        let filled = rect(track.x, track.y, track.width * value, track.height);
+        let filled = rect(track.x, track.y, at - track.x, track.height);
         canvas.fill(filled, 2.0, theme.primary);
-        let radius = 8.0 + hover;
-        let (x, y) = (filled.right() - radius, track.y + 2.0 - radius);
+        let radius = KNOB + hover;
+        let (x, y) = (at - radius, track.y + 2.0 - radius);
         let knob = rect(x, y, 2.0 * radius, 2.0 * radius);
         canvas.fill(knob, radius, theme.primary);
         self.on_click(canvas, around, action);
@@ -308,14 +377,10 @@ impl App {
         height: f32,
     ) -> f32 {
         let theme = self.theme;
+        let style = key_style(height);
         let mut x = right;
         for key in keys.iter().rev() {
-            let style = match height {
-                ..24.0 => Style::Caption,
-                ..34.0 => Style::Label,
-                _ => Style::Heading,
-            };
-            let width = (canvas.layout(key, style, 100.0, 1).width + height * 0.5).max(height);
+            let width = key_width(canvas, key, height);
             x -= width;
             let area = rect(x, middle - height / 2.0, width, height);
             let radius = height * 0.22;
@@ -329,10 +394,13 @@ impl App {
                 canvas.fill(edge, radius + 0.8, theme.text.alpha(0.17));
             }
             canvas.fill(area, radius, theme.raised);
+            if theme.dark {
+                canvas.stroke(area, radius, theme.rim, 1.0);
+            }
             canvas.text(key, style, area, Align::Center, theme.secondary);
-            x -= height * 0.18;
+            x -= height * KEY_GAP;
         }
-        x + height * 0.18
+        x + height * KEY_GAP
     }
 
     /// Thin scrollbar at the right edge that grows when the mouse comes close.
@@ -357,11 +425,7 @@ impl App {
             .toggle(("scrollbar", self.view as u8), near, FAST);
         let width = 2.5 + 1.5 * grow;
         let thumb = rect(track.right() - width, y, width, length);
-        canvas.fill(
-            thumb,
-            width / 2.0,
-            self.theme.text.alpha(0.16 + 0.24 * grow),
-        );
+        canvas.fill(thumb, width / 2.0, self.theme.text.alpha(0.24 + 0.2 * grow));
         self.on_click(canvas, track, Action::Nothing);
         self.on_click(
             canvas,
@@ -371,13 +435,16 @@ impl App {
     }
 
     /// Shows `text` as a tip once the mouse has rested on `area`.
-    pub fn explain(&mut self, canvas: &Canvas, area: Rect, text: &'static str) {
-        if !text.is_empty() && self.is_over(canvas, area) {
-            let (x, y) = canvas.offset();
-            self.tip = Some(Tip {
-                area: area.offset(x, y),
-                text,
-            });
+    pub fn explain(&mut self, canvas: &Canvas, area: Rect, text: impl Into<Cow<'static, str>>) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        let (x, y) = canvas.offset();
+        let place = area.offset(x, y);
+        self.explained.push(place.intersect(&self.clip));
+        if self.is_over(canvas, area) {
+            self.tip = Some(Tip { area: place, text });
         }
     }
 
@@ -387,7 +454,11 @@ impl App {
             return;
         };
         let appear = self.motion.approach("tip", 0.0, 1.0, FAST);
-        let width = canvas.layout(tip.text, Style::Caption, 200.0, 1).width + 18.0;
+        // The key that does the same follows behind a tab.
+        let (text, key) = tip.text.split_once('\t').unwrap_or((&tip.text, ""));
+        let mut length = |text| canvas.layout(text, Style::Caption, 200.0, 1).width;
+        let (before, behind) = (length(text), length(key));
+        let width = before + behind + if key.is_empty() { 18.0 } else { 27.0 };
         let x = (tip.area.x + (tip.area.width - width) / 2.0)
             .clamp(8.0, self.frame.width - width - 8.0);
         let below = tip.area.bottom() + 6.0;
@@ -399,8 +470,64 @@ impl App {
         let area = rect(x, y, width, 26.0);
         let opacity = canvas.opacity;
         canvas.opacity *= appear;
-        canvas.fill(area, 7.0, theme.ink);
-        canvas.text(tip.text, Style::Caption, area, Align::Center, theme.on_ink);
+        canvas.shadow(area.offset(0.0, 2.0), 6.0, 8.0, theme.shade * 0.6);
+        canvas.fill(area, 6.0, theme.tip);
+        canvas.stroke(area, 6.0, theme.ink_rim, 1.0);
+        let line = rect(area.x + 9.0, area.y, area.width - 18.0, area.height);
+        canvas.text(text, Style::Caption, line, Align::Start, theme.on_ink);
+        canvas.text(
+            key,
+            Style::Caption,
+            line,
+            Align::End,
+            theme.on_ink.alpha(0.78),
+        );
         canvas.opacity = opacity;
     }
+}
+
+/// Space between keys compared to their height.
+const KEY_GAP: f32 = 0.24;
+
+fn key_style(height: f32) -> Style {
+    match height {
+        ..24.0 => Style::Caption,
+        _ => Style::Label,
+    }
+}
+
+fn key_width(canvas: &mut Canvas, key: &str, height: f32) -> f32 {
+    let text = canvas.layout(key, key_style(height), 100.0, 1);
+    // Single letters and arrows are equally wide.
+    let least = if height < 24.0 { height * 1.2 } else { height };
+    (text.width + height * 0.5).max(least)
+}
+
+/// A small dot between two facts in a line, with its left side at `x`.
+pub fn draw_dot(canvas: &Canvas, x: f32, middle: f32, color: Color) {
+    canvas.fill(rect(x, middle - 1.0, 2.0, 2.0), 1.0, color);
+}
+
+/// The text of a button and, less strong, the key that does the same.
+fn draw_button_label(canvas: &mut Canvas, label: &str, style: Style, area: Rect, color: Color) {
+    if let Some((label, key)) = label.split_once('\t') {
+        const SPACE: f32 = 7.0;
+        let width = canvas.layout(label, style, area.width, 1).width;
+        let whole = width + SPACE + canvas.layout(key, Style::Caption, area.width, 1).width;
+        let line = area.offset((area.width - whole) / 2.0, 0.0);
+        let line = rect(canvas.snap(line).x, line.y, line.width, line.height);
+        canvas.text(label, style, line, Align::Start, color);
+        let line = line.offset(width + SPACE, 0.0);
+        canvas.text(key, Style::Caption, line, Align::Start, color.fade(0.9));
+    } else {
+        canvas.text(label, style, area, Align::Center, color);
+    }
+}
+
+/// Width of keys that [`App::draw_keys`] draws side by side.
+pub fn keys_width(canvas: &mut Canvas, keys: &[&str], height: f32) -> f32 {
+    let keys = keys
+        .iter()
+        .map(|key| key_width(canvas, key, height) + height * KEY_GAP);
+    keys.sum::<f32>() - height * KEY_GAP
 }

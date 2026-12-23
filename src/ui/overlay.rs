@@ -3,21 +3,21 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use super::app::{Action, App, Focus, View};
-use super::canvas::{Align, Canvas, Color, Rect, Style, rect};
+use super::canvas::{Align, Canvas, Rect, Style, rect};
 use super::field::Field;
 use super::icons::Icon;
 use super::motion::{FAST, GENTLE, SMOOTH};
 use super::options::{Choice, shortcut_keys};
-use super::widgets::Button;
+use super::widgets::{BUTTON, Button, MARGIN, ROUND, keys_width};
 
-const ITEM: f32 = 34.0;
+const ITEM: f32 = 32.0;
 const TITLE: f32 = 27.0;
-const SEPARATOR: f32 = 11.0;
-const MENU_PADDING: f32 = 6.0;
-const MENU_ROUND: f32 = 12.0;
+const SEPARATOR: f32 = 9.0;
+const MENU_PADDING: f32 = 5.0;
+const MENU_ROUND: f32 = 8.0;
 /// Space between a menu and what it belongs to, and between it and the edges of the panel.
 const MENU_GAP: f32 = 6.0;
-const MENU_MARGIN: f32 = 10.0;
+const MENU_MARGIN: f32 = MARGIN;
 
 #[derive(Clone)]
 pub struct MenuItem {
@@ -173,19 +173,22 @@ pub struct Dialog {
     confirm: &'static str,
     /// Something is lost for good.
     danger: bool,
+    /// Enter alone does not confirm it, because it is pressed out of habit.
+    needs_control: bool,
     pub field: Option<Field>,
 }
 
 impl Dialog {
-    pub fn with_field(kind: DialogKind, title: &str, text: &str) -> Self {
+    pub fn with_field(kind: DialogKind, title: &str, text: &str, confirm: &'static str) -> Self {
         let mut field = Field::with_text(text);
         field.key(super::field::Key::SelectAll, false, false);
         Self {
             kind,
             title: title.to_owned(),
             message: String::new(),
-            confirm: "确定",
+            confirm,
             danger: false,
+            needs_control: false,
             field: Some(field),
         }
     }
@@ -197,7 +200,16 @@ impl Dialog {
             message: message.to_owned(),
             confirm,
             danger: false,
+            needs_control: false,
             field: None,
+        }
+    }
+
+    /// Something that cannot be undone.
+    pub fn irrevocable(self) -> Self {
+        Self {
+            needs_control: true,
+            ..self.danger()
         }
     }
 
@@ -221,28 +233,37 @@ impl App {
             return;
         };
         let layout = canvas.layout(&text, Style::Label, self.frame.width - 96.0, 3);
-        let button = if undo { 66.0 } else { 0.0 };
+        let button = if undo { 108.0 } else { 0.0 };
         let width = layout.width + 32.0 + button;
         let height = layout.height + 20.0;
         let area = rect(
             (self.frame.width - width) / 2.0,
-            self.frame.height - 18.0 - height + 24.0 * (1.0 - shown),
+            self.frame.height - MARGIN - height + 24.0 * (1.0 - shown),
             width,
             height,
         );
-        let radius = 10.0;
+        let radius = ROUND;
         let opacity = canvas.opacity;
         canvas.opacity *= shown;
         canvas.shadow(area.offset(0.0, 4.0), radius, 14.0, theme.shade);
         canvas.fill(area, radius, theme.ink);
+        canvas.stroke(area, radius, theme.ink_rim, 1.0);
         canvas.draw_layout(&layout, area.x + 16.0, area.y + 10.0, theme.on_ink);
         self.on_click(canvas, area, Action::Nothing);
         if undo && self.toast.is_some() {
-            let undo = rect(area.right() - 66.0, area.y + 5.0, 60.0, height - 10.0);
+            let undo = rect(area.right() - 108.0, area.y + 5.0, 102.0, height - 10.0);
             let hover = self.hover(canvas, "undo", undo);
-            canvas.fill(undo, 7.0, theme.on_ink.alpha(0.12 * hover));
-            let blue = Color::hex(0xa9cbf3);
-            canvas.text("撤销", Style::LabelMedium, undo, Align::Center, blue);
+            canvas.fill(undo, 6.0, theme.on_ink.alpha(0.12 * hover));
+            let line = rect(undo.x + 12.0, undo.y, undo.width - 24.0, undo.height);
+            canvas.text(
+                "撤销",
+                Style::LabelMedium,
+                line,
+                Align::Start,
+                theme.ink_accent,
+            );
+            let color = theme.on_ink.alpha(0.78);
+            canvas.text("Ctrl+Z", Style::Caption, line, Align::End, color);
             self.on_click(canvas, undo, Action::Undo);
         }
         canvas.opacity = opacity;
@@ -313,7 +334,7 @@ impl App {
             let hint = canvas.layout(&item.hint, Style::Caption, 1000.0, 1).width;
             width = width.max(label + if hint > 0.0 { hint + 28.0 } else { 0.0 });
         }
-        let around = 2.0 * (MENU_PADDING + 11.0) + if has_icons { 27.0 } else { 0.0 };
+        let around = 2.0 * (MENU_PADDING + 10.0) + if has_icons { 26.0 } else { 0.0 };
         let width = (width + around).ceil().clamp(156.0, 252.0);
         let height = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
         let page = self.frame.full().inset(MENU_MARGIN);
@@ -341,9 +362,9 @@ impl App {
             middle(menu.anchor.y, menu.anchor.height).clamp(area.y, area.bottom()),
         );
         canvas.zoom(0.9 + 0.1 * shown, origin, |canvas| {
-            canvas.shadow(area.offset(0.0, 6.0), MENU_ROUND, 24.0, theme.shade * 1.15);
+            canvas.shadow(area.offset(0.0, 8.0), MENU_ROUND, 24.0, theme.shade * 1.15);
             canvas.fill(area, MENU_ROUND, theme.surface);
-            canvas.stroke(area, MENU_ROUND, theme.outline, 1.0);
+            canvas.stroke(area, MENU_ROUND, theme.rim, 1.0);
             canvas.clip(area.inset(1.0), |canvas| {
                 self.draw_menu_items(canvas, menu, area, has_icons, shown);
             });
@@ -392,7 +413,7 @@ impl App {
             } else {
                 theme.tinted
             };
-            canvas.fill(highlight, 8.0, color.fade(light));
+            canvas.fill(highlight, 6.0, color.fade(light));
         }
 
         let opacity = canvas.opacity;
@@ -402,11 +423,11 @@ impl App {
             canvas.opacity = opacity * ((shown - delay) / (1.0 - delay)).clamp(0.0, 1.0);
             let Some(action) = &item.action else {
                 if item.label.is_empty() {
-                    let line = rect(row.x + 11.0, row.y + 5.0, row.width - 22.0, 1.0);
+                    let line = rect(row.x + 10.0, row.y + 4.0, row.width - 20.0, 1.0);
                     canvas.fill(line, 0.0, theme.divider);
                 } else {
-                    let text = rect(row.x + 11.0, row.y + 5.0, row.width - 22.0, 20.0);
-                    let color = theme.tertiary;
+                    let text = rect(row.x + 10.0, row.y + 4.0, row.width - 20.0, 20.0);
+                    let color = theme.secondary;
                     canvas.text(&item.label, Style::Caption, text, Align::Start, color);
                 }
                 continue;
@@ -416,7 +437,7 @@ impl App {
                 (_, true) => (theme.accent, theme.accent),
                 _ => (theme.text, theme.icon),
             };
-            let mut label = rect(row.x + 11.0, row.y, row.width - 22.0, row.height);
+            let mut label = rect(row.x + 10.0, row.y, row.width - 20.0, row.height);
             let column = rect(label.x, row.y + (row.height - 16.0) / 2.0, 16.0, 16.0);
             if let Some(on) = item.switch {
                 let on = self
@@ -427,10 +448,10 @@ impl App {
                 canvas.icon(icon, 16.0, column, icon_color);
             }
             if has_icons {
-                (label.x, label.width) = (label.x + 27.0, label.width - 27.0);
+                (label.x, label.width) = (label.x + 26.0, label.width - 26.0);
             }
             if !item.hint.is_empty() {
-                let color = theme.tertiary;
+                let color = theme.secondary;
                 let hint = canvas.text(&item.hint, Style::Caption, label, Align::End, color);
                 label.width -= hint + 10.0;
             }
@@ -491,26 +512,34 @@ impl App {
         }
     }
 
+    /// Whether the dialog has to be confirmed with Ctrl+Enter.
+    pub fn needs_control(&self) -> bool {
+        self.dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.needs_control)
+    }
+
     pub fn draw_dialog(&mut self, canvas: &mut Canvas) {
         let theme = self.theme;
         let Some(dialog) = &self.dialog else { return };
         let (title, message, confirm) =
             (dialog.title.clone(), dialog.message.clone(), dialog.confirm);
         let (has_field, danger) = (dialog.field.is_some(), dialog.danger);
+        let needs_control = dialog.needs_control;
 
         let open = self.motion.approach(("dialog", &title), 0.0, 1.0, FAST);
         let page = self.frame.full();
-        let veil = Color::hex(0x0e1217).alpha(if theme.dark { 0.5 } else { 0.24 });
-        canvas.fill(page, 0.0, veil.fade(open));
+        canvas.fill(page, 0.0, theme.veil.fade(open));
         self.on_click(canvas, page, Action::Nothing);
 
-        const PADDING: f32 = 22.0;
-        let width = 312.0;
+        const PADDING: f32 = 20.0;
+        const ROUNDING: f32 = 12.0;
+        let width = 308.0;
         let inner = width - 2.0 * PADDING;
         let heading = canvas.layout(&title, Style::Heading, inner, 3);
         let text = canvas.layout(&message, Style::Label, inner, 8);
-        let body = if has_field { 40.0 } else { text.height };
-        let height = PADDING + heading.height + 10.0 + body + 22.0 + 38.0 + PADDING - 2.0;
+        let body = if has_field { 38.0 } else { text.height };
+        let height = PADDING + heading.height + 8.0 + body + 20.0 + BUTTON + PADDING;
         let area = rect(
             (self.frame.width - width) / 2.0,
             (self.frame.height - height) / 2.0 - 14.0,
@@ -522,28 +551,30 @@ impl App {
         canvas.opacity *= open;
         let center = (self.frame.width / 2.0, area.y + height / 2.0);
         canvas.zoom(0.96 + 0.04 * open, center, |canvas| {
-            canvas.shadow(area.offset(0.0, 8.0), 14.0, 28.0, theme.shade * 1.3);
-            canvas.fill(area, 14.0, theme.surface);
-            canvas.stroke(area, 14.0, theme.outline, 1.0);
+            canvas.shadow(area.offset(0.0, 12.0), ROUNDING, 32.0, theme.shade * 1.5);
+            canvas.fill(area, ROUNDING, theme.surface);
+            canvas.stroke(area, ROUNDING, theme.rim, 1.0);
             let x = area.x + PADDING;
             canvas.draw_layout(&heading, x, area.y + PADDING - 2.0, theme.text);
-            let y = area.y + PADDING + heading.height + 10.0;
+            let y = area.y + PADDING + heading.height + 8.0;
             if has_field {
-                let field = rect(x, y, inner, 40.0);
+                let field = rect(x, y, inner, 38.0);
                 self.draw_field(canvas, Focus::Dialog, field, "名称", (12.0, 12.0));
             } else {
                 canvas.draw_layout(&text, x, y, theme.secondary);
             }
-            let half = (inner - 10.0) / 2.0;
-            let button = rect(x, area.bottom() - PADDING - 36.0, half, 38.0);
+            let half = (inner - 8.0) / 2.0;
+            let button = rect(x, area.bottom() - PADDING - BUTTON, half, BUTTON);
             let kind = if danger {
                 Button::Danger
             } else {
                 Button::Primary
             };
-            self.draw_button(canvas, button, confirm, kind, Action::Confirm);
-            let cancel = button.offset(half + 10.0, 0.0);
-            self.draw_button(canvas, cancel, "取消", Button::Plain, Action::Cancel);
+            let keys = if needs_control { "Ctrl+Enter" } else { "Enter" };
+            let confirm = format!("{confirm}\t{keys}");
+            self.draw_button(canvas, button, &confirm, kind, Action::Confirm);
+            let cancel = button.offset(half + 8.0, 0.0);
+            self.draw_button(canvas, cancel, "取消\tEsc", Button::Plain, Action::Cancel);
         });
         canvas.opacity = opacity;
     }
@@ -559,12 +590,13 @@ impl App {
             16.0 * (1.0 - appear)
         };
 
-        const LEFT: f32 = 28.0;
+        const LEFT: f32 = MARGIN + 14.0;
         let space = self.frame.width - 2.0 * LEFT;
         let shift = line(self, canvas, 0);
         let program = std::env::current_exe().unwrap_or_default();
         if let Some(icon) = self.file_icon(canvas, &program) {
-            canvas.bitmap(&icon, rect(LEFT, 56.0 + shift, 52.0, 52.0), 0.0);
+            // The icon has a transparent edge.
+            canvas.bitmap(&icon, rect(LEFT - 2.0, 56.0 + shift, 52.0, 52.0), 0.0);
         }
 
         let shift = line(self, canvas, 1);
@@ -591,36 +623,40 @@ impl App {
             (
                 true,
                 &["Win", "V"][..],
-                "代替系统自带的剪贴板。会重启一次资源管理器：\n\
-                 任务栏闪一下，打开的文件夹窗口会关闭。",
+                "代替系统自带的剪贴板。\n\
+                 会重启一次资源管理器，打开的文件夹窗口会关闭。",
                 110.0,
             ),
             (false, &own, "不改动系统设置，立即可用。", 92.0),
         ] {
-            let card = rect(LEFT, y, space, height);
+            let card = rect(MARGIN, y, self.frame.width - 2.0 * MARGIN, height);
             y += height + 10.0;
             let hover = if self.busy {
                 0.0
             } else {
                 self.hover(canvas, ("welcome", take), card)
             };
-            canvas.fill(card, 12.0, theme.sheet);
-            canvas.fill(card, 12.0, theme.tinted.fade(hover));
-            canvas.stroke(card, 12.0, theme.outline.mix(theme.icon, hover), 1.0);
-            let inner = rect(card.x + 18.0, card.y, card.width - 36.0, card.height);
+            let fill = theme.sheet.mix(theme.sheet_hover, hover);
+            let line = theme.outline.fade(1.5).mix(theme.primary, hover);
+            canvas.fill(card, ROUND, fill);
+            canvas.stroke(card, ROUND, line, 1.0);
+            let inner = rect(LEFT, card.y, space, card.height);
             let middle = card.y + 34.0;
-            // Drawn once outside of the panel to find out how wide the keys are.
-            let width = 2.0 * self.frame.width
-                - self.draw_keys(canvas, keys, 2.0 * self.frame.width, middle, 32.0);
+            let width = keys_width(canvas, keys, 32.0);
             self.draw_keys(canvas, keys, inner.x + width, middle, 32.0);
+            let arrow = rect(card.right() - 34.0, middle - 9.0, 18.0, 18.0);
+            let color = theme.icon.mix(theme.accent, hover);
+            canvas.icon(Icon::Next, 18.0, arrow, color);
             if take {
-                let mark = rect(inner.x, middle - 10.0, inner.width, 20.0);
-                canvas.text("推荐", Style::Label, mark, Align::End, theme.accent);
+                let mark = rect(inner.x + width + 10.0, middle - 10.0, 40.0, 20.0);
+                canvas.fill(mark, 10.0, theme.tinted);
+                canvas.text("推荐", Style::Caption, mark, Align::Center, theme.accent);
             }
             for (index, text) in text.lines().enumerate() {
-                let y = card.y + 59.0 + 18.0 * index as f32;
+                let y = card.y + 58.0 + 20.0 * index as f32;
                 let row = rect(inner.x, y, inner.width, 18.0);
-                canvas.text(text, Style::Caption, row, Align::Start, theme.secondary);
+                // What it costs is as important as what it does.
+                canvas.text(text, Style::Label, row, Align::Start, theme.text);
             }
             if !self.busy {
                 self.on_click(canvas, card, Action::Option(Choice::Welcome(take)));
@@ -634,7 +670,7 @@ impl App {
             ("选好之后，随时可以在设置里更改。", theme.tertiary)
         };
         let row = rect(LEFT, 474.0 + shift, space, 18.0);
-        canvas.text(text, Style::Caption, row, Align::Start, color);
+        canvas.text(text, Style::Label, row, Align::Start, color);
         canvas.opacity = full_opacity;
     }
 
@@ -661,6 +697,14 @@ mod tests {
             "{area:?} covers {anchor:?}"
         );
         area
+    }
+
+    #[test]
+    fn only_what_cannot_be_undone_needs_more_than_enter() {
+        let dialog = || Dialog::confirm(DialogKind::ClearHistory, "", "", "清空");
+        assert!(!dialog().needs_control);
+        assert!(!dialog().danger().needs_control);
+        assert!(dialog().irrevocable().needs_control && dialog().irrevocable().danger);
     }
 
     #[test]

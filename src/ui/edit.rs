@@ -14,31 +14,42 @@ use super::field::{Edit, Field};
 use super::frame::Growth;
 use super::html::MAX_LENGTH;
 use super::icons::Icon;
+use super::list::RADIUS;
 use super::loader::{Original, Request};
 use super::look::{is_code, is_picture};
 use super::motion::{FAST, SMOOTH};
 use super::overlay::{Dialog, DialogKind};
-use super::preview::Preview;
+use super::preview::{AROUND, Preview, picture_radius};
 use super::sketch::{Area, Point, Sketch, Step, arrow, frame};
-use super::widgets::Button;
+use super::widgets::{BUTTON, Button, CARET, MARGIN};
 use super::{Event, KeyPress};
 use crate::clipboard::Content;
 use crate::image::{self, Pixels};
 use crate::store::{Entry, Format, Kind, NewEntry};
 use crate::win::{Result, now_ms};
 
-const RADIUS: f32 = 12.0;
-const PADDING: f32 = 18.0;
-/// Space around a picture.
-const AROUND: f32 = 14.0;
+const PADDING: f32 = 14.0;
 /// How thick lines are drawn and how large the blocks of a mosaic are, as seen on the panel.
 const LINE: f32 = 3.5;
 const BLOCK: f32 = 9.0;
 /// How close to an edge of the crop the mouse has to be to drag it.
 const REACH: f32 = 11.0;
-const INKS: [u32; 5] = [0xe5484d, 0xf5b52e, 0x2f7fe6, 0x1d232b, 0xffffff];
+const INKS: [u32; 6] = [0xe5484d, 0xf5b52e, 0x35a566, 0x2f7fe6, 0x1d232b, 0xffffff];
 /// Small pictures are enlarged up to this factor.
 const LARGEST: f32 = 4.0;
+/// Room for one color.
+const INK: f32 = 28.0;
+/// Height of a bar that contains only the colors.
+const INK_BAR: f32 = 35.0;
+/// Size of the tools, and the space for a line between them and other things.
+const CELL: f32 = 36.0;
+const DIVIDE: f32 = 17.0;
+/// Distance of the tools. The colors below them have the same, so that they form columns.
+const PITCH: f32 = 38.0;
+const TOOLS: f32 = 6.0 * PITCH;
+/// Width of the button to save.
+const SAVE: f32 = 110.0;
+const TOOLBAR: f32 = TOOLS + DIVIDE + INKS.len() as f32 * INK + 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
@@ -246,9 +257,9 @@ impl TextBody {
 
     fn style(&self) -> Style {
         if self.is_code {
-            Style::Code
+            Style::ReadingCode
         } else {
-            Style::Body
+            Style::Reading
         }
     }
 
@@ -299,6 +310,11 @@ impl PictureBody {
         };
         body.reset_crop();
         body
+    }
+
+    /// Whether the tool draws in a color.
+    fn draws(&self) -> bool {
+        matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Frame)
     }
 
     fn whole(&self) -> [f32; 4] {
@@ -922,7 +938,10 @@ impl App {
         editor.scroll = editor.scroll.clamp(0.0, limit);
         let clip = self.clip;
         self.clip = clip.intersect(&sheet);
-        canvas.fill(sheet, RADIUS, theme.sheet);
+        if editor.is_text() {
+            canvas.fill(sheet, RADIUS, theme.sheet);
+            canvas.stroke(sheet, RADIUS, theme.edge, 1.0);
+        }
         let scroll = match &mut editor.body {
             Body::Text(body) => {
                 self.draw_text(canvas, body, &mut editor.scroll, &mut editor.height)
@@ -933,16 +952,8 @@ impl App {
                 scroll
             }
         };
-        canvas.stroke(sheet, RADIUS, theme.outline.fade(0.7), 1.0);
-        let track = rect(
-            sheet.x,
-            sheet.y + 8.0,
-            sheet.width - 1.0,
-            sheet.height - 14.0,
-        );
-        let ratio = track.height / sheet.height;
-        self.draw_scrollbar(canvas, track, scroll * ratio, editor.height * ratio);
         self.clip = clip;
+        self.draw_sheet_scrollbar(canvas, scroll, editor.height);
         self.draw_editor_header(canvas, &editor);
         self.draw_editor_footer(canvas, &editor);
         self.editor = Some(editor);
@@ -965,7 +976,7 @@ impl App {
             if body.is_code {
                 canvas.code_document(&text, width)
             } else {
-                canvas.document(&text, Style::Body, width)
+                canvas.document(&text, Style::Reading, width)
             }
         });
         layout.fit(width);
@@ -980,7 +991,7 @@ impl App {
                 .max(0.0);
         }
         let scroll = self.motion.follow("editor", *target, SMOOTH);
-        let (x, y) = (sheet.x + PADDING, sheet.y + PADDING - 2.0 - scroll);
+        let (x, y) = (sheet.x + PADDING, sheet.y + PADDING - scroll);
         let (offset_x, offset_y) = canvas.offset();
         self.on_click(canvas, sheet, Action::Edit(Focus::Content));
         self.text_layouts
@@ -993,7 +1004,7 @@ impl App {
                 for area in layout.areas(from, to) {
                     // Selected line breaks are visible as well.
                     let area = rect(x + area.x, y + area.y, area.width.max(5.0), area.height);
-                    canvas.fill(area, 2.0, theme.icon.alpha(0.3));
+                    canvas.fill(area, 2.0, theme.primary.alpha(0.3));
                 }
             }
             canvas.draw_layout(layout, x, y, theme.text);
@@ -1005,8 +1016,12 @@ impl App {
                 }
             }
             if focused && caret_visible {
-                let caret = rect(x + caret_x - 0.5, y + caret_y + 1.5, 2.0, line - 3.0);
-                canvas.fill(caret, 1.0, theme.accent);
+                let height = (line - 5.0).min(18.0);
+                let top = y + caret_y + (line - height) / 2.0;
+                // Before the first character there is room for some distance.
+                let left = if caret_x == 0.0 { 3.0 } else { -0.5 };
+                let caret = canvas.snap(rect(x + caret_x - left, top, CARET, height));
+                canvas.fill(caret, 0.5, theme.accent);
             }
         });
         if focused {
@@ -1023,9 +1038,13 @@ impl App {
     /// Returns the height of the content.
     fn draw_sketch(&mut self, canvas: &mut Canvas, body: &mut PictureBody, scroll: f32) -> f32 {
         let theme = self.theme;
-        let sheet = self.frame.sheet();
-        let size = self.picture_size(body.sketch.size(), LARGEST);
-        let height = size[1] + 2.0 * AROUND;
+        let stage = self.stage();
+        canvas.fill(stage, RADIUS, theme.sheet);
+        canvas.stroke(stage, RADIUS, theme.edge, 1.0);
+        let sheet = stage.inset(AROUND);
+        let size = self.picture_size(body.sketch.size(), LARGEST, sheet);
+        // Scrolling counts on all of the sheet.
+        let height = size[1] + self.frame.sheet().height - sheet.height;
         let pixels = size.map(|length| (length * self.scale).round().max(1.0) as u32);
         let fits = body.bitmap.as_ref().is_some_and(|bitmap| {
             let size = unsafe { bitmap.GetPixelSize() };
@@ -1038,9 +1057,13 @@ impl App {
                 .ok();
         }
         let snap = |value: f32| (value * self.scale).round() / self.scale;
+        // It is where the preview has it, unless the colors would cover it there.
+        let whole = self.frame.sheet();
+        let y = whole.y + (whole.height - size[1]) / 2.0;
+        let y = y.min(sheet.bottom() - size[1]).max(sheet.y);
         let area = rect(
             snap(sheet.x + (sheet.width - size[0]) / 2.0),
-            snap(sheet.y + ((sheet.height - size[1]) / 2.0).max(AROUND) - scroll),
+            snap(y - scroll),
             size[0],
             size[1],
         );
@@ -1051,15 +1074,17 @@ impl App {
             canvas.icon(Icon::Image, 40.0, sheet, theme.icon);
             return height;
         };
-        let visible = rect(sheet.x, sheet.y + 6.0, sheet.width, sheet.height - 12.0);
         let factor = body.factor();
-        canvas.clip(visible, |canvas| {
-            canvas.bitmap(bitmap, area, 0.0);
+        // The edge of the crop lies around the picture.
+        canvas.clip(sheet.inset(-1.0), |canvas| {
             if body.tool == Tool::Crop {
+                canvas.bitmap(bitmap, area, 0.0);
                 draw_crop(canvas, area, body.crop.map(|value| value * factor));
                 return;
             }
-            canvas.stroke(area.inset(-1.0), 0.0, theme.outline, 1.0);
+            let radius = picture_radius(size);
+            canvas.bitmap(bitmap, area, radius);
+            canvas.stroke(area, radius, theme.outline, 1.0);
             let Some(Gesture::Draw(points)) = &body.gesture else {
                 return;
             };
@@ -1092,24 +1117,29 @@ impl App {
     fn draw_editor_header(&mut self, canvas: &mut Canvas, editor: &Editor) {
         let theme = self.theme;
         let header = self.frame.header();
-        let back = rect(header.x - 6.0, header.y, 40.0, 40.0);
-        self.draw_header_button(canvas, back, Icon::Back, "返回", Action::Back);
-        let redo = rect(header.right() - 34.0, header.y + 4.0, 32.0, 32.0);
+        let back = self.frame.back();
+        self.draw_header_button(canvas, back, Icon::Back, "返回\tEsc", Action::Back);
+        let redo = rect(header.right() - 38.0, header.y + 3.0, 32.0, 32.0);
         let undo = redo.offset(-34.0, 0.0);
         for (area, icon, tip, back) in [
-            (undo, Icon::Undo, "撤销", true),
-            (redo, Icon::Redo, "重做", false),
+            (undo, Icon::Undo, "撤销\tCtrl+Z", true),
+            (redo, Icon::Redo, "重做\tCtrl+Y", false),
         ] {
             if editor.can_travel(back) {
                 let command = if back { Command::Undo } else { Command::Redo };
                 self.draw_icon_button(canvas, "editor", area, icon, tip, Action::Editor(command));
             } else {
-                canvas.icon(icon, 16.0, area, theme.icon.fade(0.4));
+                canvas.icon(
+                    icon,
+                    16.0,
+                    area,
+                    theme.icon.fade(if theme.dark { 0.45 } else { 0.65 }),
+                );
             }
         }
         let mut right = undo.x - 6.0;
         let (title, details) = match &editor.body {
-            Body::Text(body) => {
+            Body::Text(_) => {
                 let is_link = self
                     .entry(editor.entry)
                     .is_some_and(|entry| entry.kind == Kind::Link);
@@ -1118,16 +1148,14 @@ impl App {
                 } else {
                     "修改文本"
                 };
-                (title, format!("{} 个字符", body.field.length()))
+                (title, String::new())
             }
             Body::Picture(body) => {
                 let (width, height) = body
                     .pending_crop()
                     .map_or(body.sketch.size(), |area| (area.width, area.height));
-                if matches!(body.tool, Tool::Pen | Tool::Arrow | Tool::Frame) {
-                    right = self.draw_inks(canvas, body.ink, right);
-                } else if body.pending_crop().is_some() {
-                    let button = rect(right - 58.0, header.y + 5.0, 58.0, 30.0);
+                if body.pending_crop().is_some() {
+                    let button = rect(right - 58.0, header.y + 3.0, 58.0, 32.0);
                     let action = Action::Editor(Command::ApplyCrop);
                     self.draw_button(canvas, button, "裁剪", Button::Primary, action);
                     right = button.x - 6.0;
@@ -1135,67 +1163,132 @@ impl App {
                 ("修改图片", format!("{width}×{height}"))
             }
         };
-        let x = back.right() + 6.0;
+        let x = back.right() + 1.0;
         for (text, style, y, height, color) in [
-            (title, Style::Medium, 1.0, 21.0, theme.text),
+            (title, Style::Name, -1.0, 22.0, theme.text),
             (&details, Style::Caption, 22.0, 16.0, theme.tertiary),
         ] {
             let line = rect(x, header.y + y, right - x, height);
             canvas.text(text, style, line, Align::Start, color);
         }
+        if details.is_empty()
+            && let Some(entry) = self.entry(editor.entry).cloned()
+        {
+            let line = rect(x, header.y + 22.0, right - x, 16.0);
+            self.draw_origin(canvas, &entry, line);
+        }
     }
 
-    /// Colors to draw with. Returns where they start.
-    fn draw_inks(&mut self, canvas: &mut Canvas, chosen: usize, right: f32) -> f32 {
-        const CELL: f32 = 24.0;
+    /// Colors to draw with, `pitch` apart. Not all tools `use` them.
+    fn draw_inks(
+        &mut self,
+        canvas: &mut Canvas,
+        chosen: usize,
+        (left, top): (f32, f32),
+        pitch: f32,
+        used: bool,
+    ) {
         let theme = self.theme;
-        let header = self.frame.header();
-        let left = right - CELL * INKS.len() as f32;
+        let opacity = canvas.opacity;
+        let used_now = self.motion.toggle("inks", used, FAST);
+        canvas.opacity *= 0.3 + 0.7 * used_now;
         for (index, color) in INKS.into_iter().enumerate() {
-            let x = left + CELL * index as f32;
-            let cell = rect(x, header.y + 8.0, CELL, CELL);
-            let hover = self.hover(canvas, ("ink", index), cell);
+            let cell = canvas.snap(rect(left + pitch * index as f32, top, INK, INK));
+            let hover = if used {
+                self.hover(canvas, ("ink", index), cell)
+            } else {
+                0.0
+            };
             let chosen = self
                 .motion
                 .toggle(("ink chosen", index), index == chosen, FAST);
-            let dot = cell.inset(5.5 - hover * (1.0 - chosen));
+            let dot = cell.inset(5.5 + 1.0 * chosen - 0.5 * hover * (1.0 - chosen));
             canvas.fill(dot, dot.width / 2.0, Color::hex(color));
-            canvas.stroke(dot, dot.width / 2.0, theme.outline.fade(1.8), 1.0);
-            let ring = cell.inset(2.0);
-            canvas.stroke(ring, ring.width / 2.0, theme.icon.fade(chosen), 1.8);
-            self.on_click(canvas, cell, Action::Editor(Command::Ink(index)));
+            let line = theme.text.alpha(if theme.dark { 0.42 } else { 0.36 });
+            canvas.stroke(dot, dot.width / 2.0, line, 1.0);
+            let ring = cell.inset(2.5);
+            canvas.stroke(
+                ring,
+                ring.width / 2.0,
+                theme.primary.fade(chosen * used_now),
+                1.8,
+            );
+            if used {
+                self.on_click(canvas, cell, Action::Editor(Command::Ink(index)));
+            }
         }
-        left - 6.0
+        canvas.opacity = opacity;
     }
 
     fn draw_editor_footer(&mut self, canvas: &mut Canvas, editor: &Editor) {
         let theme = self.theme;
+        // In the narrowest panels there is only room for its name beside the tools.
+        let room = match &editor.body {
+            Body::Picture(_) if !self.has_toolbar() => {
+                self.frame.width - 2.0 * MARGIN - TOOLS - 12.0
+            }
+            _ => SAVE,
+        };
+        let width = room.min(SAVE);
         let save = rect(
-            self.frame.width - 14.0 - 80.0,
-            self.frame.height - 50.0,
-            80.0,
-            38.0,
+            self.frame.width - MARGIN - width,
+            self.frame.height - MARGIN - BUTTON,
+            width,
+            BUTTON,
         );
-        let (label, kind) = if editor.saving.is_some() {
-            ("正在保存", Button::Plain)
+        let label = match &editor.saving {
+            Some(_) => "正在保存",
+            None if width < SAVE => "保存",
+            None => "保存\tCtrl+S",
+        };
+        let kind = if editor.saving.is_none() && editor.is_changed() {
+            Button::Primary
         } else {
-            ("保存", Button::Primary)
+            Button::Off
         };
         let action = Action::Editor(Command::Save);
         self.draw_button(canvas, save, label, kind, action);
         match &editor.body {
             Body::Text(body) => {
+                let left = MARGIN + PADDING;
+                let line = rect(left, save.y, save.x - 10.0 - left, save.height);
                 let note = if body.is_rich {
-                    "保存后只保留文字，不保留格式"
+                    "保存后只保留文字，不保留格式".to_owned()
                 } else {
-                    "Ctrl+S 保存，Esc 返回"
+                    format!("{} 个字符", body.field.length())
                 };
-                let line = rect(22.0, save.y, save.x - 32.0, save.height);
-                canvas.text(note, Style::Caption, line, Align::Start, theme.tertiary);
+                canvas.text(&note, Style::Caption, line, Align::Start, theme.tertiary);
             }
             Body::Picture(body) => {
-                const CELL: f32 = 36.0;
-                let mut x = 12.0;
+                let (mut x, mut y) = (MARGIN, save.y);
+                if self.has_toolbar() {
+                    // Everything for drawing is together, close to the picture.
+                    let bar = rect((self.frame.width - TOOLBAR) / 2.0, save.y, TOOLBAR, CELL);
+                    canvas.fill(bar, RADIUS, theme.sheet);
+                    canvas.stroke(bar, RADIUS, theme.edge, 1.0);
+                    let inks = TOOLS + DIVIDE;
+                    let line = rect(bar.x + inks - DIVIDE / 2.0, bar.y + 10.0, 1.0, CELL - 20.0);
+                    canvas.fill(canvas.snap(line), 0.0, theme.outline.fade(1.5));
+                    let place = (bar.x + inks, bar.y + (CELL - INK) / 2.0);
+                    self.draw_inks(canvas, body.ink, place, INK, body.draws());
+                    x = bar.x;
+                } else {
+                    // The colors are below the tools, each one in the column of a tool.
+                    let bar = rect(MARGIN, save.y - INK_BAR, TOOLS, INK_BAR + CELL);
+                    canvas.fill(bar, RADIUS, theme.sheet);
+                    canvas.stroke(bar, RADIUS, theme.edge, 1.0);
+                    y = bar.y;
+                    let line = rect(bar.x + 9.0, bar.y + CELL, bar.width - 18.0, 1.0);
+                    canvas.fill(line, 0.0, theme.divider);
+                    let place = (
+                        bar.x + (PITCH - INK) / 2.0,
+                        bar.y + CELL + (INK_BAR - INK) / 2.0,
+                    );
+                    self.draw_inks(canvas, body.ink, place, PITCH, body.draws());
+                }
+                // The first two change the whole picture, the others draw on it.
+                let line = rect(x + 2.0 * PITCH, y + 10.0, 1.0, CELL - 20.0);
+                canvas.fill(canvas.snap(line), 0.0, theme.outline.fade(1.5));
                 for (icon, tip, command) in [
                     (Icon::Crop, "裁剪", Command::Tool(Tool::Crop)),
                     (Icon::Turn, "旋转", Command::Turn),
@@ -1204,21 +1297,45 @@ impl App {
                     (Icon::Frame, "方框", Command::Tool(Tool::Frame)),
                     (Icon::Mosaic, "马赛克", Command::Tool(Tool::Mosaic)),
                 ] {
-                    let cell = rect(x, save.y + 1.0, CELL, CELL).inset(1.0);
-                    x += CELL;
+                    let cell = rect(x + (PITCH - CELL) / 2.0, y, CELL, CELL).inset(3.5);
+                    x += PITCH;
                     let chosen = command == Command::Tool(body.tool);
                     let chosen = self.motion.toggle(("tool", icon), chosen, FAST);
                     let hover = self.hover(canvas, ("tool", icon), cell);
                     self.explain(canvas, cell, tip);
                     let hover_fill = theme.control_hover.fade(hover * (1.0 - chosen));
-                    canvas.fill(cell, 9.0, hover_fill);
-                    canvas.fill(cell, 9.0, theme.tinted.fade(chosen));
+                    canvas.fill(cell, 6.0, hover_fill);
+                    canvas.fill(cell, 6.0, theme.tinted.fade(chosen));
                     let color = theme.icon.mix(theme.accent, hover.max(chosen));
                     canvas.icon(icon, 18.0, cell, color);
                     self.on_click(canvas, cell, Action::Editor(command));
                 }
             }
         }
+    }
+
+    /// Where the picture is.
+    fn stage(&self) -> Rect {
+        let mut stage = self.frame.sheet();
+        stage.height -= space_for_inks(self.frame.width);
+        stage
+    }
+
+    /// Whether tools and colors fit into one bar in the middle. Otherwise the colors have their
+    /// own one.
+    fn has_toolbar(&self) -> bool {
+        space_for_inks(self.frame.width) == 0.0
+    }
+}
+
+/// How much less high pictures are in a panel of this width, because the colors have their own
+/// bar below them.
+pub fn space_for_inks(width: f32) -> f32 {
+    // The button to save stands beside the bar for everything.
+    if (width - TOOLBAR) / 2.0 >= MARGIN + SAVE + 12.0 {
+        0.0
+    } else {
+        INK_BAR
     }
 }
 

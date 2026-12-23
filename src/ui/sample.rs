@@ -7,9 +7,9 @@ use crate::settings::{Material, Settings};
 
 /// Size of a sample, and where the panel and another window are on it.
 const WIDTH: f32 = 100.0;
-const HEIGHT: f32 = 78.0;
-const PANEL: Rect = rect(10.0, 9.0, 58.0, 60.0);
-const WINDOW: Rect = rect(38.0, 26.0, 53.0, 43.0);
+pub const HEIGHT: f32 = 64.0;
+const PANEL: Rect = rect(8.0, 6.0, 68.0, 52.0);
+const WINDOW: Rect = rect(44.0, 18.0, 48.0, 34.0);
 
 /// A desktop and what can be seen of it through each material.
 pub struct Samples {
@@ -51,7 +51,7 @@ pub fn draw(
         *samples = Samples::new(canvas, theme.dark);
     }
     let Some(samples) = samples else { return };
-    canvas.cover(&samples.desktop, area, 7.0);
+    canvas.cover(&samples.desktop, area, 6.0);
     // Wider cards show more of the desktop around the same panel.
     let factor = area.height / HEIGHT;
     let panel = rect(
@@ -70,16 +70,18 @@ pub fn draw(
     canvas.fill(panel, 5.0, theme.backdrop.alpha(tint));
     canvas.stroke(panel, 5.0, theme.outline.fade(1.4), 1.0);
 
-    let (x, width) = (panel.x + 6.0, panel.width - 12.0);
+    let (x, width) = (panel.x + 5.0, panel.width - 10.0);
+    let slip = theme.sheet;
+    canvas.fill(rect(x, panel.y + 5.0, width, 7.0), 2.0, slip);
     canvas.fill(
-        rect(x, panel.y + 6.0, width, 7.0),
+        rect(x, panel.y + 15.0, width, 13.0),
         2.5,
-        theme.text.alpha(0.1),
+        theme.tinted.fade(1.8),
     );
-    canvas.fill(rect(x, panel.y + 18.0, width, 15.0), 3.0, theme.tinted);
-    for (y, part) in [(22.0, 0.7), (27.0, 0.4), (40.0, 0.8), (45.0, 0.5)] {
+    canvas.fill(rect(x, panel.y + 31.0, width, 13.0), 2.5, slip);
+    for (y, part) in [(18.5, 0.7), (23.0, 0.4), (34.5, 0.8), (39.0, 0.5)] {
         let bar = rect(x + 4.0, panel.y + y, (width - 8.0) * part, 2.0);
-        canvas.fill(bar, 1.0, theme.text.alpha(0.32));
+        canvas.fill(bar, 1.0, theme.text.alpha(0.36));
     }
 }
 
@@ -87,12 +89,12 @@ pub fn draw(
 /// has a weaker one, and acrylic shows whatever is behind the window.
 fn paint_material(material: Material, dark: bool, scale: f32) -> Pixels {
     let (blur, tint, strength) = match (material, dark) {
-        (Material::Mica, false) => (14.0, 0xf3f3f3, 0.72),
-        (Material::Mica, true) => (14.0, 0x202020, 0.76),
-        (Material::MicaAlt, false) => (14.0, 0xdfe3ea, 0.4),
-        (Material::MicaAlt, true) => (14.0, 0x15171b, 0.54),
-        (Material::Acrylic, false) => (3.2, 0xfcfcfc, 0.3),
-        (Material::Acrylic, true) => (3.2, 0x242424, 0.42),
+        (Material::Mica, false) => (14.0, 0xf3f3f3, 0.78),
+        (Material::Mica, true) => (14.0, 0x202020, 0.8),
+        (Material::MicaAlt, false) => (14.0, 0xcfd6e2, 0.36),
+        (Material::MicaAlt, true) => (14.0, 0x121418, 0.5),
+        (Material::Acrylic, false) => (2.4, 0xfcfcfc, 0.2),
+        (Material::Acrylic, true) => (2.4, 0x242424, 0.32),
     };
     let mut picture = Picture::desktop(scale, material == Material::Acrylic);
     picture.blur(blur * scale);
@@ -111,13 +113,12 @@ struct Picture {
 }
 
 impl Picture {
-    /// Hills below an evening sky, on request with a window in front of them.
+    /// A hill below a pale sky, on request with a window in front of it.
     fn desktop(scale: f32, with_window: bool) -> Self {
         let (width, height) = ((WIDTH * scale) as usize, (HEIGHT * scale) as usize);
-        let sky = [Color::hex(0x5f9be8), Color::hex(0xf6b7a8)];
-        let sun = Color::hex(0xffe2a0);
-        let hills = [Color::hex(0x7a78c8), Color::hex(0x3f5fae)];
-        let (page, bar) = (Color::hex(0xfffaf3), Color::hex(0xf08a4b));
+        let sky = [Color::hex(0x8fb0d6), Color::hex(0xd3dbe6)];
+        let hill = Color::hex(0x6785ae);
+        let (page, bar) = (Color::hex(0xfcfbf9), Color::hex(0xd6a48c));
         let mut colors = Vec::with_capacity(width * height);
         for row in 0..height {
             for column in 0..width {
@@ -125,15 +126,12 @@ impl Picture {
                 // How much of the pixel is inside, given the distance to the edge.
                 let inside = |distance: f32| (distance * scale + 0.5).clamp(0.0, 1.0);
                 let mut color = sky[0].mix(sky[1], (y / HEIGHT * 1.3).min(1.0));
-                color = color.mix(sun, inside(9.0 - (x - 82.0).hypot(y - 15.0)));
-                let far = 50.0 + 7.0 * (x / 13.0 + 0.6).sin();
-                color = color.mix(hills[0], inside(y - far));
-                let near = 63.0 + 6.0 * (x / 19.0 + 3.4).sin();
-                color = color.mix(hills[1], inside(y - near));
+                let top = 46.0 + 7.0 * (x / 19.0 + 3.4).sin();
+                color = color.mix(hill, inside(y - top));
                 if with_window {
                     let edge = |area: Rect| rounded_distance(area, 4.0, (x, y));
                     color = color.mix(page, inside(edge(WINDOW)));
-                    let top = inside(edge(WINDOW).min(WINDOW.y + 9.0 - y));
+                    let top = inside(edge(WINDOW).min(WINDOW.y + 8.0 - y));
                     color = color.mix(bar, top);
                 }
                 colors.push(color);

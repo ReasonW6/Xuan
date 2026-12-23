@@ -1,8 +1,9 @@
 //! Colors of the panel, light or dark like Windows or as the user chose.
 //!
-//! Greys with a single soft blue, all of them flat.
+//! Greys with a single soft blue, all of them flat. The blue is only for what is chosen, what the
+//! mouse is on, links and the most important button, so that it always means something.
 
-use super::canvas::Color;
+use super::canvas::{Color, INKS};
 use crate::settings::{Settings, Theme as Choice};
 use crate::win::read_registry_bytes;
 
@@ -16,39 +17,60 @@ pub struct Theme {
     pub tertiary: Color,
     /// The blue for text: links, what is chosen, the caret.
     pub accent: Color,
-    /// The softer blue of icons.
+    /// Icons at rest.
     pub icon: Color,
     /// Buttons and switches in blue, and what is written on them.
     pub primary: Color,
     pub on_primary: Color,
-    /// A pale blue area: the selected entry, tiles.
+    /// A pale blue area: tabs, tiles and what a menu highlights.
     pub tinted: Color,
+    /// Behind words that were searched for.
+    pub found: Color,
+    /// The selected entry and the line around it.
+    pub chosen: Color,
+    pub ring: Color,
     /// Tips and messages.
     pub ink: Color,
     pub on_ink: Color,
+    /// Behind tips. In the dark they have to stand out from the slips.
+    pub tip: Color,
+    /// Something to click on it.
+    pub ink_accent: Color,
+    pub ink_rim: Color,
     /// Below the mouse.
     pub hover: Color,
     /// Fields and buttons, at rest and below the mouse.
     pub control: Color,
     pub control_hover: Color,
-    /// Groups of settings and the page of the preview.
+    /// What lies on the panel: entries, groups of settings, the page of the preview.
     pub sheet: Color,
+    /// The same below the mouse.
+    pub sheet_hover: Color,
+    /// The line around it.
+    pub edge: Color,
     /// Blocks within an entry, such as code.
     pub well: Color,
     /// The chosen one of several choices, and keys.
     pub raised: Color,
+    /// Where text is typed, on a sheet or a dialog.
+    pub field: Color,
+    /// A switch that is off.
+    pub track: Color,
     pub divider: Color,
     /// Faint outline that separates pictures and surfaces from what is behind them.
     pub outline: Color,
-    /// Opaque surface of menus and dialogs.
+    /// Opaque surface of menus and dialogs, and the line around it.
     pub surface: Color,
+    pub rim: Color,
+    /// Covers the page below a dialog.
+    pub veil: Color,
     /// How dark the shadows are.
     pub shade: f32,
     pub danger: Color,
     pub danger_fill: Color,
     pub star: Color,
     /// Colors of `canvas::Ink`, in its order.
-    pub inks: [Color; 5],
+    pub inks: [Color; INKS],
     /// Covers the material as strongly as the settings say.
     pub backdrop: Color,
 }
@@ -63,65 +85,89 @@ impl Theme {
         };
         let white = Color::hex(0xffffff);
         if dark {
-            let text = Color::hex(0xe9edf2);
+            let text = Color::hex(0xe8ebef);
             let blue = Color::hex(0x9cc1ee);
             Self {
                 dark,
                 text,
-                secondary: text.alpha(0.76),
-                tertiary: text.alpha(0.56),
+                secondary: text.alpha(0.84),
+                tertiary: text.alpha(0.7),
                 accent: blue,
-                icon: Color::hex(0x8db4e4),
+                icon: Color::hex(0xb6bec8),
                 primary: blue,
                 on_primary: Color::hex(0x14243a),
                 tinted: blue.alpha(0.18),
-                ink: Color::hex(0x3b434e),
-                on_ink: Color::hex(0xf3f6fa),
-                hover: white.alpha(0.045),
-                control: white.alpha(0.065),
-                control_hover: white.alpha(0.11),
-                sheet: white.alpha(0.05),
-                well: white.alpha(0.055),
-                raised: white.alpha(0.13),
-                divider: white.alpha(0.07),
-                outline: white.alpha(0.09),
-                surface: Color::hex(0x2a2e35),
-                shade: 0.45,
+                found: blue.alpha(0.28),
+                chosen: Color::hex(0x35475c),
+                ring: blue.alpha(0.66),
+                ink: Color::hex(0x3f4650),
+                tip: Color::hex(0x56606e),
+                on_ink: text,
+                ink_accent: blue,
+                ink_rim: white.alpha(0.18),
+                hover: white.alpha(0.06),
+                control: white.alpha(0.12),
+                control_hover: white.alpha(0.18),
+                sheet: white.alpha(0.085),
+                sheet_hover: white.alpha(0.15),
+                edge: white.alpha(0.05),
+                well: white.alpha(0.06),
+                raised: white.alpha(0.14),
+                field: Color::hex(0x101216).alpha(0.22),
+                track: white.alpha(0.36),
+                divider: white.alpha(0.09),
+                outline: white.alpha(0.1),
+                surface: Color::hex(0x3b424c),
+                rim: white.alpha(0.13),
+                veil: Color::hex(0x0b0d10).alpha(0.36),
+                shade: 0.5,
                 danger: Color::hex(0xf0938f),
-                danger_fill: Color::hex(0xc4504e),
+                danger_fill: Color::hex(0xbb4745),
                 star: Color::hex(0xf0c063),
-                inks: [0x9cc1ee, 0x9cc1ee, 0xe0b98c, 0xe0b98c, 0x868e99].map(Color::hex),
+                inks: [0x9cc1ee, 0x9cc1ee, 0xe0b98c, 0xe0b98c, 0xa1a9b3, 0xe8ebef].map(Color::hex),
                 backdrop: Color::hex(0x1b1e22).alpha(settings.tint()),
             }
         } else {
-            let text = Color::hex(0x20262e);
-            let blue = Color::hex(0x3a6cab);
+            let text = Color::hex(0x1d232b);
+            let blue = Color::hex(0x2a5da0);
             Self {
                 dark,
                 text,
-                secondary: text.alpha(0.76),
-                tertiary: text.alpha(0.62),
+                secondary: text.alpha(0.78),
+                tertiary: text.alpha(0.72),
                 accent: blue,
-                icon: Color::hex(0x5b8bc7),
-                primary: Color::hex(0x4a7cbd),
+                icon: Color::hex(0x5f6a77),
+                primary: Color::hex(0x3f72b8),
                 on_primary: white,
-                tinted: Color::hex(0x6fa3e0).alpha(0.2),
+                tinted: Color::hex(0x5b97e0).alpha(0.18),
+                found: Color::hex(0x5b97e0).alpha(0.36),
+                chosen: Color::hex(0xe6f0fc),
+                ring: Color::hex(0x3f72b8).alpha(0.8),
                 ink: Color::hex(0x2f3843),
+                tip: Color::hex(0x2f3843),
                 on_ink: white,
-                hover: text.alpha(0.04),
-                control: text.alpha(0.055),
-                control_hover: text.alpha(0.09),
-                sheet: white.alpha(0.72),
+                ink_accent: Color::hex(0xa9cbf3),
+                ink_rim: white.alpha(0.0),
+                hover: text.alpha(0.05),
+                control: text.alpha(0.085),
+                control_hover: text.alpha(0.14),
+                sheet: white.alpha(0.74),
+                sheet_hover: white,
+                edge: text.alpha(0.0),
                 well: text.alpha(0.045),
                 raised: white,
+                field: Color::hex(0xffffff).alpha(0.8),
+                track: Color::hex(0x2c3a50).alpha(0.5),
                 divider: text.alpha(0.08),
                 outline: text.alpha(0.1),
-                surface: Color::hex(0xfdfefe),
-                shade: 0.16,
+                surface: white,
+                rim: text.alpha(0.08),
+                veil: Color::hex(0x1e2d4a).alpha(0.2),
+                shade: 0.18,
                 danger: Color::hex(0xc03f3d),
-                danger_fill: Color::hex(0xc94c4a),
-                star: Color::hex(0xe8a93a),
-                inks: [0x3a6cab, 0x3a6cab, 0x96612a, 0x96612a, 0x6d7682].map(Color::hex),
+                danger_fill: Color::hex(0xbf4442),
+                star: Color::hex(0xc17c08),
+                inks: [0x2a5da0, 0x2a5da0, 0x96612a, 0x96612a, 0x69727e, 0x1d232b].map(Color::hex),
                 backdrop: Color::hex(0xf6f8fa).alpha(settings.tint()),
             }
         }

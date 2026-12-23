@@ -1,5 +1,6 @@
 //! State of the panel and what happens on input.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
 use super::preview::Preview;
 use super::sample::Samples;
 use super::theme::Theme;
-use super::widgets::Tip;
+use super::widgets::{MARGIN, Tip};
 use super::{Event, KeyPress, TIMER_TIP, apply_material};
 use crate::arguments::Arguments;
 use crate::clipboard::{self, Content};
@@ -69,6 +70,8 @@ pub enum Focus {
 pub enum Action {
     Paste(i64),
     PastePlain(i64),
+    /// Puts a text on the clipboard without pasting it.
+    Copy(String),
     OpenPreview(i64),
     /// Opens the page on which an entry can be changed.
     Change(i64),
@@ -144,6 +147,10 @@ pub struct App {
     pub page: View,
     pub filter: Filter,
     pub search: Field,
+    /// The words in it, in lower case.
+    pub terms: Vec<String>,
+    /// The first of `shown` that was only found because of the program it comes from.
+    pub from_sources: Option<usize>,
     /// Indices into `entries` that match filter and search.
     pub shown: Vec<usize>,
     pub selected: usize,
@@ -202,7 +209,11 @@ pub struct App {
     pub unreadable: HashSet<i64>,
 
     pub mouse: Option<(f32, f32)>,
+    /// Whether the mouse was used more recently than the keys that select entries.
+    pub by_mouse: bool,
     pub hits: Vec<(Rect, Action)>,
+    /// Where a tip explains something. Not all of it can be clicked.
+    pub explained: Vec<Rect>,
     pub pressed: Option<Action>,
     pub drag: Option<Drag>,
     pub focus: Option<Focus>,
@@ -255,6 +266,8 @@ impl App {
             page: view,
             filter: Filter::All,
             search: Field::default(),
+            terms: Vec::new(),
+            from_sources: None,
             shown: Vec::new(),
             selected: 0,
             scroll: 0.0,
@@ -290,7 +303,9 @@ impl App {
             examined: HashSet::new(),
             unreadable: HashSet::new(),
             mouse: None,
+            by_mouse: false,
             hits: Vec::new(),
+            explained: Vec::new(),
             pressed: None,
             drag: None,
             focus: (view == View::List).then_some(Focus::Search),
@@ -360,14 +375,14 @@ impl App {
     }
 
     pub fn update_shown(&mut self) {
-        let terms: Vec<String> = self
+        self.terms = self
             .search
             .text()
             .to_lowercase()
             .split_whitespace()
             .map(str::to_owned)
             .collect();
-        if !terms.is_empty() {
+        if !self.terms.is_empty() {
             self.read_long_texts();
         }
         let matches = |entry: &Entry| {
@@ -383,24 +398,40 @@ impl App {
             if !filtered || self.deleted.contains(&entry.id) {
                 return false;
             }
-            if terms.is_empty() {
+            if self.terms.is_empty() {
                 return true;
             }
             let source = entry.source.and_then(|id| self.sources.get(&id));
             let source = source.map_or_else(String::new, |source| source.name.to_lowercase());
-            let text = match self.full_text.get(&entry.id) {
-                Some(text) => text.clone(),
-                None => entry.preview.to_lowercase(),
-            };
-            terms
+            let text = self.searched_text(entry);
+            self.terms
                 .iter()
                 .all(|term| text.contains(term) || source.contains(term))
         };
         self.shown = (0..self.entries.len())
             .filter(|index| matches(&self.entries[*index]))
             .collect();
+        self.from_sources = None;
+        if !self.terms.is_empty() {
+            // Entries that only come from a program with such a name are at the end.
+            let (mut shown, others): (Vec<_>, Vec<_>) = self.shown.iter().partition(|index| {
+                let text = self.searched_text(&self.entries[**index]);
+                self.terms.iter().all(|term| text.contains(term))
+            });
+            self.from_sources = (!others.is_empty()).then_some(shown.len());
+            shown.extend(others);
+            self.shown = shown;
+        }
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
         self.rows.clear();
+    }
+
+    /// What an entry contains, in lower case.
+    fn searched_text(&self, entry: &Entry) -> Cow<'_, str> {
+        match self.full_text.get(&entry.id) {
+            Some(text) => text.into(),
+            None => entry.preview.to_lowercase().into(),
+        }
     }
 
     fn read_long_texts(&mut self) {
@@ -490,6 +521,7 @@ impl App {
         self.motion.begin();
         self.motion.rigid = std::mem::take(&mut self.resized);
         self.hits.clear();
+        self.explained.clear();
         self.text_areas.clear();
         self.text_layouts.clear();
         self.caret = None;
@@ -608,6 +640,10 @@ impl App {
         match event {
             Event::MouseMove(x, y) => {
                 let before = self.touched();
+                // Windows also reports movements when only the window has changed.
+                let moved = self.mouse != Some((x, y));
+                let was_by_mouse = self.by_mouse;
+                self.by_mouse |= moved;
                 self.mouse = Some((x, y));
                 self.drag_to(x, y);
                 // Most movements change nothing that can be seen.
@@ -615,7 +651,8 @@ impl App {
                     Some(Drag::Window(_)) => self.resized,
                     _ => self.drag.is_some(),
                 };
-                self.dirty = was_dirty || drags || self.touched() != before;
+                let changed = self.touched() != before || self.by_mouse != was_by_mouse;
+                self.dirty = was_dirty || drags || changed;
             }
             Event::MouseLeave => self.mouse = None,
             Event::MouseDown(x, y) => self.mouse_down(x, y),
@@ -728,8 +765,11 @@ impl App {
         let Some(mouse) = self.mouse else {
             return Vec::new();
         };
-        (0..self.hits.len())
-            .filter(|index| self.hits[*index].0.contains(mouse))
+        let hits = self.hits.iter().map(|(area, _)| area);
+        hits.chain(&self.explained)
+            .enumerate()
+            .filter(|(_, area)| area.contains(mouse))
+            .map(|(index, _)| index)
             .collect()
     }
 
@@ -743,6 +783,7 @@ impl App {
 
     fn mouse_down(&mut self, x: f32, y: f32) {
         self.mouse = Some((x, y));
+        self.by_mouse = true;
         self.tip_visible = false;
         let action = self.action_at(x, y);
         if self.options.recording.is_some()
@@ -814,6 +855,7 @@ impl App {
 
     fn right_click(&mut self, x: f32, y: f32) {
         self.mouse = Some((x, y));
+        self.by_mouse = true;
         self.close_menu();
         match self.action_at(x, y) {
             Some(
@@ -948,6 +990,7 @@ impl App {
         if self.dialog.is_some() {
             match key {
                 VK_ESCAPE => return self.perform(Action::Cancel),
+                VK_RETURN if !press.control && self.needs_control() => return,
                 VK_RETURN => return self.perform(Action::Confirm),
                 _ => {}
             }
@@ -1157,6 +1200,7 @@ impl App {
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.shown.len().saturating_sub(1));
         self.reveal_selection = true;
+        self.by_mouse = false;
     }
 
     // ---- actions ----
@@ -1174,6 +1218,16 @@ impl App {
             | Action::Scrollbar => {}
             Action::Paste(id) => self.paste(id, false),
             Action::PastePlain(id) => self.paste(id, true),
+            Action::Copy(text) => {
+                let content = Content {
+                    text: Some(text.clone()),
+                    ..Default::default()
+                };
+                match clipboard::write(self.window, &content) {
+                    Ok(()) => self.notify(format!("已复制 {text}")),
+                    Err(error) => self.notify(format!("无法写入剪贴板：{error}")),
+                }
+            }
             Action::OpenPreview(id) => {
                 if let Some(entry) = self.entry(id).cloned() {
                     let missing = self.files_missing(&entry);
@@ -1196,7 +1250,7 @@ impl App {
             }
             Action::EntryMenu(id) => {
                 let anchor = self.anchor_of(&Action::EntryMenu(id));
-                self.open_entry_menu(id, anchor, Align::End);
+                self.open_entry_menu(id, self.up_to_margin(anchor), Align::End);
             }
             Action::Delete(id) => {
                 self.delete_for_good();
@@ -1227,6 +1281,7 @@ impl App {
                     DialogKind::NewGroup(entry),
                     "新建分组",
                     "",
+                    "新建",
                 ));
             }
             Action::RenameGroup(group) => {
@@ -1235,6 +1290,7 @@ impl App {
                     DialogKind::RenameGroup(group),
                     "重命名分组",
                     &name,
+                    "重命名",
                 ));
             }
             Action::DeleteGroup(group) => {
@@ -1349,15 +1405,33 @@ impl App {
 
     /// The button of an action, for the menu that it opens.
     pub fn anchor_of(&self, action: &Action) -> Rect {
-        let mut hits = self.hits.iter().rev();
-        hits.find(|(_, other)| other == action)
-            .map(|(area, _)| *area)
+        let find = |action: &Action| {
+            let mut hits = self.hits.iter().rev();
+            hits.find(|(_, other)| other == action)
+                .map(|(area, _)| *area)
+        };
+        // The selected entry has no buttons while the mouse is on another one.
+        let place = |id: i64| {
+            let slip = find(&Action::Paste(id))?;
+            Some(rect(slip.right() - 60.5, slip.bottom() - 30.0, 26.0, 28.0))
+        };
+        find(action)
+            .or_else(|| match action {
+                Action::EntryMenu(id) => place(*id),
+                _ => None,
+            })
             .unwrap_or(rect(
                 self.frame.width - 40.0,
                 self.frame.list().y,
                 26.0,
                 0.0,
             ))
+    }
+
+    /// Menus of entries end where the entries do, not at the button in their middle.
+    fn up_to_margin(&self, anchor: Rect) -> Rect {
+        let width = self.frame.width - MARGIN - anchor.x;
+        rect(anchor.x, anchor.y, width, anchor.height)
     }
 
     fn open_entry_menu(&mut self, id: i64, anchor: Rect, align: Align) {
@@ -1371,7 +1445,7 @@ impl App {
             return;
         };
         let anchor = self.anchor_of(&Action::EntryMenu(id));
-        self.open_entry_menu(id, anchor, Align::End);
+        self.open_entry_menu(id, self.up_to_margin(anchor), Align::End);
         self.menu_key(VK_DOWN);
     }
 
@@ -1439,7 +1513,9 @@ impl App {
             let delete = MenuItem::new("删除当前分组…", Action::DeleteGroup(group));
             items.push(delete.icon(Icon::Delete).danger());
         }
-        let anchor = self.anchor_of(&Action::GroupsMenu);
+        // It begins above the entries, so that the edge of the first one is not left beside it.
+        let tab = self.anchor_of(&Action::GroupsMenu);
+        let anchor = rect(tab.x, tab.y, tab.width, tab.height - 6.0);
         self.open_menu(anchor, Align::End, None, items);
     }
 
@@ -1641,6 +1717,12 @@ impl App {
     pub fn apply_appearance(&mut self) {
         self.theme = Theme::new(&self.settings);
         apply_material(self.window, &self.settings, self.theme.dark);
+    }
+
+    /// Whether the menu with all groups is open.
+    pub fn shows_groups(&self) -> bool {
+        let menu = self.menu.as_ref();
+        self.view == View::List && menu.is_some_and(|menu| menu.owner.is_none())
     }
 
     /// 0 to 1 while the mouse moves over something.

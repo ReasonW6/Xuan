@@ -12,6 +12,7 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::core::{BOOL, IUnknown, Interface, PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -137,10 +138,14 @@ impl Color {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Style {
     Body,
-    /// Short texts that have a page for themselves.
+    /// Texts on a page of their own.
+    Reading,
+    /// A short sentence that has such a page for itself.
     Large,
     /// Names of things, a little stronger than [`Body`](Self::Body).
     Medium,
+    /// What a page is about, equally strong in all languages.
+    Name,
     /// Text of controls.
     Label,
     LabelMedium,
@@ -148,26 +153,32 @@ pub enum Style {
     Heading,
     Title,
     Code,
+    /// Code on a page of its own.
+    ReadingCode,
 }
 
-const STYLES: [Style; 9] = [
+const STYLES: [Style; 12] = [
     Style::Body,
+    Style::Reading,
     Style::Large,
     Style::Medium,
+    Style::Name,
     Style::Label,
     Style::LabelMedium,
     Style::Caption,
     Style::Heading,
     Style::Title,
     Style::Code,
+    Style::ReadingCode,
 ];
 
 impl Style {
-    fn size(self) -> f32 {
+    pub fn size(self) -> f32 {
         match self {
             Self::Body | Self::Medium => 14.0,
-            Self::Large => 17.0,
-            Self::Label | Self::LabelMedium => 13.0,
+            Self::Reading | Self::Name => 15.0,
+            Self::Large => 20.0,
+            Self::Label | Self::LabelMedium | Self::ReadingCode => 13.0,
             Self::Caption | Self::Code => 12.0,
             Self::Heading => 16.0,
             Self::Title => 23.0,
@@ -176,8 +187,10 @@ impl Style {
 
     pub fn line_height(self) -> f32 {
         match self {
-            Self::Body | Self::Medium => 21.0,
-            Self::Large => 29.0,
+            Self::Body | Self::Medium | Self::ReadingCode => 21.0,
+            Self::Name => 22.0,
+            Self::Reading => 25.0,
+            Self::Large => 34.0,
             Self::Label | Self::LabelMedium => 20.0,
             Self::Caption => 16.0,
             Self::Code => 18.0,
@@ -189,7 +202,7 @@ impl Style {
     fn weight(self) -> DWRITE_FONT_WEIGHT {
         match self {
             Self::Medium | Self::LabelMedium | Self::Heading => DWRITE_FONT_WEIGHT_MEDIUM,
-            Self::Title => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            Self::Name | Self::Title => DWRITE_FONT_WEIGHT_SEMI_BOLD,
             _ => DWRITE_FONT_WEIGHT_NORMAL,
         }
     }
@@ -203,17 +216,26 @@ pub enum Ink {
     String,
     Number,
     Comment,
+    /// What was searched for, on a color behind it.
+    Found,
 }
 
+/// How many there are.
+pub const INKS: usize = Ink::Found as usize + 1;
+
 /// Which side of a list fades out.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Edge {
     Top,
     Bottom,
 }
 
-/// Height of the zone in which lists fade out.
-const FADE: f32 = 22.0;
+/// The zones in which lists fade out: their height and how much of it shows nothing at all.
+pub const TOP_FADE: (f32, f32) = (16.0, 0.0);
+/// High enough that a line of text is not cut in half.
+pub const BOTTOM_FADE: (f32, f32) = (24.0, 0.0);
+/// Entries end above a message.
+pub const MESSAGE_FADE: (f32, f32) = (96.0, 54.0);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align {
@@ -267,12 +289,12 @@ pub struct Canvas {
     brush: ID2D1SolidColorBrush,
     /// Brushes for each [`Ink`], in its order.
     inks: Vec<ID2D1SolidColorBrush>,
-    /// Icons have clean cut ends and sharp corners.
+    /// All lines have round ends and corners.
     pen: ID2D1StrokeStyle,
-    round_pen: ID2D1StrokeStyle,
     icons: HashMap<Icon, ID2D1PathGeometry>,
     shadows: HashMap<(u32, u32), Shadow>,
-    fades: Option<[Bitmap; 2]>,
+    /// For each edge and the two heights in pixels.
+    fades: HashMap<(Edge, u32, u32), Bitmap>,
     /// What is behind everything else, and its color.
     backdrop: Option<(Bitmap, Color)>,
     layouts: HashMap<u64, Layout>,
@@ -309,7 +331,8 @@ impl Canvas {
     pub fn load_fonts() -> Result<()> {
         unsafe {
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let family = text_family(&write);
+            // The panel is most likely on a screen like the main one.
+            let family = Family::new(&write, GetDpiForSystem() as f32 / 96.0);
             for style in [Style::Body, Style::Medium, Style::Code] {
                 let text: Vec<u16> = "字a".encode_utf16().collect();
                 let format = text_format(&write, family, style)?;
@@ -349,22 +372,17 @@ impl Canvas {
             // Colored edges would show on a translucent background.
             context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = context.CreateSolidColorBrush(&Color::hex(0).d2d(1.0), None)?;
-            let inks = (0..5)
+            let inks = (0..INKS)
                 .map(|_| context.CreateSolidColorBrush(&Color::hex(0).d2d(1.0), None))
                 .collect::<windows::core::Result<_>>()?;
             let stroke = D2D1_STROKE_STYLE_PROPERTIES {
-                lineJoin: D2D1_LINE_JOIN_MITER,
-                miterLimit: 4.0,
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
                 ..Default::default()
             };
             let factory: &ID2D1Factory = &d2d;
             let pen = factory.CreateStrokeStyle(&stroke, None)?;
-            let stroke = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                ..Default::default()
-            };
-            let round_pen = factory.CreateStrokeStyle(&stroke, None)?;
 
             let composition: IDCompositionDevice = DCompositionCreateDevice(&device)?;
             let target = composition.CreateTargetForHwnd(window, true)?;
@@ -374,11 +392,7 @@ impl Canvas {
             composition.Commit()?;
 
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let mut formats = HashMap::new();
-            let family = text_family(&write);
-            for style in STYLES {
-                formats.insert(style, text_format(&write, family, style)?);
-            }
+            let formats = text_formats(&write, scale)?;
             Ok(Self {
                 context,
                 swap_chain,
@@ -388,10 +402,9 @@ impl Canvas {
                 brush,
                 inks,
                 pen,
-                round_pen,
                 icons: HashMap::new(),
                 shadows: HashMap::new(),
-                fades: None,
+                fades: HashMap::new(),
                 backdrop: None,
                 layouts: HashMap::new(),
                 scale,
@@ -409,8 +422,10 @@ impl Canvas {
             if scale != self.scale {
                 self.scale = scale;
                 self.context.SetDpi(96.0 * scale, 96.0 * scale);
+                self.formats = text_formats(&self.write, scale)?;
+                self.layouts.clear();
                 self.shadows.clear();
-                self.fades = None;
+                self.fades.clear();
                 self.backdrop = None;
             }
             if size != self.size {
@@ -486,32 +501,38 @@ impl Canvas {
         }
     }
 
-    /// Lets what was drawn so far fade out towards `edge` of `area`. `strength` is 0 to 1.
-    pub fn fade_edge(&mut self, area: Rect, edge: Edge, strength: f32) {
+    /// Lets what was drawn so far fade out within `height` before an `edge` of `area`, the last
+    /// part of which is `empty`. `strength` is 0 to 1.
+    pub fn fade_edge(
+        &mut self,
+        area: Rect,
+        edge: Edge,
+        (height, empty): (f32, f32),
+        strength: f32,
+    ) {
         if strength <= 0.0 {
             return;
         }
         let width = (area.width * self.scale).ceil() as u32;
-        let fits = |[top, _]: &[Bitmap; 2]| unsafe { top.GetPixelSize() }.width >= width;
-        if !self.fades.as_ref().is_some_and(fits) {
-            let make = |edge| self.create_bitmap(&paint_fade(edge, roomy(width), self.scale));
-            let (Ok(top), Ok(bottom)) = (make(Edge::Top), make(Edge::Bottom)) else {
+        let [rows, empty] = [height, empty].map(|length| (length * self.scale).round() as u32);
+        let key = (edge, rows, empty);
+        let fits = |fade: &Bitmap| unsafe { fade.GetPixelSize() }.width >= width;
+        if !self.fades.get(&key).is_some_and(fits) {
+            let Ok(fade) = self.create_bitmap(&paint_fade(edge, roomy(width), rows, empty)) else {
                 return;
             };
-            self.fades = Some([top, bottom]);
+            self.fades.insert(key, fade);
         }
-        let Some([top, bottom]) = &self.fades else {
-            return;
-        };
         // A weaker fade is one that has moved partly out of the area.
-        let hidden = FADE * (1.0 - strength.min(1.0));
-        let (bitmap, y) = match edge {
-            Edge::Top => (top, area.y - hidden),
-            Edge::Bottom => (bottom, area.bottom() - FADE + hidden),
+        let hidden = height * (1.0 - strength.min(1.0));
+        let y = match edge {
+            Edge::Top => area.y - hidden,
+            Edge::Bottom => area.bottom() - height + hidden,
         };
         // Lists begin within a pixel at some scales, and that one has to fade as well.
         let y = (y * self.scale).floor() / self.scale;
-        self.compose(bitmap, (area.x, y), D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+        let fade = &self.fades[&key];
+        self.compose(fade, (area.x, y), D2D1_COMPOSITE_MODE_DESTINATION_OUT);
     }
 
     fn bitmap_properties(&self) -> D2D1_BITMAP_PROPERTIES1 {
@@ -561,6 +582,22 @@ impl Canvas {
         self.set_offset(x, y);
     }
 
+    /// Moves the edges of an area to whole device pixels, which keeps thin lines sharp.
+    pub fn snap(&self, area: Rect) -> Rect {
+        let (x, y) = self.offset;
+        let snap = |value: f32, offset: f32| {
+            let offset = (offset * self.scale).round() / self.scale;
+            ((value + offset) * self.scale).round() / self.scale - offset
+        };
+        let (left, top) = (snap(area.x, x), snap(area.y, y));
+        rect(
+            left,
+            top,
+            snap(area.right(), x) - left,
+            snap(area.bottom(), y) - top,
+        )
+    }
+
     pub fn set_inks(&self, theme: &Theme) {
         for (brush, color) in self.inks.iter().zip(theme.inks) {
             unsafe { brush.SetColor(&color.d2d(1.0)) };
@@ -608,7 +645,7 @@ impl Canvas {
             let to = points.get(index + 1).unwrap_or(from);
             unsafe {
                 self.context
-                    .DrawLine(point(*from), point(*to), brush, width, &self.round_pen);
+                    .DrawLine(point(*from), point(*to), brush, width, &self.pen);
             }
         }
     }
@@ -635,6 +672,32 @@ impl Canvas {
         layout
     }
 
+    /// A layout in which some parts, given in UTF-16 units, are what was searched for.
+    pub fn layout_with(
+        &mut self,
+        text: &str,
+        style: Style,
+        width: f32,
+        lines: u32,
+        parts: &[(usize, usize)],
+    ) -> Layout {
+        if parts.is_empty() {
+            return self.layout(text, style, width, lines);
+        }
+        let mut hasher = DefaultHasher::new();
+        (text, style, width.to_bits(), lines, parts).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(layout) = self.layouts.get(&key) {
+            return layout.clone();
+        }
+        let layout = self.create_layout(text, style, width, lines, lines > 1);
+        for (from, to) in parts {
+            self.color_range(&layout, *from, to - from, Ink::Found);
+        }
+        self.layouts.insert(key, layout.clone());
+        layout
+    }
+
     /// Source code with colored words. Its lines are cut off instead of wrapped.
     pub fn code(&mut self, text: &str, width: f32, lines: u32) -> Layout {
         let mut hasher = DefaultHasher::new();
@@ -651,7 +714,7 @@ impl Canvas {
 
     /// Source code of any length, wrapped, for the preview.
     pub fn code_document(&self, text: &str, width: f32) -> Layout {
-        let layout = self.create_layout(text, Style::Code, width, u32::MAX, true);
+        let layout = self.create_layout(text, Style::ReadingCode, width, u32::MAX, true);
         self.colorize(&layout, text);
         layout
     }
@@ -682,22 +745,61 @@ impl Canvas {
         wrap: bool,
     ) -> Layout {
         let units: Vec<u16> = text.encode_utf16().collect();
+        // Next to normal Chinese, stronger Latin letters would make the end of a name stand out.
+        let is_chinese = |character| ('\u{2e80}'..='\u{9fff}').contains(&character);
+        let is_mixed = Family::is_yahei(self.scale) && text.contains(is_chinese);
+        let style = match style {
+            Style::Medium if is_mixed => Style::Body,
+            Style::LabelMedium if is_mixed => Style::Label,
+            style => style,
+        };
         let format = &self.formats[&style];
-        unsafe {
+        let create = |units: &[u16]| unsafe {
             // Fails only without memory, where drawing could not continue anyway.
-            let height = style.line_height() * lines as f32;
             let inner = self
                 .write
-                .CreateTextLayout(&units, format, width.max(1.0), f32::MAX)
+                .CreateTextLayout(units, format, width.max(1.0), f32::MAX)
                 .expect("text layout");
             let _ = inner.SetWordWrapping(if wrap {
                 DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
+            inner
+        };
+        unsafe {
+            let height = style.line_height() * lines as f32;
+            let mut inner = create(&units);
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let _ = inner.GetMetrics(&mut metrics);
             let cut = metrics.lineCount > lines || (!wrap && metrics.width > width);
+            if lines > 1 && metrics.lineCount > lines {
+                // Windows adds no ellipsis to a line that ends on its own, as if that was all.
+                let mut all = vec![DWRITE_LINE_METRICS::default(); metrics.lineCount as usize];
+                let _ = inner.GetLineMetrics(Some(&mut all), &mut 0);
+                let shown = all
+                    .iter()
+                    .take(lines as usize)
+                    .map(|line| line.length as usize);
+                let mut shown =
+                    String::from_utf16_lossy(&units[..shown.sum::<usize>().min(units.len())]);
+                loop {
+                    // Punctuation of Chinese is as wide as a character, which would leave a gap.
+                    // Behind code an ellipsis would look like a part of it.
+                    let ends = |end: char| {
+                        end.is_whitespace() || (wrap && "，。、；：！？·,;:".contains(end))
+                    };
+                    shown.truncate(shown.trim_end_matches(ends).len());
+                    let ending = if wrap { "…" } else { "" };
+                    let whole = format!("{shown}{ending}");
+                    inner = create(&whole.encode_utf16().collect::<Vec<_>>());
+                    let _ = inner.GetMetrics(&mut metrics);
+                    // As much stays as there is room for beside the ellipsis.
+                    if metrics.lineCount <= lines || shown.pop().is_none() {
+                        break;
+                    }
+                }
+            }
             if cut && let Ok(sign) = self.write.CreateEllipsisTrimmingSign(format) {
                 let trimming = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -705,6 +807,10 @@ impl Canvas {
                 };
                 let _ = inner.SetTrimming(&trimming, &sign);
                 let _ = inner.SetMaxHeight(height);
+                if lines == 1 {
+                    // What follows the text stands close to the ellipsis.
+                    let _ = inner.GetMetrics(&mut metrics);
+                }
             }
             Layout {
                 inner,
@@ -739,7 +845,7 @@ impl Canvas {
                     self.color_range(layout, *start, *length, Ink::Link);
                 }
                 if emphasis.heading {
-                    let _ = layout.inner.SetFontSize(16.0, range);
+                    let _ = layout.inner.SetFontSize(17.0, range);
                 }
             }
         }
@@ -759,6 +865,52 @@ impl Canvas {
         }
     }
 
+    /// Like [`layout`](Self::layout), with the first `length` units as a heading.
+    pub fn headed(
+        &mut self,
+        text: &str,
+        style: Style,
+        width: f32,
+        lines: u32,
+        length: usize,
+    ) -> Layout {
+        let mut hasher = DefaultHasher::new();
+        ("headed", text, style, width.to_bits(), lines, length).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(layout) = self.layouts.get(&key) {
+            return layout.clone();
+        }
+        let layout = self.create_layout(text, style, width, lines, lines > 1);
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: length as u32,
+        };
+        unsafe {
+            let _ = layout
+                .inner
+                .SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
+        }
+        self.layouts.insert(key, layout.clone());
+        layout
+    }
+
+    /// Marks parts of a text that is drawn at this place, given in UTF-16 units.
+    pub fn mark(&self, layout: &Layout, x: f32, y: f32, parts: &[(usize, usize)], color: Color) {
+        let visible = rect(0.0, 0.0, layout.width, layout.height);
+        for (from, to) in parts {
+            for area in layout.areas(*from, *to) {
+                let area = area.intersect(&visible);
+                if area.width > 0.0 && area.height > 0.0 {
+                    // Less high than the line, so that marks above each other stay apart.
+                    let less = (area.height * 0.08).max(0.5);
+                    let (top, height) = (y + area.y + less, area.height - 2.0 * less);
+                    let area = rect(x + area.x - 1.0, top, area.width + 2.0, height);
+                    self.fill(self.snap(area), 2.0, color);
+                }
+            }
+        }
+    }
+
     /// One line of text, centered vertically in `area`. Returns its width.
     pub fn text(
         &mut self,
@@ -774,6 +926,8 @@ impl Canvas {
             Align::Center => area.x + (area.width - layout.width) / 2.0,
             Align::End => area.right() - layout.width,
         };
+        // Small characters are blurred between two pixels.
+        let x = self.snap(rect(x, 0.0, 0.0, 0.0)).x;
         self.draw_layout(
             &layout,
             x,
@@ -784,6 +938,11 @@ impl Canvas {
     }
 
     /// Draws an icon centered in `area`, `size` pixels large.
+    /// The width of a line in whole pixels, which keeps both of its sides sharp.
+    pub fn crisp(&self, width: f32) -> f32 {
+        (width * self.scale).round().max(1.0) / self.scale
+    }
+
     pub fn icon(&mut self, icon: Icon, size: f32, area: Rect, color: Color) {
         self.draw_icon(icon, size, area, color, false);
     }
@@ -828,7 +987,7 @@ impl Canvas {
             }
             if !icon.is_solid() {
                 // Lines get thicker more slowly than icons get larger.
-                let width = (1.1 + size * 0.03) / factor;
+                let width = (1.0 + size * 0.03) / factor;
                 self.context.DrawGeometry(geometry, brush, width, &self.pen);
             }
             self.context.SetTransform(&before);
@@ -868,7 +1027,7 @@ impl Canvas {
     }
 
     /// Draws the part `visible` of a picture that covers `area`.
-    fn part(&self, bitmap: &Bitmap, area: Rect, visible: Rect, radius: f32) {
+    pub fn part(&self, bitmap: &Bitmap, area: Rect, visible: Rect, radius: f32) {
         unsafe {
             let size = bitmap.GetSize();
             let (x, y) = (area.width / size.width, area.height / size.height);
@@ -1006,15 +1165,15 @@ fn paint_backdrop(color: Color, width: u32, height: u32) -> Pixels {
     }
 }
 
-fn paint_fade(edge: Edge, width: u32, scale: f32) -> Pixels {
-    let height = (FADE * scale).round() as u32;
+fn paint_fade(edge: Edge, width: u32, height: u32, empty: u32) -> Pixels {
     let mut data = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
-        let inside = (y as f32 + 0.5) / height as f32;
         let inside = match edge {
-            Edge::Top => inside,
-            Edge::Bottom => 1.0 - inside,
+            Edge::Top => y,
+            Edge::Bottom => height - 1 - y,
         };
+        let inside = (inside as f32 + 0.5 - empty as f32) / (height - empty) as f32;
+        let inside = inside.max(0.0);
         let erased = 1.0 - inside * inside * (3.0 - 2.0 * inside);
         for _ in 0..width {
             data.extend([0, 0, 0, (erased * 255.0) as u8]);
@@ -1067,47 +1226,133 @@ fn paint_shadow(radius: f32, blur: f32, scale: f32) -> (Pixels, f32, f32) {
     (pixels, margin / scale, length / scale)
 }
 
-/// Newer versions of Windows come with a softer Chinese font.
-fn text_family(write: &IDWriteFactory) -> PCWSTR {
-    let family = w!("Noto Sans SC");
-    let (mut fonts, mut index, mut found) = (None, 0, BOOL(0));
-    unsafe {
-        let _ = write.GetSystemFontCollection(&mut fonts, false);
-        if let Some(fonts) = &fonts {
-            let _ = fonts.FindFamilyName(family, &mut index, &mut found);
+/// The font for everything except code.
+#[derive(Clone, Copy, PartialEq)]
+enum Family {
+    /// Newer versions of Windows come with it. Its shapes are softer.
+    Noto,
+    YaHei,
+}
+
+impl Family {
+    /// With few pixels, the strokes of dense Chinese characters run together in Noto, while YaHei
+    /// is made for that.
+    fn new(write: &IDWriteFactory, scale: f32) -> Self {
+        if Self::is_yahei(scale) {
+            return Self::YaHei;
+        }
+        let (mut fonts, mut index, mut found) = (None, 0, BOOL(0));
+        unsafe {
+            let _ = write.GetSystemFontCollection(&mut fonts, false);
+            if let Some(fonts) = &fonts {
+                let _ = fonts.FindFamilyName(Self::Noto.name(), &mut index, &mut found);
+            }
+        }
+        if found.as_bool() {
+            Self::Noto
+        } else {
+            Self::YaHei
         }
     }
-    if found.as_bool() {
-        family
-    } else {
-        w!("Microsoft YaHei UI")
+
+    fn is_yahei(scale: f32) -> bool {
+        scale < 1.2
+    }
+
+    fn name(self) -> PCWSTR {
+        match self {
+            Self::Noto => w!("Noto Sans SC"),
+            Self::YaHei => w!("Microsoft YaHei UI"),
+        }
     }
 }
 
-fn text_format(write: &IDWriteFactory, family: PCWSTR, style: Style) -> Result<IDWriteTextFormat> {
+fn text_formats(write: &IDWriteFactory, scale: f32) -> Result<HashMap<Style, IDWriteTextFormat>> {
+    let family = Family::new(write, scale);
+    let format = |style| Ok((style, text_format(write, family, style)?));
+    STYLES.into_iter().map(format).collect()
+}
+
+fn text_format(write: &IDWriteFactory, family: Family, style: Style) -> Result<IDWriteTextFormat> {
+    let is_code = matches!(style, Style::Code | Style::ReadingCode);
     unsafe {
+        let (name, weight) = match (family, style.weight()) {
+            // Its normal weight looks bold beside the other fonts.
+            _ if is_code => (w!("Cascadia Mono"), DWRITE_FONT_WEIGHT_SEMI_LIGHT),
+            (_, DWRITE_FONT_WEIGHT_NORMAL) | (Family::Noto, _) => (family.name(), style.weight()),
+            // YaHei has nothing between normal and bold, and small characters in bold are blots.
+            // Its Latin letters come from Segoe, which has all weights and takes the closest one
+            // of YaHei for Chinese: the normal one here, because that is rather strong already.
+            (Family::YaHei, DWRITE_FONT_WEIGHT_MEDIUM) if style.size() < 16.0 => {
+                (w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT(540))
+            }
+            (Family::YaHei, _) => (family.name(), DWRITE_FONT_WEIGHT_BOLD),
+        };
+        // The Latin letters of YaHei are larger than those of Segoe.
+        let is_segoe = family == Family::YaHei && !is_code && weight == DWRITE_FONT_WEIGHT(540);
+        let size = style.size() * if is_segoe { 1.08 } else { 1.0 };
         let format = write.CreateTextFormat(
-            if style == Style::Code {
-                w!("Cascadia Mono")
-            } else {
-                family
-            },
+            name,
             None,
-            style.weight(),
+            weight,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            style.size(),
+            size,
             w!("zh-cn"),
         )?;
         // Lines stay equally high when fonts are mixed, with the characters in their middle.
         let height = style.line_height();
         let baseline = height / 2.0 + style.size() * 0.37;
         format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, height, baseline)?;
+        if is_code {
+            format
+                .cast::<IDWriteTextFormat1>()?
+                .SetFontFallback(&code_fallback(write, family)?)?;
+        }
         Ok(format)
     }
 }
 
+/// Chinese within code looks like it does everywhere else. Windows would choose another font.
+fn code_fallback(write: &IDWriteFactory, family: Family) -> Result<IDWriteFontFallback> {
+    let range = |first, last| DWRITE_UNICODE_RANGE { first, last };
+    let chinese = [
+        range(0x2e80, 0x9fff),
+        range(0xf900, 0xfaff),
+        range(0xfe30, 0xfe4f),
+        range(0xff00, 0xffef),
+    ];
+    unsafe {
+        let write: IDWriteFactory2 = write.cast()?;
+        let builder = write.CreateFontFallbackBuilder()?;
+        builder.AddMapping(&chinese, &[family.name().0], None, None, None, 1.0)?;
+        builder.AddMappings(&write.GetSystemFontFallback()?)?;
+        Ok(builder.CreateFontFallback()?)
+    }
+}
+
 impl Layout {
+    /// Centers a short text within `width` and makes its lines about equally long, so that no
+    /// single word is left over for the last one.
+    pub fn balance(&mut self, width: f32) {
+        self.fit(width);
+        let (height, mut least, mut most) = (self.height, 0.0, width);
+        while most - least > 2.0 {
+            let middle = (least + most) / 2.0;
+            self.fit(middle);
+            if self.height > height {
+                least = middle;
+            } else {
+                most = middle;
+            }
+        }
+        self.fit(most);
+        unsafe {
+            let _ = self.inner.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        self.width = most;
+    }
+
     /// Wraps the lines of a document anew if `width` has changed.
     pub fn fit(&mut self, width: f32) {
         unsafe {
@@ -1137,7 +1382,20 @@ impl Layout {
                 &mut metrics,
             );
         }
-        (x, y)
+        (x, self.line_around(&metrics).0)
+    }
+
+    /// Top and height of the line around some characters, which are less high than it.
+    fn line_around(&self, characters: &DWRITE_HIT_TEST_METRICS) -> (f32, f32) {
+        let mut method = DWRITE_LINE_SPACING_METHOD::default();
+        let (mut height, mut baseline) = (0.0, 0.0);
+        unsafe {
+            let _ = self
+                .inner
+                .GetLineSpacing(&mut method, &mut height, &mut baseline);
+        }
+        let middle = characters.top + characters.height / 2.0;
+        ((middle / height).floor() * height, height)
     }
 
     /// Whether a character ends its line and is not just the last one that fits.
@@ -1202,7 +1460,10 @@ impl Layout {
             );
             metrics
                 .iter()
-                .map(|area| rect(area.left, area.top, area.width, area.height))
+                .map(|area| {
+                    let (top, height) = self.line_around(area);
+                    rect(area.left, top, area.width, height)
+                })
                 .collect()
         }
     }
@@ -1212,11 +1473,11 @@ impl Layout {
 mod tests {
     use super::*;
 
-    fn layout(text: &str, width: f32) -> Layout {
+    fn layout(text: &str, style: Style, width: f32) -> Layout {
         let units: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
-            let format = text_format(&write, text_family(&write), Style::Body).unwrap();
+            let format = text_format(&write, Family::YaHei, style).unwrap();
             let inner = write
                 .CreateTextLayout(&units, &format, width, f32::MAX)
                 .unwrap();
@@ -1230,12 +1491,11 @@ mod tests {
 
     #[test]
     fn positions_in_lines_are_found() {
-        let layout = layout("ab\n\ncd\n", 200.0);
+        let layout = layout("ab\n\ncd\n", Style::Body, 200.0);
         let line = Style::Body.line_height();
-        // Lines begin a fraction of a pixel above their number.
         let place = |unit| {
             let (x, y) = layout.position(unit);
-            (x, (y / line).round())
+            (x, y / line)
         };
         assert_eq!([place(0), place(3)], [(0.0, 0.0), (0.0, 1.0)]);
         // Behind the last line break is one more line.
@@ -1253,8 +1513,28 @@ mod tests {
     }
 
     #[test]
+    fn places_have_the_height_of_their_line_in_every_font() {
+        for style in STYLES {
+            let layout = layout("ab 中文\nfn 函数", style, 400.0);
+            let line = style.line_height();
+            for unit in 0..6 {
+                assert_eq!(layout.position(unit).1, 0.0);
+                assert_eq!(layout.position(unit + 6).1, line);
+            }
+            for (from, to, top) in [(0, 2, 0.0), (3, 5, 0.0), (9, 11, line)] {
+                let areas = layout.areas(from, to);
+                assert!(
+                    areas
+                        .iter()
+                        .all(|area| (area.y, area.height) == (top, line))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn wrapped_lines_end_behind_their_last_character() {
-        let layout = layout("一二三四五六七八", 60.0);
+        let layout = layout("一二三四五六七八", Style::Body, 60.0);
         let line = Style::Body.line_height();
         let end = layout.place_at(f32::MAX, line / 2.0);
         assert!(end.unit > 1 && end.ends_line);

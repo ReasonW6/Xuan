@@ -6,8 +6,10 @@ use super::canvas::{Color, Ink};
 use crate::image;
 use crate::store::{Entry, Kind};
 
-/// Lines of code that an entry shows in the list.
-pub const CODE_LINES: usize = 4;
+/// Lines of text that are enough to fill an entry of the list, and lines of code that one shows at
+/// most.
+const MOST_LINES: usize = 12;
+const MOST_CODE_LINES: usize = 6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Look {
@@ -62,9 +64,9 @@ impl Look {
                 if let Some(color) = parse_color(text) {
                     Self::Color(color, text.to_owned())
                 } else if is_code(text) {
-                    Self::Code(tidy_code(&entry.preview, CODE_LINES))
+                    Self::Code(tidy_code(&entry.preview, MOST_CODE_LINES))
                 } else {
-                    Self::Text(tidy(text))
+                    Self::Text(tidy(text, MOST_LINES))
                 }
             }
         }
@@ -72,14 +74,115 @@ impl Look {
 }
 
 /// Text as shown in the list: without empty lines and indentation.
-fn tidy(text: &str) -> String {
+fn tidy(text: &str, lines: usize) -> String {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .take(3)
+        .take(lines)
         .collect();
     lines.join("\n").replace('\t', "  ")
+}
+
+/// Where `terms`, given in lower case, are in `text`: ranges of UTF-16 units that do not touch.
+pub fn find_terms(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    // Lower case can have more characters, so each one remembers where it comes from.
+    let mut characters = Vec::new();
+    let mut unit = 0;
+    for character in text.chars() {
+        let end = unit + character.len_utf16();
+        characters.extend(character.to_lowercase().map(|lower| (lower, unit, end)));
+        unit = end;
+    }
+    let mut found = Vec::new();
+    for term in terms {
+        let term: Vec<char> = term.chars().collect();
+        if term.is_empty() {
+            continue;
+        }
+        let is_there =
+            |part: &[(char, usize, usize)]| part.iter().map(|(lower, ..)| lower).eq(term.iter());
+        for part in characters.windows(term.len()).filter(|part| is_there(part)) {
+            found.push((part[0].1, part[part.len() - 1].2));
+        }
+    }
+    found.sort_unstable();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in found {
+        match ranges.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => ranges.push((start, end)),
+        }
+    }
+    ranges
+}
+
+/// Length of the first line, in units of UTF-16, if it looks like the heading of a formatted text:
+/// short, without punctuation at its end, and with more text below. `width` is the space in
+/// characters.
+pub fn heading_length(text: &str, width: f32) -> Option<usize> {
+    let (first, rest) = text.split_once('\n')?;
+    let first = first.trim_end();
+    let needed: f32 = first
+        .chars()
+        .map(|letter| if letter.is_ascii() { 0.65 } else { 1.05 })
+        .sum();
+    let ends = first.ends_with(|end: char| "，。、；：！？,.;:!?…".contains(end));
+    let is_heading = !first.is_empty() && !ends && needed <= width * 0.9;
+    // A list of short lines has no heading.
+    let has_text = rest.chars().count() > first.chars().count() + 8;
+    (is_heading && has_text).then(|| first.encode_utf16().count())
+}
+
+/// Lets the last of so many `lines` go on with everything behind it, so that none is left half
+/// empty while there is more to show.
+pub fn fold(text: &str, lines: usize) -> String {
+    let mut folded = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 && index < lines {
+            folded.push('\n');
+        } else if index > 0 && !folded.ends_with(|end| "，。、；：！？".contains(end)) {
+            // Punctuation of Chinese brings its own space.
+            folded.push_str(" · ");
+        }
+        folded.push_str(line);
+    }
+    folded
+}
+
+/// The part of a text around the first found word, unless its first two lines show that already.
+/// `width` is how many Chinese characters fit into a line.
+pub fn excerpt(text: &str, terms: &[String], width: f32) -> Option<String> {
+    let whole = tidy(text, usize::MAX);
+    let (first, _) = *find_terms(&whole, terms).first()?;
+    let (mut unit, mut line, mut column) = (0, 0, 0.0);
+    // Characters of the same line before the found word.
+    let mut before = Vec::new();
+    let mut start = 0;
+    for (at, character) in whole.char_indices() {
+        if unit >= first {
+            start = at;
+            break;
+        }
+        unit += character.len_utf16();
+        before.push(at);
+        column += if character.is_ascii() { 0.5 } else { 1.0 };
+        if character == '\n' {
+            (line, column) = (line + 1, 0.0);
+            before.clear();
+        } else if column > width {
+            (line, column) = (line + 1, 1.0);
+        }
+    }
+    // The end of the second line may be covered by an ellipsis.
+    if line == 0 || (line == 1 && column < width * 0.7) {
+        return None;
+    }
+    let start = before
+        .get(before.len().saturating_sub(8))
+        .copied()
+        .unwrap_or(start);
+    Some(format!("…{}", &whole[start..]))
 }
 
 /// Code keeps its indentation, but only as far as lines differ in it.
@@ -110,13 +213,35 @@ fn tidy_code(text: &str, count: usize) -> String {
         .collect();
     lines.join("\n")
 }
-fn split_link(link: &str) -> (&str, &str) {
+
+/// The site and what follows it, without the scheme.
+pub fn split_link(link: &str) -> (&str, &str) {
     let link = link.trim();
     let address = link.split_once("://").map_or(link, |(_, address)| address);
     let address = address.strip_prefix("www.").unwrap_or(address);
     let end = address.find(['/', '?', '#']).unwrap_or(address.len());
     let (site, rest) = address.split_at(end);
     (site, if rest == "/" { "" } else { rest })
+}
+
+/// What follows a site without its middle parts, if all of it does not fit. The end says more about
+/// a page than the folders before it.
+pub fn shorten_link(rest: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+    if fits(rest) {
+        return rest.to_owned();
+    }
+    let inner = rest.strip_suffix('/').unwrap_or(rest);
+    let mut short = None;
+    for (at, _) in inner.match_indices('/').skip(1) {
+        // Fonts for Chinese have the ellipsis in the middle of the line.
+        let text = format!("/...{}", &rest[at..]);
+        let done = fits(&text);
+        short = Some(text);
+        if done {
+            break;
+        }
+    }
+    short.unwrap_or_else(|| rest.to_owned())
 }
 
 /// Understands `#rgb`, `#rrggbb`, `#rrggbbaa` and `rgb(…)`.
@@ -361,6 +486,70 @@ pub fn highlight(code: &str) -> Vec<(usize, usize, Ink)> {
 mod tests {
     use super::*;
 
+    fn terms(words: &str) -> Vec<String> {
+        words.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn only_a_short_first_line_above_more_text_is_a_heading() {
+        let text = "发布前检查清单\n每次发布前逐项确认，不要跳过：更新版本号";
+        assert_eq!(heading_length(text, 24.0), Some(7));
+        assert_eq!(heading_length(text, 7.0), None);
+        assert_eq!(
+            heading_length("好的，明天见。\n记得把上次的原型带过来，再看看", 24.0),
+            None
+        );
+        assert_eq!(heading_length("苹果\n香蕉\n橙子", 24.0), None);
+        assert_eq!(heading_length("发布前检查清单", 24.0), None);
+    }
+
+    #[test]
+    fn the_last_visible_line_goes_on_with_the_rest() {
+        assert_eq!(fold("a\nb\nc", 2), "a\nb · c");
+        assert_eq!(fold("a\nb：\nc\nd", 2), "a\nb：c · d");
+        assert_eq!(fold("a\nb\nc", 3), "a\nb\nc");
+        assert_eq!(fold("a", 2), "a");
+    }
+
+    #[test]
+    fn long_links_keep_their_ends() {
+        let short = |rest, most| shorten_link(rest, |text| text.chars().count() <= most);
+        assert_eq!(short("/a/b", 4), "/a/b");
+        assert_eq!(short("/apps/design/style/mica", 16), "/.../style/mica");
+        assert_eq!(short("/apps/design/style/mica/", 11), "/.../mica/");
+        // The end of what is still too long is cut off later.
+        assert_eq!(
+            short("/apps/a-very-long-title", 9),
+            "/.../a-very-long-title"
+        );
+        assert_eq!(short("/a-very-long-title", 9), "/a-very-long-title");
+        assert_eq!(short("?q=something-long", 9), "?q=something-long");
+    }
+
+    #[test]
+    fn words_are_found_in_any_case() {
+        assert_eq!(find_terms("Win+V 和 WIN", &terms("win")), [(0, 3), (8, 11)]);
+        assert_eq!(find_terms("😀周四下午", &terms("周四 四下")), [(2, 5)]);
+        assert_eq!(find_terms("İstanbul", &terms("stan")), [(1, 5)]);
+        assert_eq!(find_terms("abc", &terms("abcd x")), []);
+        assert_eq!(find_terms("abc", &[]), []);
+    }
+
+    #[test]
+    fn texts_begin_near_a_word_that_would_not_be_seen() {
+        let text = "第一行\n第二行\n第三行里有要找的词，还有别的";
+        assert_eq!(excerpt(text, &terms("第二"), 20.0), None);
+        let part = excerpt(text, &terms("要找"), 20.0);
+        assert_eq!(part.as_deref(), Some("…第三行里有要找的词，还有别的"));
+        let long = format!("{}词 end", "一二三四五六七八九十".repeat(6));
+        assert_eq!(
+            excerpt(&long, &terms("词"), 24.0).as_deref(),
+            Some("…三四五六七八九十词 end")
+        );
+        assert_eq!(excerpt(&long, &terms("一"), 24.0), None);
+        assert_eq!(excerpt(&long, &terms("nothing"), 24.0), None);
+    }
+
     #[test]
     fn picture_files_look_like_pictures() {
         let look = |files: &str| {
@@ -386,7 +575,10 @@ mod tests {
 
     #[test]
     fn text_is_shown_without_gaps() {
-        assert_eq!(tidy("  one\r\n\r\n\t\ttwo\tthree\r\n"), "one\ntwo  three");
+        assert_eq!(
+            tidy("  one\r\n\r\n\t\ttwo\tthree\r\n", 3),
+            "one\ntwo  three"
+        );
     }
 
     #[test]

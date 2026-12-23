@@ -7,6 +7,9 @@ use windows::core::PCWSTR;
 
 use super::app::{Action, App, Drag, View};
 use super::canvas::{Canvas, Rect, rect};
+use super::edit::space_for_inks;
+use super::list::SIDE;
+use super::preview::AROUND;
 use super::widgets::MARGIN;
 use super::work_area;
 use crate::settings::PanelSize;
@@ -46,27 +49,45 @@ impl Frame {
 
     /// The row at the top of every page.
     pub fn header(&self) -> Rect {
-        rect(MARGIN, 20.0, self.width - 2.0 * MARGIN, 40.0)
+        rect(MARGIN, 18.0, self.width - 2.0 * MARGIN, 38.0)
+    }
+
+    /// The button at its left end that leads back to the list.
+    pub fn back(&self) -> Rect {
+        let Rect { x, y, height, .. } = self.header();
+        // Its arrow is above the start of the texts on the sheets.
+        rect(x - 1.0, y, height, height)
     }
 
     /// The row of tabs below it.
     pub fn tabs(&self) -> Rect {
-        rect(12.0, 68.0, self.width - 24.0, 29.0)
+        rect(MARGIN, 64.0, self.width - 2.0 * MARGIN, 28.0)
     }
 
     /// What scrolls below the tabs.
     pub fn list(&self) -> Rect {
-        rect(0.0, 103.0, self.width, self.height - 103.0)
+        rect(0.0, 98.0, self.width, self.height - 98.0)
     }
 
     /// The sheet that the content of the preview lies on.
     pub fn sheet(&self) -> Rect {
-        rect(12.0, 72.0, self.width - 24.0, self.height - 72.0 - 62.0)
+        rect(
+            MARGIN,
+            66.0,
+            self.width - 2.0 * MARGIN,
+            self.height - 66.0 - 60.0,
+        )
     }
 
-    /// Space to the left and right of the text of a tab. Narrow panels have less of it.
+    /// How many lines of text and of code entries show at most.
+    pub fn most_lines(&self) -> (u32, u32) {
+        if self.height >= 700.0 { (3, 6) } else { (2, 4) }
+    }
+
+    /// Space to the left and right of the text of the filters. Narrow panels have less of it. The
+    /// first one always has [`SIDE`], so that its text stands above those of the entries.
     pub fn tab_padding(&self) -> f32 {
-        ((self.tabs().width - 201.0) / 14.0).clamp(6.0, 10.0)
+        ((self.tabs().width - 200.0 - 2.0 * SIDE) / 12.0).clamp(6.0, SIDE)
     }
 
     /// The edges at a point: -1 for left or top, 1 for right or bottom.
@@ -218,8 +239,8 @@ impl App {
         let hover = self.hover(canvas, "grip", grip);
         let moving = matches!(&self.drag, Some(Drag::Window(drag)) if drag.edges == (0, 0));
         let strength = hover.max(f32::from(u8::from(moving)));
-        let line = rect((self.frame.width - 32.0) / 2.0, 8.0, 32.0, 4.0);
-        canvas.fill(line, 2.0, self.theme.text.alpha(0.13 + 0.2 * strength));
+        let line = rect((self.frame.width - 28.0) / 2.0, 7.0, 28.0, 4.0);
+        canvas.fill(line, 2.0, self.theme.text.alpha(0.14 + 0.2 * strength));
         self.on_click(canvas, grip, Action::Move);
     }
 
@@ -299,10 +320,15 @@ impl App {
         let work = work_area(unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) });
         let sheet = self.frame.sheet();
         let around = (
-            ((self.frame.width - sheet.width + 28.0) * self.scale) as i32,
-            ((self.frame.height - sheet.height + 28.0) * self.scale) as i32,
+            ((self.frame.width - sheet.width + 2.0 * AROUND) * self.scale) as i32,
+            ((self.frame.height - sheet.height + 2.0 * AROUND) * self.scale) as i32,
         );
-        let area = grown(before, work, picture, around);
+        let mut area = grown(before, work, picture, around);
+        let width = (area.right - area.left) as f32 / self.scale;
+        let inks = (space_for_inks(width) * self.scale) as i32;
+        if inks > 0 {
+            area = grown(before, work, picture, (around.0, around.1 + inks));
+        }
         if area == before {
             return None;
         }
@@ -400,7 +426,7 @@ impl App {
         if frame == self.frame {
             return;
         }
-        if frame.width != self.frame.width {
+        if frame.width != self.frame.width || frame.most_lines() != self.frame.most_lines() {
             self.anchor_scroll();
         }
         self.frame = frame;

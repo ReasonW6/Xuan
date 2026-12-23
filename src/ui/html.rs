@@ -8,11 +8,31 @@ pub struct Emphasis {
     pub heading: bool,
 }
 
+/// Emphasized ranges of a text in UTF-16 units: start, length.
+pub type Runs = Vec<(usize, usize, Emphasis)>;
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Document {
     pub text: String,
-    /// Emphasized ranges of `text` in UTF-16 units: start, length.
-    pub runs: Vec<(usize, usize, Emphasis)>,
+    pub runs: Runs,
+}
+
+impl Document {
+    /// The parts between empty lines, with what is emphasized in each.
+    pub fn paragraphs(&self) -> Vec<(&str, Runs)> {
+        let mut start = 0;
+        let parts = self.text.split("\n\n").map(|text| {
+            let end = start + text.encode_utf16().count();
+            let inside = self.runs.iter().filter_map(|(from, length, emphasis)| {
+                let (from, to) = ((*from).max(start), (from + length).min(end));
+                (from < to).then(|| (from - start, to - from, *emphasis))
+            });
+            let part = (text, inside.collect());
+            start = end + 2;
+            part
+        });
+        parts.collect()
+    }
 }
 
 /// Characters shown at most; longer texts would make the panel slow.
@@ -173,7 +193,9 @@ impl Parser {
         if is_block(name) {
             self.start_line();
         }
-        if matches!(name, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+        let is_list = |name: &str| matches!(name, "ul" | "ol");
+        let ends_list = is_list(name) && !self.stack.iter().any(|element| is_list(&element.name));
+        if ends_list || matches!(name, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
             self.paragraph_gap();
         }
     }
@@ -402,6 +424,19 @@ mod tests {
     }
 
     #[test]
+    fn paragraphs_keep_what_is_emphasized_in_them() {
+        let document = parse("<p>一<b>二</b></p><p><b>三</b>四</p>".as_bytes());
+        let paragraphs = document.paragraphs();
+        assert_eq!(paragraphs.len(), 2);
+        for (index, (text, place)) in [("一二", 1), ("三四", 0)].into_iter().enumerate() {
+            let (found, runs) = &paragraphs[index];
+            assert_eq!(*found, text);
+            assert_eq!((runs[0].0, runs[0].1), (place, 1));
+            assert!(runs[0].2.bold);
+        }
+    }
+
+    #[test]
     fn keeps_emphasis_and_drops_fonts_and_colors() {
         let html = "Version:0.9\r\nStartHTML:00\r\n<html><head><style>p{color:red}</style></head><body>\
             <!--StartFragment--><p style=\"font-family:Comic Sans;color:#f0f\">Hi 🎉 <b>bold</b> and \
@@ -436,7 +471,7 @@ mod tests {
         let html =
             "<p>one</p><p>two</p><ul><li>a</li><li>b<ol><li>x</li><li>y</li></ol></li></ul>end";
         let text = parse(html.as_bytes()).text;
-        assert_eq!(text, "one\n\ntwo\n\n•  a\n•  b\n    1. x\n    2. y\nend");
+        assert_eq!(text, "one\n\ntwo\n\n•  a\n•  b\n    1. x\n    2. y\n\nend");
     }
 
     #[test]

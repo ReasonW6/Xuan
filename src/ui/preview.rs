@@ -1,34 +1,86 @@
 //! The page that shows one entry completely.
 
+use std::fs::{Metadata, symlink_metadata};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use super::app::{Action, App, Focus};
 use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Rect, Style, rect};
 use super::edit::can_change;
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
-use super::list::{describe_time, file_name, local_time};
+use super::list::{
+    BESIDE_ICON, CORNER, RADIUS, SOURCE_ICON, describe_time, file_name, local_time, site_letter,
+};
 use super::loader::{Original, Request, View};
-use super::look::{Look, has_files, is_code};
+use super::look::{Look, has_files, is_code, split_link};
 use super::motion::SMOOTH;
-use super::widgets::Button;
-use crate::clipboard::exists;
+use super::widgets::{BUTTON, Button, MARGIN, draw_dot};
+use crate::clipboard::is_on_network;
 use crate::image::{self, Pixels};
 use crate::store::{Entry, Format, Kind, Store};
 use crate::win::{Result, now_ms};
 
-const RADIUS: f32 = 12.0;
-const PADDING: f32 = 18.0;
+const PADDING: f32 = 14.0;
+/// Space around the swatch of a color.
+pub const AROUND: f32 = 5.0;
+/// Height of each way to write a color.
+const VALUE: f32 = 50.0;
+/// Less than the empty line that separates them in the text.
+const BETWEEN_PARAGRAPHS: f32 = 11.0;
+/// Sentences up to this length are shown large.
+const SHORT: usize = 60;
 const FILE_ROW: f32 = 52.0;
+const FOLDER_ROW: f32 = 40.0;
 /// Direct2D draws nothing larger.
 const MAX_PICTURE: f32 = 16_000.0;
 
 enum Body {
-    Text(Document, Option<Layout>),
+    /// The layouts of its paragraphs, or of the whole text if that is shown exactly as it is.
+    Text(Document, Vec<Layout>),
+    /// A sentence, or an address with the letter of its site.
+    Short(String, Option<Layout>),
     Code(String, Option<Layout>),
     Color(Color),
     Image(Picture),
-    Files(Vec<(PathBuf, bool)>),
+    /// They are in this folder, if it is the same for all of them.
+    Files(Vec<ListedFile>, Option<PathBuf>),
+}
+
+struct ListedFile {
+    path: PathBuf,
+    exists: bool,
+    /// Size and when it was changed, as far as that is known.
+    facts: String,
+}
+
+impl ListedFile {
+    fn new(path: &Path, exists: bool, metadata: Option<Metadata>) -> Self {
+        let mut facts = Vec::new();
+        if let Some(metadata) = metadata {
+            if metadata.is_file() {
+                facts.push(format_size(metadata.len() as i64));
+            }
+            let changed = metadata.modified().ok();
+            let changed = changed.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+            if let Some(changed) = changed {
+                let time = local_time(changed.as_millis() as i64);
+                let time = describe_time(time, local_time(now_ms()));
+                // Only numbers stand apart from Chinese.
+                let space = if time.starts_with(|first: char| first.is_ascii_digit()) {
+                    " "
+                } else {
+                    ""
+                };
+                facts.push(format!("修改于{space}{time}"));
+            }
+        }
+        Self {
+            path: path.to_owned(),
+            exists,
+            facts: facts.join(" · "),
+        }
+    }
 }
 
 struct Picture {
@@ -87,8 +139,11 @@ impl Preview {
             Kind::Text | Kind::Link => {
                 let plain = payload(Format::Text)?.map(text).unwrap_or_default();
                 let rich = payload(Format::Html)?.map(|data| html::parse(&data));
-                if let Look::Color(color, _) = Look::of(entry) {
-                    return Ok(Self::new(entry.id, Body::Color(color), "颜色".to_owned()));
+                if let Look::Color(color, text) = Look::of(entry) {
+                    // The first of the notations below is often what was copied.
+                    let is_shown = notations(color).iter().any(|(_, value)| *value == text);
+                    let details = if is_shown { contrast(color) } else { text };
+                    return Ok(Self::new(entry.id, Body::Color(color), details));
                 }
                 // Some programs provide HTML that contains nothing readable.
                 let document = rich.filter(|document| !document.text.trim().is_empty());
@@ -98,42 +153,62 @@ impl Preview {
                 });
                 let mut details = format!("{} 个字符", entry.length);
                 if entry.length > MAX_LENGTH {
-                    details += "，只显示开头";
+                    details += " · 只显示开头";
                 }
                 // Editors copy code as HTML too, but the original keeps its indentation.
                 if entry.kind == Kind::Text && is_code(&plain) {
                     let code = plain.chars().take(MAX_LENGTH).collect();
+                    let count = plain.trim_end().lines().count();
+                    let details = format!("{count} 行 · {details}");
                     (Body::Code(code, None), details)
+                } else if document.runs.is_empty()
+                    && entry.length <= if entry.kind == Kind::Link { 200 } else { SHORT }
+                    && !document.text.trim().contains('\n')
+                {
+                    (Body::Short(document.text.trim().to_owned(), None), details)
                 } else {
-                    (Body::Text(document, None), details)
+                    (Body::Text(document, Vec::new()), details)
                 }
             }
             Kind::Image => {
                 let file = store.picture(entry.id)?;
                 let length = file.as_ref().map_or(0, Vec::len);
-                let details = format!("{dimensions}，{}", format_size(length as i64));
+                let details = format!("{dimensions} · {}", format_size(length as i64));
                 let picture = Picture::new(file.map(Original::Data), size, None);
                 (Body::Image(picture), details)
             }
             Kind::Files => {
                 let list = payload(Format::Files)?.map(text).unwrap_or_default();
+                // Folders do not tell how large they are.
+                let mut total = Some(0);
                 let files: Vec<_> = list
                     .lines()
                     .map(|line| {
-                        let is_there = if entry.length == 1 {
-                            !missing
-                        } else {
-                            exists(Path::new(line))
-                        };
-                        (PathBuf::from(line), is_there)
+                        let path = Path::new(line);
+                        // A single file was looked for already. It may be far away.
+                        if entry.length == 1 && (missing || is_on_network(path)) {
+                            return ListedFile::new(path, !missing, None);
+                        }
+                        let metadata = symlink_metadata(path).ok();
+                        let size = metadata.as_ref().filter(|file| file.is_file());
+                        total = total.zip(size).map(|(total, file)| total + file.len());
+                        ListedFile::new(path, metadata.is_some(), metadata)
                     })
                     .collect();
-                let missing = files.iter().filter(|(_, exists)| !exists).count();
-                let mut details = format!("{} 个文件", files.len());
-                if missing > 0 {
-                    details += &format!("，{missing} 个已失效");
-                }
-                (Body::Files(files), details)
+                let missing = files.iter().filter(|file| !file.exists).count();
+                let folder = files.first().and_then(|file| file.path.parent());
+                let folder = folder.filter(|folder| {
+                    let mut files = files.iter();
+                    files.all(|file| file.path.parent() == Some(folder))
+                });
+                let folder = folder.map(Path::to_owned);
+                // The size of a single file is beside it.
+                let details = match total {
+                    _ if missing > 0 && files.len() > 1 => format!("{missing} 个已失效"),
+                    Some(total) if files.len() > 1 => format!("共 {}", format_size(total as i64)),
+                    _ => String::new(),
+                };
+                (Body::Files(files, folder), details)
             }
         };
         Ok(Self::new(entry.id, body, details))
@@ -148,7 +223,7 @@ impl Preview {
             return;
         }
         let (width, height) = view.size;
-        self.details = format!("{width}×{height}，{}", format_size(view.length as i64));
+        self.details = format!("{width}×{height} · {}", format_size(view.length as i64));
         if view.pixels.is_none() {
             // The file was changed since it was copied, so the next frame asks once more.
             (picture.size, picture.bitmap, picture.asked) = (view.size, None, None);
@@ -208,25 +283,73 @@ impl App {
         let width = self.frame.sheet().width - 2.0 * PADDING;
         let (x, y) = (
             self.frame.sheet().x + PADDING,
-            self.frame.sheet().y + PADDING - 2.0 - scroll,
+            self.frame.sheet().y + PADDING - scroll,
         );
         match &mut preview.body {
-            Body::Text(document, layout) => {
-                let layout = layout.get_or_insert_with(|| {
-                    let is_short = document.runs.is_empty() && entry.length < 120;
-                    let style = if is_short { Style::Large } else { Style::Body };
-                    let layout = canvas.document(&document.text, style, width);
-                    canvas.format(&layout, &document.runs);
-                    layout
-                });
-                layout.fit(width);
-                preview.height = layout.height + 2.0 * PADDING;
+            Body::Text(document, layouts) => {
+                if layouts.is_empty() {
+                    let parts = if entry.rich {
+                        document.paragraphs()
+                    } else {
+                        vec![(document.text.as_str(), document.runs.clone())]
+                    };
+                    layouts.extend(parts.into_iter().map(|(text, runs)| {
+                        let layout = canvas.document(text, Style::Reading, width);
+                        canvas.format(&layout, &runs);
+                        layout
+                    }));
+                }
                 let color = if entry.kind == Kind::Link {
                     theme.accent
                 } else {
                     theme.text
                 };
-                canvas.clip(visible, |canvas| canvas.draw_layout(layout, x, y, color));
+                let mut y = y;
+                canvas.clip(visible, |canvas| {
+                    for layout in layouts.iter_mut() {
+                        layout.fit(width);
+                        if y < visible.bottom() && y + layout.height > visible.y {
+                            canvas.draw_layout(layout, x, y, color);
+                        }
+                        y += layout.height + BETWEEN_PARAGRAPHS;
+                    }
+                });
+                let top = self.frame.sheet().y + PADDING - scroll;
+                preview.height = y - BETWEEN_PARAGRAPHS - top + 2.0 * PADDING;
+            }
+            Body::Short(text, layout) => {
+                let ends_wide = text.ends_with(|end| "，。、；：！？".contains(end));
+                let is_link = entry.kind == Kind::Link;
+                let (style, space) = if is_link {
+                    (Style::Body, width - 32.0)
+                } else {
+                    (Style::Large, width - 8.0)
+                };
+                // Lines are only balanced for the width that the panel has now.
+                let text = layout.get_or_insert_with(|| canvas.document(text, style, space));
+                text.balance(space);
+                preview.height = 0.0;
+                let above = if is_link { 108.0 } else { 0.0 };
+                let sheet = self.frame.sheet();
+                // A little above the middle looks centered.
+                let y = sheet.y + (sheet.height - above - text.height) * 0.46;
+                if is_link {
+                    let (site, _) = split_link(&entry.preview);
+                    let middle = sheet.x + sheet.width / 2.0;
+                    let tile = rect(middle - 28.0, y, 56.0, 56.0);
+                    canvas.fill(tile, 14.0, theme.tinted);
+                    let letter = site_letter(site);
+                    canvas.text(&letter, Style::Title, tile, Align::Center, theme.accent);
+                    let line = rect(x, tile.bottom() + 16.0, width, 24.0);
+                    canvas.text(site, Style::Heading, line, Align::Center, theme.text);
+                }
+                let color = if is_link { theme.secondary } else { theme.text };
+                // More than half of a wide mark is empty, so the text would look shifted.
+                let shift = if ends_wide { style.size() * 0.6 } else { 0.0 };
+                let left = sheet.x + (sheet.width - text.width + shift) / 2.0;
+                canvas.clip(visible, |canvas| {
+                    canvas.draw_layout(text, left, y + above, color)
+                });
             }
             Body::Code(code, layout) => {
                 let layout = layout.get_or_insert_with(|| canvas.code_document(code, width));
@@ -241,7 +364,8 @@ impl App {
                 self.draw_color(canvas, *color);
             }
             Body::Image(picture) => {
-                let size = self.picture_size(picture.size, 1.0);
+                let stage = self.frame.sheet().inset(AROUND);
+                let size = self.picture_size(picture.size, 1.0, stage);
                 let pixels = size.map(|length| (length * self.scale).round() as u32);
                 // Decoding takes too long for every step while the panel changes its size.
                 let bitmap = |pixels: Pixels| canvas.create_bitmap(&pixels);
@@ -277,15 +401,11 @@ impl App {
                     }
                     _ => {}
                 }
-                preview.height = size[1] + 28.0;
+                preview.height = size[1] + 2.0 * AROUND;
                 let snap = |value: f32| (value * self.scale).round() / self.scale;
                 let area = rect(
-                    snap(self.frame.sheet().x + (self.frame.sheet().width - size[0]) / 2.0),
-                    snap(
-                        self.frame.sheet().y
-                            + ((self.frame.sheet().height - size[1]) / 2.0).max(14.0)
-                            - scroll,
-                    ),
+                    snap(stage.x + (stage.width - size[0]) / 2.0),
+                    snap(stage.y + ((stage.height - size[1]) / 2.0).max(0.0) - scroll),
                     size[0],
                     size[1],
                 );
@@ -294,15 +414,26 @@ impl App {
                     self.finish_preview(canvas, &entry, preview, scroll, clip);
                     return;
                 };
-                canvas.clip(visible, |canvas| canvas.bitmap(bitmap, area, 5.0));
+                let radius = picture_radius(size);
+                // Long ones move behind a frame.
+                let visible = area.intersect(&stage);
+                canvas.part(bitmap, area, visible, radius);
+                canvas.stroke(visible, radius, theme.outline, 1.0);
             }
-            Body::Files(files) => {
-                preview.height = FILE_ROW * files.len() as f32 + 16.0;
+            Body::Files(files, folder) => {
+                let above = if folder.is_some() { FOLDER_ROW } else { 0.0 };
+                preview.height = above + FILE_ROW * files.len() as f32 + 16.0;
+                let sheet = self.frame.sheet();
                 canvas.clip(visible, |canvas| {
-                    for (index, (path, exists)) in files.iter().enumerate() {
-                        let y = self.frame.sheet().y + 8.0 + FILE_ROW * index as f32 - scroll;
-                        if y > self.frame.sheet().y - FILE_ROW && y < self.frame.sheet().bottom() {
-                            self.draw_file(canvas, path, *exists, y);
+                    let top = sheet.y + 8.0 - scroll;
+                    if let Some(folder) = &folder {
+                        let row = rect(x, top, width, FOLDER_ROW - 4.0);
+                        self.draw_folder(canvas, folder, row);
+                    }
+                    for (index, file) in files.iter().enumerate() {
+                        let y = top + above + FILE_ROW * index as f32;
+                        if y > sheet.y - FILE_ROW && y < sheet.bottom() {
+                            self.draw_file(canvas, file, folder.is_some(), y);
                         }
                     }
                 });
@@ -311,12 +442,10 @@ impl App {
         self.finish_preview(canvas, &entry, preview, scroll, clip);
     }
 
-    /// Size of a picture on the sheet. It is enlarged up to `largest` times.
-    pub fn picture_size(&self, (width, height): (u32, u32), largest: f32) -> [f32; 2] {
-        let space = (
-            self.frame.sheet().width - 28.0,
-            self.frame.sheet().height - 28.0,
-        );
+    /// Size of a picture that is as large as fits into `area`. It is enlarged up to `largest`
+    /// times.
+    pub fn picture_size(&self, (width, height): (u32, u32), largest: f32, area: Rect) -> [f32; 2] {
+        let space = (area.width, area.height);
         let (width, height) = (
             width.max(1) as f32 / self.scale,
             height.max(1) as f32 / self.scale,
@@ -328,7 +457,28 @@ impl App {
         } else {
             across.min(space.1 / height)
         };
-        [width * factor, height * factor].map(|length| length.max(1.0))
+        // Whole pixels, so that all edges are sharp.
+        [width * factor, height * factor]
+            .map(|length| (length * self.scale).round().max(1.0) / self.scale)
+    }
+
+    /// When and where an entry was copied, in the same way as in the list.
+    pub fn draw_origin(&mut self, canvas: &mut Canvas, entry: &Entry, mut line: Rect) {
+        let theme = self.theme;
+        if let Some(id) = entry.source {
+            let area = rect(line.x, line.y, SOURCE_ICON, SOURCE_ICON);
+            match self.source_icon(canvas, id) {
+                Some(icon) => canvas.bitmap(&icon, canvas.snap(area), 0.0),
+                None => canvas.icon(Icon::File, SOURCE_ICON, area, theme.icon),
+            }
+            if let Some(name) = self.sources.get(&id).map(|source| source.name.clone()) {
+                self.explain(canvas, area.inset(-4.0), name);
+            }
+            line.x += SOURCE_ICON + BESIDE_ICON;
+            line.width -= SOURCE_ICON + BESIDE_ICON;
+        }
+        let time = describe_time(local_time(entry.time), local_time(now_ms()));
+        canvas.text(&time, Style::Caption, line, Align::Start, theme.tertiary);
     }
 
     /// Everything around the sheet.
@@ -341,33 +491,16 @@ impl App {
         clip: Rect,
     ) {
         let theme = self.theme;
-        canvas.stroke(self.frame.sheet(), RADIUS, theme.outline.fade(0.7), 1.0);
-        let track = rect(
-            self.frame.sheet().x,
-            self.frame.sheet().y + 8.0,
-            self.frame.sheet().width - 1.0,
-            self.frame.sheet().height - 14.0,
-        );
-        let height = preview.height * track.height / self.frame.sheet().height;
-        self.draw_scrollbar(
-            canvas,
-            track,
-            scroll * track.height / self.frame.sheet().height,
-            height,
-        );
+        canvas.stroke(self.frame.sheet(), RADIUS, theme.edge, 1.0);
         self.clip = clip;
+        self.draw_sheet_scrollbar(canvas, scroll, preview.height);
 
-        let back = rect(
-            self.frame.header().x - 6.0,
-            self.frame.header().y,
-            40.0,
-            40.0,
-        );
-        self.draw_header_button(canvas, back, Icon::Back, "返回", Action::Back);
+        let back = self.frame.back();
+        self.draw_header_button(canvas, back, Icon::Back, "返回\tEsc", Action::Back);
         // In the same order and place as in the list.
         let star = rect(
-            self.frame.header().right() - 34.0,
-            self.frame.header().y + 4.0,
+            self.frame.header().right() - 38.0,
+            self.frame.header().y + 3.0,
             32.0,
             32.0,
         );
@@ -378,130 +511,198 @@ impl App {
             (Icon::Delete, "删除", Action::Delete(id)),
         ];
         if can_change(entry) {
-            buttons.push((Icon::Change, "修改", Action::Change(id)));
+            buttons.push((Icon::Change, "修改\tCtrl+E", Action::Change(id)));
         }
         let mut start = star.x;
         for (icon, tip, action) in buttons {
-            start -= 34.0;
+            start -= 32.0;
             let area = rect(start, star.y, star.width, star.height);
             self.draw_icon_button(canvas, "preview", area, icon, tip, action);
         }
-        let source = entry.source.and_then(|id| self.sources.get(&id));
-        let title = source.map_or_else(|| "预览".to_owned(), |source| source.name.clone());
-        let mut x = back.right() + 6.0;
-        if let Some(icon) = entry.source.and_then(|id| self.source_icon(canvas, id)) {
-            canvas.bitmap(&icon, rect(x, self.frame.header().y + 8.0, 24.0, 24.0), 0.0);
-            x += 34.0;
-        }
-        let space = start - 6.0 - x;
-        canvas.text(
-            &title,
-            Style::Medium,
-            rect(x, self.frame.header().y + 1.0, space, 21.0),
-            Align::Start,
-            theme.text,
-        );
-        let time = describe_time(local_time(entry.time), local_time(now_ms()));
-        canvas.text(
-            &time,
-            Style::Caption,
-            rect(x, self.frame.header().y + 22.0, space, 16.0),
-            Align::Start,
-            theme.tertiary,
+        let x = back.right() + 1.0;
+        let header = self.frame.header();
+        let line = rect(x, header.y - 1.0, start - 6.0 - x, 22.0);
+        let title = describe(entry, &Look::of(entry));
+        canvas.text(&title, Style::Name, line, Align::Start, theme.text);
+        self.draw_origin(
+            canvas,
+            entry,
+            rect(x, header.y + 22.0, line.width + 5.0, 16.0),
         );
 
         let paste = rect(
-            self.frame.width - 14.0 - 92.0,
-            self.frame.height - 50.0,
-            92.0,
-            38.0,
+            self.frame.width - MARGIN - 104.0,
+            self.frame.height - MARGIN - BUTTON,
+            104.0,
+            BUTTON,
         );
         let action = Action::Paste(entry.id);
-        self.draw_button(canvas, paste, "粘贴", Button::Primary, action);
+        self.draw_button(canvas, paste, "粘贴\tEnter", Button::Primary, action);
         let other = match entry.kind {
             Kind::Link => Some(("打开链接", Action::OpenLink(entry.id))),
             _ if has_files(entry) => Some(("打开位置", Action::ShowInFolder(entry.id))),
-            _ if entry.rich => Some(("纯文本粘贴", Action::PastePlain(entry.id))),
+            _ if entry.rich => Some(("粘贴为纯文本", Action::PastePlain(entry.id))),
             _ => None,
         };
         let mut right = paste.x - 10.0;
         if let Some((label, action)) = other {
             let width = canvas.layout(label, Style::LabelMedium, 200.0, 1).width + 32.0;
             let button = rect(paste.x - 8.0 - width, paste.y, width, paste.height);
-            self.draw_button(canvas, button, label, Button::Plain, action);
+            self.draw_button(canvas, button, label, Button::Loose, action);
             right = button.x - 10.0;
         }
-        let details = rect(22.0, paste.y, right - 22.0, paste.height);
-        canvas.text(
-            &preview.details,
-            Style::Caption,
-            details,
-            Align::Start,
-            theme.tertiary,
-        );
+        let left = MARGIN + PADDING;
+        let details = rect(left, paste.y, right - left, paste.height);
+        draw_facts(canvas, &preview.details, details, theme.tertiary);
         self.preview = Some(preview);
     }
 
     fn draw_color(&mut self, canvas: &mut Canvas, color: Color) {
         let theme = self.theme;
+        let sheet = self.frame.sheet().inset(AROUND);
         // The values below it always have the same height.
-        let height = self.frame.sheet().height - 206.0;
         let swatch = rect(
-            self.frame.sheet().x + 14.0,
-            self.frame.sheet().y + 14.0,
-            self.frame.sheet().width - 28.0,
-            height,
+            sheet.x,
+            sheet.y,
+            sheet.width,
+            sheet.height - 4.0 * VALUE - AROUND,
         );
-        canvas.fill(swatch, 7.0, color);
-        canvas.stroke(swatch, 7.0, theme.outline, 1.0);
-        let [r, g, b] = [color.r, color.g, color.b].map(|value| (value * 255.0).round() as u8);
-        let (hue, saturation, lightness) = hsl(color);
-        let values = [
-            ("HEX", format!("#{r:02X}{g:02X}{b:02X}")),
-            ("RGB", format!("{r}, {g}, {b}")),
-            (
-                "HSL",
-                format!("{hue:.0}°, {saturation:.0}%, {lightness:.0}%"),
-            ),
-        ];
-        for (index, (name, value)) in values.iter().enumerate() {
+        canvas.fill(swatch, CORNER, color);
+        canvas.stroke(swatch, CORNER, theme.outline, 1.0);
+        for (index, (name, value)) in notations(color).iter().enumerate() {
             let row = rect(
-                swatch.x + 6.0,
-                swatch.bottom() + 22.0 + 44.0 * index as f32,
-                swatch.width - 12.0,
-                32.0,
+                swatch.x,
+                swatch.bottom() + AROUND + VALUE * index as f32,
+                swatch.width,
+                VALUE - 1.0,
             );
-            canvas.text(name, Style::Label, row, Align::Start, theme.tertiary);
-            canvas.text(value, Style::Medium, row, Align::End, theme.text);
+            let inner = row.inset(PADDING - AROUND);
+            let hover = self.hover(canvas, ("value", index), row);
             if index > 0 {
-                let line = rect(row.x, row.y - 6.0, row.width, 1.0);
+                let line = rect(inner.x, row.y - 1.0, inner.width, 1.0);
                 canvas.fill(line, 0.0, theme.divider);
             }
+            canvas.fill(row, 4.0, theme.tinted.fade(hover));
+            let label = row.offset(inner.x - row.x, 0.0);
+            let color = theme.tertiary.mix(theme.text, hover);
+            canvas.text(name, Style::Label, label, Align::Start, color);
+            let icon = rect(inner.right() - 16.0, row.y, 16.0, row.height);
+            canvas.icon(Icon::Copy, 16.0, icon, theme.icon.mix(theme.accent, hover));
+            let space = rect(inner.x, row.y, inner.width - 26.0, row.height);
+            canvas.text(value, Style::Body, space, Align::End, theme.text);
+            self.on_click(canvas, row, Action::Copy(value.clone()));
         }
     }
 
-    fn draw_file(&mut self, canvas: &mut Canvas, path: &Path, exists: bool, y: f32) {
+    /// The folder that all files are in, above them.
+    fn draw_folder(&mut self, canvas: &mut Canvas, folder: &Path, row: Rect) {
         let theme = self.theme;
-        let icon = rect(self.frame.sheet().x + 14.0, y + 8.0, 36.0, 36.0);
-        let opacity = canvas.opacity;
-        canvas.opacity *= if exists { 1.0 } else { 0.45 };
-        self.draw_file_icon(canvas, path, icon);
-        canvas.opacity = opacity;
-        let folder = path
-            .parent()
-            .map_or(String::new(), |folder| folder.display().to_string());
+        // In the columns of the icons and names below it.
+        let icon = rect(row.x, row.y, 36.0, row.height);
+        canvas.icon(Icon::Folder, 16.0, icon, theme.icon);
+        let line = rect(row.x + 48.0, row.y, row.width - 48.0, row.height);
+        let path = shorten_path(folder, |text| {
+            canvas.layout(text, Style::Label, 5000.0, 1).width <= line.width
+        });
+        canvas.text(&path, Style::Label, line, Align::Start, theme.secondary);
+        let line = rect(row.x, row.bottom() - 1.0, row.width, 1.0);
+        canvas.fill(line, 0.0, theme.divider);
+    }
+
+    /// `knows_folder` tells that the folder is written somewhere else.
+    fn draw_file(&mut self, canvas: &mut Canvas, file: &ListedFile, knows_folder: bool, y: f32) {
+        let theme = self.theme;
+        let sheet = self.frame.sheet();
+        let icon = rect(sheet.x + PADDING, y + 8.0, 36.0, 36.0);
+        self.draw_file_tile(canvas, &[&file.path], icon, !file.exists);
         let mut x = icon.right() + 12.0;
-        let right = self.frame.sheet().right() - 18.0;
-        let color = if exists { theme.text } else { theme.tertiary };
+        let right = sheet.right() - PADDING;
+        let color = if file.exists {
+            theme.text
+        } else {
+            theme.tertiary
+        };
         let name = rect(x, y + 6.0, right - x, 21.0);
-        canvas.text(&file_name(path), Style::Body, name, Align::Start, color);
-        if !exists {
+        let text = file_name(&file.path);
+        canvas.text(&text, Style::Body, name, Align::Start, color);
+        if !file.exists {
             let mark = rect(x, y + 28.0, 100.0, 16.0);
             x += canvas.text("已失效", Style::Caption, mark, Align::Start, theme.danger) + 9.0;
         }
         let line = rect(x, y + 28.0, right - x, 16.0);
-        canvas.text(&folder, Style::Caption, line, Align::Start, theme.tertiary);
+        let facts = if knows_folder {
+            file.facts.clone()
+        } else {
+            let folder = file.path.parent().unwrap_or(Path::new(""));
+            shorten_path(folder, |text| {
+                canvas.layout(text, Style::Caption, 5000.0, 1).width <= line.width
+            })
+        };
+        draw_facts(canvas, &facts, line, theme.tertiary);
     }
+
+    /// The scrollbar of a page whose sheet has content of this height. It is beside the sheet.
+    pub fn draw_sheet_scrollbar(&mut self, canvas: &mut Canvas, scroll: f32, height: f32) {
+        let sheet = self.frame.sheet();
+        let beside = rect(0.0, sheet.y, self.frame.width, sheet.height);
+        self.draw_scrollbar(canvas, beside, scroll, height);
+    }
+}
+
+/// Small pictures keep nearly all of their corners.
+pub fn picture_radius(size: [f32; 2]) -> f32 {
+    (size[0].min(size[1]) * 0.1).min(CORNER)
+}
+
+/// Facts with a dot between them, as in the list.
+fn describe(entry: &Entry, look: &Look) -> String {
+    let name = match look {
+        Look::Text(_) if entry.rich => "富文本",
+        Look::Text(_) => "文本",
+        Look::Code(_) => "代码",
+        Look::Color(..) => "颜色",
+        Look::Link(..) => "链接",
+        Look::Image if entry.height > entry.width * 2 => "长图",
+        Look::Image => "图片",
+        Look::Images => return format!("{} 张图片", entry.length),
+        Look::File => "文件",
+        Look::Files => return format!("{} 个文件", entry.length),
+    };
+    name.to_owned()
+}
+
+fn draw_facts(canvas: &mut Canvas, facts: &str, mut line: Rect, color: Color) {
+    for (index, fact) in facts.split(" · ").enumerate() {
+        if index > 0 {
+            draw_dot(canvas, line.x + 7.0, line.y + line.height / 2.0, color);
+            line = rect(line.x + 16.0, line.y, line.width - 16.0, line.height);
+        }
+        if line.width < 24.0 {
+            return;
+        }
+        let width = canvas.text(fact, Style::Caption, line, Align::Start, color);
+        line = rect(line.x + width, line.y, line.width - width, line.height);
+    }
+}
+
+/// A folder without its middle parts if all of it does not fit. The last ones tell folders apart.
+pub fn shorten_path(path: &Path, mut fits: impl FnMut(&str) -> bool) -> String {
+    let whole = path.display().to_string();
+    // The name of another computer begins with two of them.
+    let start = whole.len() - whole.trim_start_matches('\\').len();
+    let mut parts = whole[start..].split('\\').filter(|part| !part.is_empty());
+    let first = &whole[..start + parts.next().map_or(0, str::len)];
+    let parts: Vec<&str> = parts.collect();
+    if parts.is_empty() || fits(&whole) {
+        return whole;
+    }
+    let shorter = |count: usize| {
+        let last = parts[parts.len() - count..].join("\\");
+        // Fonts for Chinese have the ellipsis in the middle of the line.
+        format!("{first}\\...\\{last}")
+    };
+    let count = (1..parts.len()).rev().find(|count| fits(&shorter(*count)));
+    shorter(count.unwrap_or(1))
 }
 
 /// Hue in degrees, saturation and lightness in percent.
@@ -523,9 +724,74 @@ fn hsl(color: Color) -> (f32, f32, f32) {
     (hue * 60.0, saturation * 100.0, lightness * 100.0)
 }
 
+/// Brightness, chroma and hue in the way that matches how they are seen. The numbers come from
+/// <https://bottosson.github.io/posts/oklab/>.
+fn oklch(color: Color) -> (f32, f32, f32) {
+    let [r, g, b] = [color.r, color.g, color.b].map(|value| {
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    let brightness = 0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s;
+    let green_red = 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s;
+    let blue_yellow = 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s;
+    let chroma = green_red.hypot(blue_yellow);
+    // Greys have no hue, only rounding errors that look like one.
+    let hue = if chroma < 0.001 {
+        0.0
+    } else {
+        blue_yellow.atan2(green_red).to_degrees().rem_euclid(360.0)
+    };
+    (brightness, chroma, hue)
+}
+
+/// How well white and black texts can be read on a color, by the measure of the WCAG.
+fn contrast(color: Color) -> String {
+    let linear = |value: f32| match value {
+        ..=0.04045 => value / 12.92,
+        _ => ((value + 0.055) / 1.055).powf(2.4),
+    };
+    let light = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+    let (white, black) = (1.05 / (light + 0.05), (light + 0.05) / 0.05);
+    format!("对比度 白字 {white:.1} · 黑字 {black:.1}")
+}
+
+/// The names and values with which a color can be written.
+fn notations(color: Color) -> [(&'static str, String); 4] {
+    let [r, g, b] = [color.r, color.g, color.b].map(|value| (value * 255.0).round() as u8);
+    let (hue, saturation, lightness) = hsl(color);
+    let (brightness, chroma, angle) = oklch(color);
+    [
+        ("HEX", format!("#{r:02X}{g:02X}{b:02X}")),
+        ("RGB", format!("{r}, {g}, {b}")),
+        (
+            "HSL",
+            format!("{hue:.0}°, {saturation:.0}%, {lightness:.0}%"),
+        ),
+        (
+            "OKLCH",
+            format!("{:.1}% {chroma:.3} {angle:.0}°", brightness * 100.0),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_tell_how_well_texts_can_be_read_on_them() {
+        assert_eq!(
+            contrast(Color::hex(0xffffff)),
+            "对比度 白字 1.0 · 黑字 21.0"
+        );
+        assert_eq!(contrast(Color::hex(0x6e9bd8)), "对比度 白字 2.9 · 黑字 7.3");
+    }
 
     #[test]
     fn colors_are_described() {
@@ -536,6 +802,33 @@ mod tests {
         assert_eq!(describe(0xff0000), "0 100 50");
         assert_eq!(describe(0x4f6bed), "229 81 62");
         assert_eq!(describe(0x808080), "0 0 50");
+    }
+
+    #[test]
+    fn colors_are_described_as_they_are_seen() {
+        let describe = |value| {
+            let (brightness, chroma, hue) = oklch(Color::hex(value));
+            format!("{:.1} {chroma:.3} {hue:.0}", brightness * 100.0)
+        };
+        assert_eq!(describe(0xff0000), "62.8 0.258 29");
+        assert_eq!(describe(0x0000ff), "45.2 0.313 264");
+        assert_eq!(describe(0xffffff), "100.0 0.000 0");
+        assert_eq!(describe(0x000000), "0.0 0.000 0");
+    }
+
+    #[test]
+    fn long_folders_keep_their_ends() {
+        let shorten = |path: &str, most: usize| {
+            shorten_path(Path::new(path), |text| text.chars().count() <= most)
+        };
+        let path = r"C:\Users\me\Documents\2026\合同";
+        assert_eq!(shorten(path, 40), path);
+        assert_eq!(shorten(path, 26), r"C:\...\Documents\2026\合同");
+        assert_eq!(shorten(path, 15), r"C:\...\2026\合同");
+        assert_eq!(shorten(path, 3), r"C:\...\合同");
+        assert_eq!(shorten(r"\\server\share\a\b", 14), r"\\server\...\b");
+        assert_eq!(shorten(r"C:\", 1), r"C:\");
+        assert_eq!(shorten("", 1), "");
     }
 
     #[test]

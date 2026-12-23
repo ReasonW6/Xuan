@@ -8,33 +8,135 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 
 use super::app::{Action, App, Filter, Focus, is_down};
 use super::canvas::{Align, Bitmap, Canvas, Color, Edge, Rect, Style, rect};
+use super::canvas::{BOTTOM_FADE, MESSAGE_FADE, TOP_FADE};
 use super::edit::can_change;
 use super::icons::Icon;
 use super::loader::{Original, Request};
-use super::look::{CODE_LINES, Look};
+use super::look::{Look, excerpt, find_terms, fold, heading_length, shorten_link};
 use super::motion::{FAST, GENTLE, SMOOTH};
-use super::widgets::Tab;
-use crate::store::{Entry, Kind};
+use super::widgets::{MARGIN, OPENS, Tab, draw_dot, keys_width};
+use crate::image::Pixels;
+use crate::store::{Entry, Kind, PREVIEW_LENGTH};
 use crate::win::now_ms;
 
-/// Space between the panel and the surface of the selected entry.
-const EDGE: f32 = 8.0;
-const PADDING: f32 = 11.0;
-const LEFT: f32 = 22.0;
-const RADIUS: f32 = 11.0;
-/// How round pictures, tiles and code are.
+/// Space within the slip of an entry: above and below, and at the sides.
+const PADDING: f32 = 8.0;
+pub const SIDE: f32 = 14.0;
+const LEFT: f32 = MARGIN + SIDE;
+/// As round as the panel itself.
+pub const RADIUS: f32 = 8.0;
+/// How round tiles are.
 const INNER: f32 = 7.0;
-const GAP: f32 = 2.0;
+/// Pictures almost reach the edge of the slip, and their corners follow its corners.
+const INSET: f32 = 5.0;
+pub const CORNER: f32 = 4.0;
+/// Space between entries.
+const GAP: f32 = 6.0;
+/// Height of the line above entries that were only found because of their source.
+const HEADING: f32 = 26.0;
 /// Source and time below the content.
 const DETAILS: f32 = 16.0;
-const TILE: f32 = 38.0;
-/// Height of pictures compared to the width of the list, and how high they get at most.
-const PICTURE: f32 = 132.0 / 336.0;
-const MAX_PICTURE: f32 = 320.0;
+const TILE: f32 = 36.0;
+/// Icons of programs in small lines, and the space behind them.
+pub const SOURCE_ICON: f32 = 16.0;
+pub const BESIDE_ICON: f32 = 6.0;
+/// Space between two facts with a dot in its middle, and before the mark, which has none.
+const BETWEEN_FACTS: f32 = 12.0;
+const BESIDE_MARK: f32 = 7.0;
+/// Names of files are only cut off if this much of them is left.
+const LEAST_NAME: f32 = 90.0;
+
+/// What stands below the content of an entry, in this order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fact {
+    /// The program it was copied from. Its name is a tip.
+    Icon,
+    Time,
+    Missing,
+    File,
+    Extra,
+    /// Tells that the text has formatting.
+    Mark,
+}
+
+impl Fact {
+    const ALL: [Self; 6] = [
+        Self::Icon,
+        Self::Time,
+        Self::Missing,
+        Self::File,
+        Self::Extra,
+        Self::Mark,
+    ];
+}
+
+/// Where a fact stands in its line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    fact: Fact,
+    x: f32,
+    width: f32,
+    has_dot: bool,
+}
+
+/// Places the facts that have a width. Without enough space the details that the preview shows as
+/// well are left out. The program, the time and the mark always stay.
+fn arrange(widths: &[(Fact, f32)], space: f32) -> Vec<Place> {
+    const LEFT_OUT: [&[Fact]; 3] = [&[], &[Fact::Extra], &[Fact::Extra, Fact::File]];
+    let mut places = Vec::new();
+    for left_out in LEFT_OUT {
+        places.clear();
+        let mut x = 0.0;
+        for &(fact, width) in widths {
+            if width == 0.0 || left_out.contains(&fact) {
+                continue;
+            }
+            let before = places.last().map(|place: &Place| place.fact);
+            let has_dot = !matches!(
+                (before, fact),
+                (None | Some(Fact::Icon), _) | (_, Fact::Mark)
+            );
+            x += match before {
+                None => 0.0,
+                Some(Fact::Icon) => BESIDE_ICON,
+                Some(_) if has_dot => BETWEEN_FACTS,
+                Some(_) => BESIDE_MARK,
+            };
+            places.push(Place {
+                fact,
+                x,
+                width,
+                has_dot,
+            });
+            x += width;
+        }
+        let missing = x - space;
+        if missing <= 0.0 {
+            break;
+        }
+        // Only the names of files can be cut off, and nothing but the size stands behind them.
+        if let Some(file) = places.last_mut()
+            && file.fact == Fact::File
+            && file.width - missing >= LEAST_NAME
+        {
+            file.width -= missing;
+            break;
+        }
+    }
+    places
+}
+/// Height of pictures compared to the width of the list, and its limits. Large panels are for more
+/// entries, not for larger ones.
+const PICTURE: f32 = 0.22;
+const MIN_PICTURE: f32 = 76.0;
+const MAX_PICTURE: f32 = 144.0;
+/// Icons and other pictures up to this size in pixels are shown like files.
+const SMALL_PICTURE: i64 = 320;
+/// Height of the part in which long pictures fade out.
+const PAGE_END: f32 = 18.0;
 /// Several pictures of one entry stand side by side.
 const MOST_PICTURES: usize = 4;
 const BETWEEN_PICTURES: f32 = 4.0;
-const MAX_STRIP: f32 = 120.0;
 /// Distance between the buttons to the right of the details.
 const BUTTON: f32 = 26.0;
 
@@ -61,12 +163,18 @@ struct Framing {
     size: (u32, u32),
     area: (u32, u32, u32, u32),
     floating: bool,
+    /// It is so small that it is only shown beside its name.
+    is_tile: bool,
+}
+
+fn highest_picture(space: f32) -> f32 {
+    (space * PICTURE).clamp(MIN_PICTURE, MAX_PICTURE)
 }
 
 impl Framing {
     /// `space` is the width of the list.
     fn new(entry: &Entry, space: f32, scale: f32) -> Self {
-        let highest = (space * PICTURE).min(MAX_PICTURE);
+        let highest = highest_picture(space);
         if entry.width == 0 {
             // The picture is still being read. Most screenshots get this height.
             return Self {
@@ -74,6 +182,7 @@ impl Framing {
                 size: (1, 1),
                 area: (0, 0, 1, 1),
                 floating: true,
+                is_tile: false,
             };
         }
         let (width, height) = (
@@ -81,7 +190,21 @@ impl Framing {
             entry.height.max(1) as f32 / scale,
         );
         let ratio = width / height;
-        let is_long = ratio < 0.45;
+        let is_long = is_long(entry);
+        let pixels = |length: f32| ((length * scale).round() as u32).max(1);
+        let is_small = i64::from(entry.width.max(entry.height)) <= SMALL_PICTURE;
+        let shown = width * ((highest - 20.0) / height).min(1.0);
+        if is_small && (0.66..=1.5).contains(&ratio) && shown < space / 3.0 {
+            let factor = (TILE / width.max(height)).min(1.0);
+            let size = (pixels(width * factor), pixels(height * factor));
+            return Self {
+                height: TILE,
+                size,
+                area: (0, 0, size.0, size.1),
+                floating: true,
+                is_tile: true,
+            };
+        }
         let fills = width >= space * 0.8 && (is_long || ratio > 1.45) && ratio < 6.0;
         let (frame, factor, visible) = if fills {
             let frame = (space / ratio).min(highest);
@@ -96,7 +219,6 @@ impl Framing {
             let visible = (width * factor, (height * factor).min(space.1));
             ((visible.1 + 20.0).max(60.0), factor, visible)
         };
-        let pixels = |length: f32| ((length * scale).round() as u32).max(1);
         let size = (pixels(width * factor), pixels(height * factor));
         let part = (pixels(visible.0).min(size.0), pixels(visible.1).min(size.1));
         // Long pictures begin at the top, others show their middle.
@@ -106,6 +228,7 @@ impl Framing {
             size,
             area: ((size.0 - part.0) / 2, top, part.0, part.1),
             floating: !fills,
+            is_tile: false,
         }
     }
 }
@@ -115,11 +238,20 @@ impl App {
         self.frame.width - 2.0 * LEFT
     }
 
+    fn picture_width(&self) -> f32 {
+        self.frame.width - 2.0 * (MARGIN + INSET)
+    }
+
     /// Pictures that Windows cannot read are shown like other files.
     fn look(&self, entry: &Entry) -> Look {
         match Look::of(entry) {
             Look::Image if entry.kind == Kind::Files && self.unreadable.contains(&entry.id) => {
                 Look::File
+            }
+            Look::Text(text) => {
+                let width = self.text_width() / Style::Body.size();
+                let text = excerpt(&entry.preview, &self.terms, width).unwrap_or(text);
+                Look::Text(fold(&text, self.frame.most_lines().0 as usize))
             }
             look => look,
         }
@@ -128,29 +260,40 @@ impl App {
     /// Height of pictures that stand side by side.
     fn strip_height(&self) -> f32 {
         let gaps = BETWEEN_PICTURES * (MOST_PICTURES - 1) as f32;
-        ((self.text_width() - gaps) / MOST_PICTURES as f32).min(MAX_STRIP)
+        ((self.picture_width() - gaps) / MOST_PICTURES as f32)
+            .min(highest_picture(self.picture_width()))
     }
 
     fn content_height(&self, canvas: &mut Canvas, entry: &Entry) -> f32 {
         match self.look(entry) {
             Look::Text(text) => {
-                let lines = canvas.layout(&text, Style::Body, self.text_width(), 2);
-                lines.height + 5.0 + DETAILS
+                let lines = canvas.layout(
+                    &text,
+                    Style::Body,
+                    self.text_width(),
+                    self.frame.most_lines().0,
+                );
+                lines.height + 6.0 + DETAILS
             }
             Look::Code(code) => {
-                let lines = code.lines().count().min(CODE_LINES) as f32;
-                lines * Style::Code.line_height() + 18.0 + 8.0 + DETAILS
+                let lines = (code.lines().count() as u32).min(self.frame.most_lines().1);
+                lines as f32 * Style::Code.line_height() + 7.0 + DETAILS
             }
             Look::Image => {
-                Framing::new(entry, self.text_width(), self.scale).height + 8.0 + DETAILS
+                let framing = Framing::new(entry, self.picture_width(), self.scale);
+                if framing.is_tile {
+                    return TILE + 7.0;
+                }
+                framing.height + INSET - PADDING + 7.0 + DETAILS
             }
-            Look::Images => self.strip_height() + 8.0 + DETAILS,
-            Look::Color(..) | Look::Link(..) | Look::File | Look::Files => TILE,
+            Look::Images => self.strip_height() + INSET - PADDING + 7.0 + DETAILS,
+            // Two lines need a little more than the tile beside them.
+            Look::Color(..) | Look::Link(..) | Look::File | Look::Files => TILE + 7.0,
         }
     }
 
     fn measured_end(&self) -> f32 {
-        self.rows.last().map_or(4.0 - GAP, |row| row.bottom)
+        self.rows.last().map_or(2.0 - GAP, |row| row.bottom)
     }
 
     /// Measures entries from the top up to the one with this index.
@@ -162,7 +305,7 @@ impl App {
         }
     }
 
-    /// Entries get other heights when the width changes; the first visible one stays in place.
+    /// Entries get other heights when the panel changes; the first visible one stays in place.
     pub fn anchor_scroll(&mut self) {
         let first = self.rows.partition_point(|row| row.bottom <= self.scroll);
         if self.anchor.is_none()
@@ -182,7 +325,8 @@ impl App {
                 return;
             }
             let entry = &self.entries[self.shown[index]];
-            let top = bottom + GAP;
+            let has_heading = self.from_sources == Some(index);
+            let top = bottom + GAP + if has_heading { HEADING } else { 0.0 };
             let bottom = top + self.content_height(canvas, entry) + 2.0 * PADDING;
             self.rows.push(Row { top, bottom });
         }
@@ -193,7 +337,7 @@ impl App {
         let measured = self.rows.len();
         let end = self.rows.last().map_or(0.0, |row| row.bottom);
         let average = end / measured.max(1) as f32;
-        end + average * (self.shown.len() - measured) as f32 + EDGE
+        end + average * (self.shown.len() - measured) as f32 + MARGIN
     }
 
     /// Index of the entry that Ctrl+1 pastes: the first one that is completely visible.
@@ -208,15 +352,18 @@ impl App {
         let header = self.frame.header();
         self.draw_entries(canvas);
         let theme = self.theme;
-        let settings = rect(header.right() - 40.0, header.y, 40.0, 40.0);
-        let search = rect(header.x, header.y, header.width - 46.0, header.height);
+        let side = header.height;
+        // Its icon ends where the buttons of the entries do.
+        let settings = rect(header.right() - side - 3.0, header.y, side, side);
+        let search = rect(header.x, header.y, settings.x - 4.0 - header.x, side);
         let has_text = !self.search.display().is_empty();
         let right = if has_text { 38.0 } else { 14.0 };
-        self.draw_field(canvas, Focus::Search, search, "搜索", (38.0, right));
-        let glass = rect(search.x + 12.0, search.y, 18.0, search.height);
-        canvas.icon(Icon::Search, 18.0, glass, theme.icon);
+        let hint = "搜索内容、文件名或应用";
+        self.draw_field(canvas, Focus::Search, search, hint, (37.0, right));
+        let glass = rect(search.x + 12.0, search.y, 17.0, search.height);
+        canvas.icon(Icon::Search, 17.0, glass, theme.icon);
         if has_text {
-            let clear = rect(search.right() - 35.0, search.y + 5.0, 30.0, 30.0);
+            let clear = rect(search.right() - 33.0, search.y + 5.0, 28.0, 28.0);
             let action = Action::ClearSearch;
             self.draw_icon_button(canvas, "clear", clear, Icon::Close, "清除", action);
         }
@@ -243,6 +390,7 @@ impl App {
             ("文件", Filter::Files),
             ("收藏", Filter::Favorites),
         ] {
+            let padding = if filter == Filter::All { SIDE } else { padding };
             let width = canvas.layout(label, Style::Label, 100.0, 1).width + 2.0 * padding;
             tabs.push(Tab {
                 label: label.to_owned(),
@@ -260,12 +408,13 @@ impl App {
             Filter::Group(group) => self.group_name(group),
             _ => "分组".to_owned(),
         };
-        let space = row.right() - x - 4.0;
-        let around = 2.0 * padding + 15.0;
+        // In a wide panel it stays with the others.
+        let space = (row.right() - x - 4.0).min(200.0);
+        let around = 2.0 * padding + OPENS;
         let width = canvas.layout(&label, Style::Label, space - around, 1).width + around;
         tabs.push(Tab {
             label,
-            area: rect(row.right() - width, row.y, width, row.height),
+            area: rect((row.right() - width).min(x + 6.0), row.y, width, row.height),
             action: Action::GroupsMenu,
             opens: true,
         });
@@ -286,11 +435,11 @@ impl App {
             self.measure_up_to(canvas, self.selected);
             let row = &self.rows[self.selected];
             // The fading edges need some room.
-            let space = if self.selected == 0 { row.top } else { 16.0 };
+            let space = if self.selected == 0 { row.top } else { 14.0 };
             self.scroll = self
                 .scroll
                 .min(row.top - space)
-                .max(row.bottom + 16.0 - area.height);
+                .max(row.bottom + 14.0 - area.height);
         }
         if self.rows.len() == self.shown.len() {
             self.scroll = self.scroll.min(self.estimated_height() - area.height);
@@ -303,10 +452,7 @@ impl App {
 
         let clip = self.clip;
         self.clip = clip.intersect(&area);
-        // At rest, the shadow of the first entry may reach a little out of the list.
-        let above = (12.0 - scroll).max(0.0);
-        let visible = rect(area.x, area.y - above, area.width, area.height + above);
-        canvas.clip(visible, |canvas| {
+        canvas.clip(area, |canvas| {
             if self.shown.is_empty() {
                 self.draw_empty(canvas);
             } else {
@@ -314,9 +460,12 @@ impl App {
             }
         });
         if !self.shown.is_empty() {
-            canvas.fade_edge(area, Edge::Top, scroll / 12.0);
+            canvas.fade_edge(area, Edge::Top, TOP_FADE, scroll / 12.0);
             let below = height - area.height - scroll;
-            canvas.fade_edge(area, Edge::Bottom, below / 12.0);
+            canvas.fade_edge(area, Edge::Bottom, BOTTOM_FADE, below / 12.0);
+            // Entries make room for a message instead of ending beside it.
+            let message = self.motion.toggle("toast", self.toast.is_some(), SMOOTH);
+            canvas.fade_edge(area, Edge::Bottom, MESSAGE_FADE, message);
         }
         self.draw_scrollbar(canvas, area, scroll, height);
         self.clip = clip;
@@ -326,7 +475,11 @@ impl App {
         let area = self.frame.list();
         let theme = self.theme;
         let (title, text) = if !self.search.is_empty() {
-            ("没有找到", "换个词，或者切换到“全部”再试试")
+            let advice = match self.filter {
+                Filter::All => "换个词再试试",
+                _ => "换个词，或者切换到“全部”再试试",
+            };
+            ("没有找到", advice)
         } else {
             match self.filter {
                 Filter::All if self.settings.paused => ("已暂停记录", "可以在托盘图标或设置里继续"),
@@ -336,7 +489,7 @@ impl App {
                 Filter::Images => ("还没有图片", "复制的图片和截图会出现在这里"),
                 Filter::Files => ("还没有文件", "复制的文件会出现在这里"),
                 Filter::Favorites => ("还没有收藏", "点条目上的星标，就会一直保留"),
-                Filter::Group(_) => ("这个分组是空的", "右键点击条目，把它加进来"),
+                Filter::Group(_) => ("这个分组是空的", "加入这个分组的条目会显示在这里"),
             }
         };
         let is_new = self.search.is_empty() && self.filter == Filter::All && !self.settings.paused;
@@ -345,19 +498,26 @@ impl App {
             .approach(("empty", self.entrance), 0.0, 1.0, GENTLE);
         let opacity = canvas.opacity;
         canvas.opacity *= appear;
-        let y = area.y + area.height * 0.3 + 8.0 * (1.0 - appear);
+        let y = area.y + area.height * 0.34 + 8.0 * (1.0 - appear);
+        let middle = self.frame.width / 2.0;
         if is_new {
             let keys = ["Ctrl", "C"];
-            // Drawn once outside of the panel to find out how wide the keys are.
-            let width = 2.0 * self.frame.width
-                - self.draw_keys(canvas, &keys, 2.0 * self.frame.width, y, 34.0);
-            self.draw_keys(
-                canvas,
-                &keys,
-                (self.frame.width + width) / 2.0,
-                y - 34.0,
-                34.0,
-            );
+            let width = keys_width(canvas, &keys, 34.0);
+            self.draw_keys(canvas, &keys, middle + width / 2.0, y - 36.0, 34.0);
+        } else {
+            let icon = match self.filter {
+                _ if !self.search.is_empty() => Icon::Search,
+                Filter::All => Icon::Pause,
+                Filter::Text => Icon::PlainText,
+                Filter::Links => Icon::Link,
+                Filter::Images => Icon::Image,
+                Filter::Files => Icon::File,
+                Filter::Favorites => Icon::Star,
+                Filter::Group(_) => Icon::Folder,
+            };
+            let tile = rect(middle - 24.0, y - 64.0, 48.0, 48.0);
+            canvas.fill(tile, 14.0, theme.control);
+            canvas.icon(icon, 22.0, tile, theme.icon);
         }
         canvas.text(
             title,
@@ -383,6 +543,45 @@ impl App {
             .approach(("entrance", self.entrance), 0.0, 1.0, SMOOTH);
         let opacity = canvas.opacity;
 
+        let first = self.rows.partition_point(|row| row.bottom < scroll - 260.0);
+        let list = self.frame.list();
+        let slip = |app: &Self, canvas: &Canvas, y: f32, height: f32| {
+            let width = app.frame.width - 2.0 * MARGIN;
+            canvas.snap(rect(MARGIN, list.y + y - scroll, width, height))
+        };
+        let mut visible = Vec::new();
+        for index in first..self.rows.len() {
+            let Row { top, bottom } = self.rows[index];
+            if bottom < scroll - 40.0 {
+                continue;
+            }
+            if top > scroll + list.height + 40.0 {
+                break;
+            }
+            let entry = self.entries[self.shown[index]].clone();
+            // Entries start a little lower the further down they are, which lets them flow in.
+            let distance = (10.0 + 8.0 * visible.len() as f32) * (1.0 - settled);
+            let y = self
+                .motion
+                .follow(("entry", entry.id, self.arrangement), top, SMOOTH);
+            let area = slip(self, canvas, y + distance, bottom - top);
+            visible.push((index, entry, area));
+        }
+
+        canvas.opacity = opacity * settled;
+        let theme = self.theme;
+        // A mouse that only lies there while keys select entries means nothing.
+        let mut under_mouse = visible.iter().map(|(index, _, area)| (index, area));
+        let under_mouse = under_mouse
+            .find(|(_, area)| self.by_mouse && self.is_over(canvas, **area))
+            .map(|(index, _)| *index);
+        for (index, entry, area) in &visible {
+            let over = under_mouse == Some(*index);
+            let hover = self.motion.toggle(("over", entry.id), over, FAST);
+            canvas.fill(*area, RADIUS, theme.sheet.mix(theme.sheet_hover, hover));
+            let line = theme.edge.mix(theme.outline.fade(2.0), hover);
+            canvas.stroke(*area, RADIUS, line, 1.0);
+        }
         // One surface for all entries, which glides to the selected one.
         if let Some(row) = self.rows.get(self.selected) {
             let (top, height) = (row.top, row.bottom - row.top);
@@ -392,41 +591,24 @@ impl App {
             let height = self
                 .motion
                 .follow(("selection height", self.arrangement), height, SMOOTH);
-            canvas.opacity = opacity * settled;
-            let y = self.frame.list().y + top - scroll + 10.0 * (1.0 - settled);
-            let surface = rect(EDGE, y, self.frame.width - 2.0 * EDGE, height);
-            canvas.fill(surface, RADIUS, self.theme.tinted);
+            let surface = slip(self, canvas, top + 10.0 * (1.0 - settled), height);
+            canvas.fill(surface, RADIUS, theme.chosen);
+            canvas.stroke(surface, RADIUS, theme.ring, canvas.crisp(1.4));
         }
-
-        let first = self.rows.partition_point(|row| row.bottom < scroll - 260.0);
-        let mut order = 0;
-        for index in first..self.rows.len() {
-            let Row { top, bottom } = self.rows[index];
-            if bottom < scroll - 40.0 {
-                continue;
-            }
-            if top > scroll + self.frame.list().height + 40.0 {
-                break;
-            }
-            let entry = self.entries[self.shown[index]].clone();
-            // Entries start a little lower the further down they are, which lets them flow in.
-            let distance = (10.0 + 8.0 * order as f32) * (1.0 - settled);
-            order += 1;
-            let y = self
-                .motion
-                .follow(("entry", entry.id, self.arrangement), top, SMOOTH);
-            canvas.opacity = opacity * settled;
-            let area = rect(
-                EDGE,
-                self.frame.list().y + y - scroll + distance,
-                self.frame.width - 2.0 * EDGE,
-                bottom - top,
-            );
+        for (index, entry, area) in visible {
             let number = numbers
                 .and_then(|first| index.checked_sub(first))
                 .filter(|number| *number < 9)
                 .map(|number| number + 1);
-            self.draw_entry(canvas, &entry, area, index == self.selected, number);
+            if self.from_sources == Some(index) {
+                let line = rect(LEFT, area.y - 21.0, self.text_width(), 18.0);
+                let text = "来源应用匹配";
+                canvas.text(text, Style::Caption, line, Align::Start, theme.secondary);
+            }
+            // One entry at a time has buttons.
+            let has_buttons = index == under_mouse.unwrap_or(self.selected);
+            let number = number.map(|number| (number, index == self.selected));
+            self.draw_entry(canvas, &entry, area, has_buttons, number);
         }
         canvas.opacity = opacity;
     }
@@ -436,13 +618,10 @@ impl App {
         canvas: &mut Canvas,
         entry: &Entry,
         area: Rect,
-        selected: bool,
-        number: Option<usize>,
+        has_buttons: bool,
+        number: Option<(usize, bool)>,
     ) {
         let theme = self.theme;
-        let hover = self.hover(canvas, ("entry", entry.id), area);
-        let chosen = self.motion.toggle(("chosen", entry.id), selected, FAST);
-        canvas.fill(area, RADIUS, theme.hover.fade(hover * (1.0 - chosen)));
         self.on_click(canvas, area, Action::Paste(entry.id));
 
         let content = rect(
@@ -461,88 +640,166 @@ impl App {
         // Beside a tile, name and details share its height.
         let name = rect(
             content.x + TILE + 12.0,
-            content.y,
+            content.y + 1.0,
             self.text_width() - TILE - 12.0,
-            21.0,
+            20.0,
         );
-        let tile = rect(content.x, content.y, TILE, TILE);
+        let tile = rect(content.x, content.y + 3.5, TILE, TILE);
+        let picture = rect(
+            area.x + INSET,
+            area.y + INSET,
+            area.width - 2.0 * INSET,
+            details.y - 7.0 - area.y - INSET,
+        );
+        let owns_menu = self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.owner == Some(entry.id));
+        let has_buttons = has_buttons || owns_menu;
+        let active = self.motion.toggle(("buttons", entry.id), has_buttons, FAST);
         let mut line = details;
         let mut extra = String::new();
+        let mut gone = if missing { "已失效" } else { "" };
+        let mut file = None;
         match self.look(entry) {
             Look::Text(text) => {
-                let layout = canvas.layout(&text, Style::Body, self.text_width(), 2);
+                let found = find_terms(&text, &self.terms);
+                let width = self.text_width();
+                let lines = self.frame.most_lines().0;
+                let heading = if entry.rich && found.is_empty() {
+                    heading_length(&text, width / Style::Body.size())
+                } else {
+                    None
+                };
+                let layout = match heading {
+                    Some(length) => canvas.headed(&text, Style::Body, width, lines, length),
+                    None => canvas.layout_with(&text, Style::Body, width, lines, &found),
+                };
+                canvas.mark(&layout, content.x, content.y, &found, theme.found);
                 canvas.draw_layout(&layout, content.x, content.y, theme.text);
-                if entry.rich {
-                    extra = "富文本".to_owned();
-                }
             }
             Look::Code(code) => {
-                let lines = code.lines().count().min(CODE_LINES);
-                let height = lines as f32 * Style::Code.line_height();
-                let well = rect(content.x, content.y, self.text_width(), height + 18.0);
-                canvas.fill(well, INNER, theme.well);
-                let layout = canvas.code(&code, self.text_width() - 24.0, lines as u32);
-                canvas.draw_layout(&layout, well.x + 12.0, well.y + 9.0, theme.text);
-                if entry.rich {
-                    extra = "富文本".to_owned();
+                let lines = (code.lines().count() as u32).min(self.frame.most_lines().1);
+                let layout = canvas.code(&code, self.text_width(), lines);
+                let count = entry.preview.trim_end().lines().count();
+                if entry.preview.chars().count() >= PREVIEW_LENGTH {
+                    extra = format!("超过 {count} 行");
+                } else if count > lines as usize {
+                    extra = format!("{count} 行");
                 }
+                let found = find_terms(&code, &self.terms);
+                canvas.mark(&layout, content.x, content.y, &found, theme.found);
+                canvas.draw_layout(&layout, content.x, content.y, theme.text);
             }
             Look::Color(color, text) => {
                 canvas.fill(tile, INNER, color);
                 canvas.stroke(tile, INNER, theme.outline.fade(1.6), 1.0);
-                canvas.text(&text, Style::Medium, name, Align::Start, theme.text);
+                self.draw_found(canvas, &text, Style::Body, name, theme.text);
                 line = beside_tile(details);
             }
             Look::Link(site, rest) => {
                 canvas.fill(tile, INNER, theme.tinted);
                 let letter = site_letter(&site);
                 canvas.text(&letter, Style::Heading, tile, Align::Center, theme.accent);
-                let width = canvas.text(&site, Style::Medium, name, Align::Start, theme.text);
+                let width = self.draw_found(canvas, &site, Style::Body, name, theme.text);
                 let space = rect(name.x + width, name.y, name.width - width, name.height);
                 if space.width > 24.0 {
-                    canvas.text(&rest, Style::Body, space, Align::Start, theme.tertiary);
+                    let short = shorten_link(&rest, |text| {
+                        canvas.layout(text, Style::Body, 5000.0, 1).width <= space.width
+                    });
+                    // What was found stays visible.
+                    let found = |text: &str| find_terms(text, &self.terms).len();
+                    let rest = if found(&short) < found(&rest) {
+                        rest
+                    } else {
+                        short
+                    };
+                    self.draw_found(canvas, &rest, Style::Body, space, theme.tertiary);
                 }
                 line = beside_tile(details);
             }
             Look::Image => {
-                let frame = rect(
-                    content.x,
-                    content.y,
-                    self.text_width(),
-                    details.y - content.y - 8.0,
-                );
+                let is_tile = Framing::new(entry, self.picture_width(), self.scale).is_tile;
                 let opacity = canvas.opacity;
                 canvas.opacity *= if missing { 0.45 } else { 1.0 };
-                self.draw_picture(canvas, entry, frame);
+                let frame = if is_tile { tile } else { picture };
+                self.draw_picture(canvas, entry, frame, active);
                 canvas.opacity = opacity;
+                if entry.width > 0 {
+                    extra = format!("{}×{}", entry.width, entry.height);
+                }
+                if entry.height > entry.width * 2 {
+                    extra = format!("长图 {extra}");
+                }
+                let is_file = entry.kind == Kind::Files;
+                file = is_file.then(|| file_name(Path::new(entry.preview.trim())));
+                if is_tile {
+                    let color = if missing { theme.tertiary } else { theme.text };
+                    if let Some(file) = file.take() {
+                        self.draw_found(canvas, &file, Style::Body, name, color);
+                    } else {
+                        let width = canvas.text("图片 ", Style::Body, name, Align::Start, color);
+                        let rest = rect(name.x + width + 4.0, name.y, name.width, name.height);
+                        let size = std::mem::take(&mut extra);
+                        canvas.text(&size, Style::Body, rest, Align::Start, theme.secondary);
+                    }
+                    line = beside_tile(details);
+                }
             }
             Look::Images => {
-                let strip = rect(content.x, content.y, self.text_width(), self.strip_height());
                 let opacity = canvas.opacity;
                 canvas.opacity *= if missing { 0.45 } else { 1.0 };
-                self.draw_pictures(canvas, entry, strip);
+                self.draw_pictures(canvas, entry, picture);
                 canvas.opacity = opacity;
                 extra = format!("{} 张图片", entry.length);
             }
             Look::File | Look::Files => {
                 self.draw_files(canvas, entry, tile, name, missing);
+                gone = "";
                 line = beside_tile(details);
             }
         }
-        let owns_menu = self
-            .menu
-            .as_ref()
-            .is_some_and(|menu| menu.owner == Some(entry.id));
-        let active = if owns_menu { 1.0 } else { hover.max(chosen) };
         let buttons = rect(content.right(), details.y, 0.0, DETAILS);
-        let start = self.draw_buttons(canvas, entry, buttons, active, number);
-        self.draw_details(canvas, entry, line, start - 6.0, &extra, missing);
+        self.draw_buttons(canvas, entry, buttons, active, number);
+        let count = if can_change(entry) { 4.0 } else { 3.0 };
+        let kept = content.right() - 20.5 - BUTTON * count;
+        let end = match number {
+            Some(_) => content.right() - 28.0,
+            None if entry.favorite => content.right() - 26.0,
+            None => content.right(),
+        };
+        self.draw_details(
+            canvas,
+            entry,
+            line,
+            (end, kept),
+            (&extra, gone, file),
+            active,
+        );
     }
 
-    fn draw_picture(&mut self, canvas: &mut Canvas, entry: &Entry, frame: Rect) {
+    /// One line of text in which the words that are searched for are marked. Returns its width.
+    fn draw_found(
+        &self,
+        canvas: &mut Canvas,
+        text: &str,
+        style: Style,
+        area: Rect,
+        color: Color,
+    ) -> f32 {
+        let found = find_terms(text, &self.terms);
+        let layout = canvas.layout_with(text, style, area.width, 1, &found);
+        let y = area.y + (area.height - layout.height) / 2.0;
+        canvas.mark(&layout, area.x, y, &found, self.theme.found);
+        canvas.draw_layout(&layout, area.x, y, color);
+        layout.width
+    }
+
+    fn draw_picture(&mut self, canvas: &mut Canvas, entry: &Entry, frame: Rect, active: f32) {
         let theme = self.theme;
-        let framing = Framing::new(entry, self.text_width(), self.scale);
-        canvas.fill(frame, INNER, theme.well);
+        let framing = Framing::new(entry, self.picture_width(), self.scale);
+        let corner = if framing.is_tile { INNER } else { CORNER };
+        canvas.fill(frame, corner, theme.well);
         if entry.width == 0 {
             canvas.icon(Icon::Image, 24.0, frame, theme.icon);
             if self.examined.insert(entry.id) {
@@ -572,15 +829,14 @@ impl App {
         } else {
             frame
         };
-        let radius = if framing.floating { 3.0 } else { INNER };
+        let radius = if framing.floating { 3.0 } else { corner };
         canvas.bitmap(&picture, area, radius);
-        canvas.stroke(frame, INNER, theme.outline, 1.0);
-
-        let mut text = format!("{}×{}", entry.width, entry.height);
-        if entry.height > entry.width * 2 {
-            text = format!("长图 {text}");
+        if theme.dark {
+            // White pages would be the brightest thing in the panel.
+            let shade = Color::hex(0x000000).alpha(0.12 * (1.0 - active));
+            canvas.fill(frame, corner, shade);
         }
-        draw_label(canvas, &text, (frame.right() - 6.0, frame.bottom() - 6.0));
+        canvas.stroke(frame, corner, theme.outline, 1.0);
     }
 
     /// The first pictures of several files, each one filling a part of `strip`.
@@ -597,12 +853,12 @@ impl App {
         for (index, file) in files.iter().enumerate() {
             let x = strip.x + (width + BETWEEN_PICTURES) * index as f32;
             let cell = rect(x, strip.y, width, strip.height);
-            canvas.fill(cell, INNER, theme.well);
+            canvas.fill(cell, CORNER, theme.well);
             match self.file_icon(canvas, file) {
-                Some(picture) => canvas.cover(&picture, cell, INNER),
+                Some(picture) => canvas.cover(&picture, cell, CORNER),
                 None => canvas.icon(Icon::Image, 20.0, cell, theme.icon),
             }
-            canvas.stroke(cell, INNER, theme.outline, 1.0);
+            canvas.stroke(cell, CORNER, theme.outline, 1.0);
             let hidden = entry.length - files.len();
             if hidden > 0 && index + 1 == files.len() {
                 let corner = (cell.right() - 6.0, cell.bottom() - 6.0);
@@ -612,16 +868,24 @@ impl App {
     }
 
     fn picture(&mut self, canvas: &Canvas, entry: &Entry, framing: &Framing) -> Option<Bitmap> {
-        for (ticket, pixels) in std::mem::take(&mut self.loaded_pictures) {
+        for (ticket, mut pixels) in std::mem::take(&mut self.loaded_pictures) {
             // It may have been changed or drawn in another size since it was asked for.
-            let mut pictures = self.pictures.values_mut();
-            if let Some(picture) = pictures.find(|picture| picture.awaits == Some(ticket))
-                && let Ok(bitmap) = canvas.create_bitmap(&pixels)
-            {
-                *picture = ListPicture {
+            let mut pictures = self.pictures.iter();
+            let Some(id) = pictures
+                .find(|(_, picture)| picture.awaits == Some(ticket))
+                .map(|(id, _)| *id)
+            else {
+                continue;
+            };
+            if self.entry(id).is_some_and(is_long) {
+                fade_out(&mut pixels, PAGE_END * self.scale);
+            }
+            if let Ok(bitmap) = canvas.create_bitmap(&pixels) {
+                let picture = ListPicture {
                     bitmap: Some(bitmap),
                     awaits: None,
                 };
+                self.pictures.insert(id, picture);
             }
         }
         if let Some(picture) = self.pictures.get(&entry.id) {
@@ -643,7 +907,10 @@ impl App {
         use crate::image::{decode_premultiplied, resize};
         use crate::store::Format;
         let thumbnail = self.store.payload(entry.id, Format::Thumbnail).ok()??;
-        let bitmap = resize(&thumbnail, framing.size, framing.area).ok()?;
+        let mut bitmap = resize(&thumbnail, framing.size, framing.area).ok()?;
+        if is_long(entry) {
+            fade_out(&mut bitmap, PAGE_END * self.scale);
+        }
         let bitmap = canvas.create_bitmap(&bitmap).ok()?;
         let mut awaits = None;
         // Thumbnails of long pictures are too narrow, so the original replaces them soon.
@@ -686,41 +953,54 @@ impl App {
     ) {
         let theme = self.theme;
         let color = if missing { theme.tertiary } else { theme.text };
-        let files: Vec<&Path> = entry.preview.lines().take(4).map(Path::new).collect();
+        let files: Vec<&Path> = entry.preview.lines().take(2).map(Path::new).collect();
         let Some(first) = files.first() else { return };
+        self.draw_file_tile(canvas, &files, tile, missing);
+        let first = file_name(first);
+        // What follows the name stays visible however long that is, and beside the buttons.
+        let mut parts = Vec::new();
+        if entry.length > 1 {
+            let count = format!(" 等 {} 个文件", entry.length);
+            parts.push((count, Style::Body, theme.secondary));
+        }
+        if missing {
+            parts.push(("  已失效".to_owned(), Style::Caption, theme.danger));
+        }
+        let widths = parts
+            .iter()
+            .map(|(text, style, _)| canvas.layout(text, *style, 200.0, 1).width);
+        let widths: Vec<f32> = widths.collect();
+        let room = name.width - widths.iter().sum::<f32>();
+        let space = rect(name.x, name.y, room, name.height);
+        let mut x = name.x + self.draw_found(canvas, &first, Style::Body, space, color);
+        for ((text, style, color), width) in parts.iter().zip(widths) {
+            let area = rect(x, name.y, width + 2.0, name.height);
+            canvas.text(text, *style, area, Align::Start, *color);
+            x += width;
+        }
+    }
+
+    /// The icon of a file on a tile, or those of two files, one behind the other.
+    pub fn draw_file_tile(
+        &mut self,
+        canvas: &mut Canvas,
+        files: &[&Path],
+        tile: Rect,
+        missing: bool,
+    ) {
+        canvas.fill(tile, INNER, self.theme.well);
         let opacity = canvas.opacity;
-        let faded = opacity * if missing { 0.45 } else { 1.0 };
-        if entry.length == 1 {
-            canvas.opacity = faded;
-            self.draw_file_icon(canvas, first, tile);
-        } else {
-            // Several files look like an open box with the first ones inside.
-            canvas.fill(tile, INNER, theme.well);
-            canvas.opacity = faded;
-            for (index, file) in files.iter().enumerate() {
-                let (column, row) = ((index % 2) as f32, (index / 2) as f32);
-                let y = if files.len() < 3 {
-                    12.0
-                } else {
-                    5.5 + 14.5 * row
-                };
-                let area = rect(tile.x + 5.5 + 14.5 * column, tile.y + y, 12.5, 12.5);
-                self.draw_file_icon(canvas, file, area);
+        canvas.opacity *= if missing { 0.45 } else { 1.0 };
+        match files {
+            [file] => self.draw_file_icon(canvas, file, tile.inset(4.0)),
+            [first, second, ..] => {
+                let icon = rect(tile.x + 3.0, tile.y + 3.0, 21.0, 21.0);
+                self.draw_file_icon(canvas, second, icon.offset(9.0, 0.0));
+                self.draw_file_icon(canvas, first, icon.offset(0.0, 9.0));
             }
+            [] => {}
         }
         canvas.opacity = opacity;
-        let first = file_name(first);
-        if entry.length == 1 {
-            canvas.text(&first, Style::Medium, name, Align::Start, color);
-            return;
-        }
-        // The number stays visible however long the name is.
-        let count = format!(" 等 {} 个文件", entry.length);
-        let width = canvas.layout(&count, Style::Body, 200.0, 1).width;
-        let space = rect(name.x, name.y, name.width - width, name.height);
-        let used = canvas.text(&first, Style::Medium, space, Align::Start, color);
-        let rest = rect(name.x + used, name.y, width + 2.0, name.height);
-        canvas.text(&count, Style::Body, rest, Align::Start, theme.secondary);
     }
 
     pub fn draw_file_icon(&mut self, canvas: &mut Canvas, file: &Path, area: Rect) {
@@ -742,60 +1022,111 @@ impl App {
         }
     }
 
-    /// Time, source and what else is worth knowing, in one quiet line. From `end` on it is covered
-    /// by the buttons.
+    /// The icon of the source, the time and what is worth knowing, in one quiet line. From `end` on
+    /// it is covered by the buttons. `active` is 0 to 1 while the entry has them. The same few names
+    /// under all entries would be louder than what was copied, so the source is only an icon
+    /// otherwise.
     fn draw_details(
         &mut self,
         canvas: &mut Canvas,
         entry: &Entry,
         area: Rect,
-        end: f32,
-        extra: &str,
-        missing: bool,
+        (end, kept): (f32, f32),
+        (extra, missing, file): (&str, &str, Option<String>),
+        active: f32,
     ) {
-        const SPACE: f32 = 9.0;
         let theme = self.theme;
+        // Shown by all entries with a program, so that their texts begin at the same place.
+        let icon = entry.source.map(|id| self.source_icon(canvas, id));
+        let source = entry.source.and_then(|source| self.sources.get(&source));
+        let source = source.map_or_else(String::new, |source| source.name.clone());
         let time = describe_time(local_time(entry.time), local_time(now_ms()));
-        let mut x = area.x;
-        let mut texts = vec![(time.as_str(), theme.secondary)];
-        if missing {
-            texts.push(("已失效", theme.danger));
-        }
-        for (text, color) in texts {
-            let space = rect(x, area.y, (end - x).max(1.0), area.height);
-            x += canvas.text(text, Style::Caption, space, Align::Start, color) + SPACE;
-        }
-        if let Some(source) = entry.source {
-            if let Some(icon) = self.source_icon(canvas, source)
-                && x + 14.0 <= end
-            {
-                canvas.bitmap(&icon, rect(x, area.y + 1.0, 14.0, 14.0), 0.0);
-                x += 20.0;
+        let file = file.unwrap_or_default();
+        let text = |fact: Fact| match fact {
+            Fact::Icon => "",
+            Fact::Time => &time,
+            Fact::Missing => missing,
+            Fact::File => &file,
+            Fact::Extra => extra,
+            Fact::Mark if entry.rich => "富文本",
+            Fact::Mark => "",
+        };
+        let mut width = |fact: Fact| match fact {
+            Fact::Icon if icon.is_some() => SOURCE_ICON,
+            _ if text(fact).is_empty() => 0.0,
+            Fact::Mark => canvas.layout(text(fact), Style::Caption, 1000.0, 1).width + 10.0,
+            _ => canvas.layout(text(fact), Style::Caption, 1000.0, 1).width,
+        };
+        let widths = Fact::ALL.map(|fact| (fact, width(fact)));
+        let resting = arrange(&widths, end - area.x);
+        // Beside the buttons there may be less space.
+        let beside = arrange(&widths, (kept - 1.0).min(end) - area.x);
+
+        // On the color of the selection it needs more strength.
+        let is_chosen = self
+            .selected_entry()
+            .is_some_and(|other| other.id == entry.id);
+        let faint = if is_chosen {
+            theme.secondary
+        } else {
+            theme.tertiary
+        };
+        let opacity = canvas.opacity;
+        let middle = area.y + area.height / 2.0;
+        let both = |place: &Place| beside.contains(place);
+        let places = resting
+            .iter()
+            .map(|place| (place, if both(place) { 1.0 } else { 1.0 - active }))
+            .chain(
+                beside
+                    .iter()
+                    .filter(|place| !resting.contains(place))
+                    .map(|place| (place, active)),
+            );
+        for (place, strength) in places.filter(|(_, strength)| *strength > 0.0) {
+            canvas.opacity = opacity * strength;
+            let x = area.x + place.x;
+            if place.has_dot {
+                draw_dot(
+                    canvas,
+                    x - BETWEEN_FACTS / 2.0 - 1.0,
+                    middle,
+                    theme.tertiary,
+                );
             }
-            let name = self.sources.get(&source).map(|source| source.name.clone());
-            let extra_width = if extra.is_empty() {
-                0.0
-            } else {
-                canvas.layout(extra, Style::Caption, 300.0, 1).width + SPACE
-            };
-            // Only the name may be cut off. What follows it stays in place when buttons appear.
-            let space = (area.right() - BUTTON - x - extra_width).max(24.0);
-            if let Some(name) = name {
-                let layout = canvas.layout(&name, Style::Caption, space, 1);
-                let room = rect(x, area.y, space.min(end - x), area.height);
-                if room.width >= 24.0_f32.min(layout.width) {
-                    canvas.text(&name, Style::Caption, room, Align::Start, theme.tertiary);
+            let color = match place.fact {
+                Fact::Icon => {
+                    let area = rect(x, area.y, SOURCE_ICON, SOURCE_ICON);
+                    match icon.iter().flatten().next() {
+                        Some(icon) => canvas.bitmap(icon, canvas.snap(area), 0.0),
+                        None => canvas.icon(Icon::File, SOURCE_ICON, area, theme.icon),
+                    }
+                    self.explain(canvas, area.inset(-4.0), source.clone());
+                    continue;
                 }
-                x += layout.width + SPACE;
-            }
+                Fact::Mark => {
+                    let mark = canvas.snap(rect(x, area.y - 1.0, place.width, 18.0));
+                    canvas.fill(mark, CORNER, theme.tinted.fade(1.5));
+                    // In the dark, blue on blue is hard to read.
+                    let color = if theme.dark { theme.text } else { theme.accent };
+                    canvas.text(text(place.fact), Style::Caption, mark, Align::Center, color);
+                    continue;
+                }
+                Fact::Missing => theme.danger,
+                Fact::Time => theme.secondary,
+                Fact::File | Fact::Extra => faint,
+            };
+            let text = text(place.fact);
+            let found = match place.fact {
+                Fact::File => find_terms(text, &self.terms),
+                _ => Vec::new(),
+            };
+            let width = place.width + 1.0;
+            let layout = canvas.layout_with(text, Style::Caption, width, 1, &found);
+            canvas.mark(&layout, x, area.y, &found, theme.found);
+            canvas.draw_layout(&layout, x, area.y, color);
         }
-        if !extra.is_empty() {
-            let width = canvas.layout(extra, Style::Caption, 300.0, 1).width;
-            if x + width <= end {
-                let space = rect(x, area.y, width + 1.0, area.height);
-                canvas.text(extra, Style::Caption, space, Align::Start, theme.accent);
-            }
-        }
+        canvas.opacity = opacity;
     }
 
     /// Buttons at the right end of the details. Their places never change. Returns where they
@@ -806,39 +1137,45 @@ impl App {
         entry: &Entry,
         area: Rect,
         active: f32,
-        number: Option<usize>,
-    ) -> f32 {
+        number: Option<(usize, bool)>,
+    ) {
         let theme = self.theme;
-        let star = rect(area.x - 21.0, area.y - 5.0, BUTTON, BUTTON);
-        if let Some(number) = number {
-            let key = rect(area.x - 20.0, area.y - 2.0, 20.0, 20.0);
-            canvas.fill(key, 5.0, theme.primary);
-            canvas.text(
-                &number.to_string(),
-                Style::LabelMedium,
-                key,
-                Align::Center,
-                theme.on_primary,
-            );
-            return key.x;
+        let star = rect(area.x - 20.5, area.y - 6.0, BUTTON, 28.0);
+        if let Some((number, selected)) = number {
+            let number = number.to_string();
+            // In the place of the star, so that nothing moves.
+            let key = rect(area.x - 21.0, area.y - 1.0, 21.0, 18.0);
+            if selected {
+                canvas.fill(key, 4.0, theme.primary);
+                let color = theme.on_primary;
+                canvas.text(&number, Style::Caption, key, Align::Center, color);
+            } else {
+                // Together with its edge it is as large as the blue one.
+                let middle = key.y + key.height / 2.0;
+                self.draw_keys(canvas, &[&number], key.right() - 1.0, middle, 16.0);
+            }
+            return;
         }
         let opacity = canvas.opacity;
-        let mut start = if entry.favorite { star.x } else { area.x };
         canvas.opacity *= active;
         if active > 0.3 {
             let id = entry.id;
+            // Keys always refer to the entry that is chosen.
+            let is_chosen = self.selected_entry().is_some_and(|entry| entry.id == id);
             let mut buttons = vec![
                 (Icon::More, "更多", Action::EntryMenu(id)),
-                (Icon::Delete, "删除", Action::Delete(id)),
-                (Icon::Preview, "预览", Action::OpenPreview(id)),
+                (Icon::Delete, "删除\tDelete", Action::Delete(id)),
+                (Icon::Preview, "预览\tTab", Action::OpenPreview(id)),
             ];
             if can_change(entry) {
-                buttons.push((Icon::Change, "修改", Action::Change(id)));
+                buttons.push((Icon::Change, "修改\tCtrl+E", Action::Change(id)));
             }
-            start = star.x;
+            let mut start = star.x;
             for (icon, tip, action) in buttons {
                 start -= BUTTON;
-                let area = rect(start, star.y, BUTTON, BUTTON);
+                let (name, _) = tip.split_once('\t').unwrap_or((tip, ""));
+                let tip = if is_chosen { tip } else { name };
+                let area = rect(start, star.y, BUTTON, star.height);
                 self.draw_icon_button(canvas, id, area, icon, tip, action);
             }
         }
@@ -849,7 +1186,35 @@ impl App {
             self.draw_star(canvas, star, entry.id, entry.favorite);
         }
         canvas.opacity = opacity;
-        start
+    }
+}
+
+/// Long pictures begin at the top and are cut off below.
+fn is_long(entry: &Entry) -> bool {
+    (entry.width as f32) < 0.45 * entry.height as f32
+}
+
+/// Lets the last rows of a picture turn into the color at its lower edge, so that no line of text
+/// is cut in half and the picture is seen to go on.
+fn fade_out(pixels: &mut Pixels, rows: f32) {
+    let (width, height) = (pixels.width as usize, pixels.height as f32);
+    let Some(last) = pixels.data.rchunks_exact(width.max(1) * 4).next() else {
+        return;
+    };
+    // The one in the middle is the color of the page, even where the edge cuts through a text.
+    let edge: [f32; 4] = std::array::from_fn(|channel| {
+        let mut values: Vec<u8> = last.iter().skip(channel).step_by(4).copied().collect();
+        values.sort_unstable();
+        f32::from(values[width / 2])
+    });
+    for (index, row) in pixels.data.chunks_exact_mut(width * 4).enumerate() {
+        let left = ((height - index as f32 - 0.5) / rows).min(1.0);
+        if left < 1.0 {
+            for (index, channel) in row.iter_mut().enumerate() {
+                let edge = edge[index % 4];
+                *channel = (edge + (f32::from(*channel) - edge) * left).round() as u8;
+            }
+        }
     }
 }
 
@@ -863,7 +1228,7 @@ fn draw_label(canvas: &mut Canvas, text: &str, (right, bottom): (f32, f32)) {
 }
 
 /// The first letter of the name that a site is known by, like G for mail.google.com.
-fn site_letter(site: &str) -> String {
+pub fn site_letter(site: &str) -> String {
     let host = site.split([':', '/']).next().unwrap_or(site);
     let mut parts: Vec<&str> = host.split('.').collect();
     // The ending may have two parts, as in co.uk.
@@ -954,6 +1319,65 @@ mod tests {
     }
 
     #[test]
+    fn the_program_the_time_and_the_mark_always_stay() {
+        let widths = [
+            (Fact::Icon, 16.0),
+            (Fact::Time, 31.0),
+            (Fact::File, 0.0),
+            (Fact::Extra, 25.0),
+            (Fact::Mark, 46.0),
+        ];
+        let facts = |space: f32| -> Vec<Fact> {
+            let places = arrange(&widths, space);
+            places.iter().map(|place| place.fact).collect()
+        };
+        assert_eq!(
+            facts(300.0),
+            [Fact::Icon, Fact::Time, Fact::Extra, Fact::Mark]
+        );
+        assert_eq!(facts(120.0), [Fact::Icon, Fact::Time, Fact::Mark]);
+        assert_eq!(facts(10.0), [Fact::Icon, Fact::Time, Fact::Mark]);
+    }
+
+    #[test]
+    fn the_size_of_a_picture_makes_room_for_the_name_of_its_file() {
+        let widths = [
+            (Fact::Icon, 16.0),
+            (Fact::Time, 31.0),
+            (Fact::File, 150.0),
+            (Fact::Extra, 62.0),
+        ];
+        let last = |space: f32| {
+            let places = arrange(&widths, space);
+            let last = places.last().unwrap();
+            assert!(last.x + last.width <= space);
+            (places.len(), last.fact, last.width)
+        };
+        assert_eq!(last(300.0), (4, Fact::Extra, 62.0));
+        assert_eq!(last(220.0), (3, Fact::File, 150.0));
+        // The name is cut off as long as enough of it is left.
+        assert_eq!(last(165.0), (3, Fact::File, 100.0));
+        assert_eq!(last(150.0), (2, Fact::Time, 31.0));
+    }
+
+    #[test]
+    fn long_pictures_end_in_the_color_of_their_page() {
+        let (page, letter) = ([250, 250, 250, 255], [10, 10, 10, 255]);
+        let row = [page, letter, page, page].concat();
+        let mut pixels = Pixels {
+            width: 4,
+            height: 40,
+            data: row.repeat(40),
+        };
+        fade_out(&mut pixels, 10.0);
+        assert_eq!(pixels.data[..16], row);
+        assert_eq!(pixels.data[29 * 16..30 * 16], row);
+        let end = &pixels.data[39 * 16..];
+        assert_eq!(end[..4], page);
+        assert!(end[4] > 220 && end[7] == 255);
+    }
+
+    #[test]
     fn times_have_a_date_unless_it_was_today_or_yesterday() {
         let now = at(12, 22, 20);
         assert_eq!(describe_time(now, now), "20:05");
@@ -1030,7 +1454,7 @@ mod tests {
                     area: (x, y, w, h),
                     ..
                 } = framing(width, height, space, scale);
-                assert!((60.0..=MAX_PICTURE).contains(&frame), "{width}x{height}");
+                assert!((TILE..=MAX_PICTURE).contains(&frame), "{width}x{height}");
                 assert!(x + w <= size.0 && y + h <= size.1, "{width}x{height}");
                 assert!(w as f32 <= space * scale + 1.0);
                 assert!(h as f32 <= frame * scale + 1.0);
@@ -1039,6 +1463,17 @@ mod tests {
         assert!(!framing(1920, 1080, 336.0, 1.0).floating);
         assert!(!framing(720, 5200, 336.0, 1.0).floating);
         assert!(framing(900, 900, 336.0, 1.0).floating);
+        // Icons are shown beside their name, but not parts of a screenshot.
+        for ((width, height), is_tile) in [
+            ((320, 320), true),
+            ((16, 16), true),
+            ((900, 900), false),
+            ((300, 60), false),
+            ((480, 300), false),
+        ] {
+            let framing = framing(width, height, 336.0, 1.0);
+            assert_eq!(framing.is_tile, is_tile, "{width}x{height}");
+        }
         // Not read yet: as high as a screenshot.
         let unknown = framing(0, 0, 336.0, 1.0).height;
         assert_eq!(unknown, framing(1920, 1080, 336.0, 1.0).height);

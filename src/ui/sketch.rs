@@ -93,7 +93,9 @@ pub fn arrow(from: Point, to: Point, width: f32) -> Vec<Vec<Point>> {
     if length < 0.5 {
         return vec![vec![from, to]];
     }
-    let size = (width * 5.5).min(length * 0.6);
+    // Long arrows have larger heads.
+    let size = (length * 0.05).clamp(width * 5.5, width * 10.0);
+    let size = size.min(length * 0.6);
     let side = |angle: f32| {
         let (sin, cos) = angle.sin_cos();
         let (x, y) = (-dx / length * size, -dy / length * size);
