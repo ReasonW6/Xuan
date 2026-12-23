@@ -54,7 +54,12 @@ pub fn is_cut(entry: &Entry) -> bool {
 
 /// A text that tells whether it goes on. Otherwise a line that is cut off would look complete.
 pub fn with_end(text: &str, goes_on: bool) -> String {
-    format!("{text}{}", if goes_on { "…" } else { "" })
+    if goes_on {
+        // In a line of its own, the ellipsis would count as code without indentation.
+        format!("{}…", text.trim_end())
+    } else {
+        text.to_owned()
+    }
 }
 
 impl Look {
@@ -754,6 +759,17 @@ mod tests {
         let long = format!("let a = \"{}needle\";\nb();", "x".repeat(90));
         let part = code_excerpt(&long, &terms("needle"), fits);
         assert_eq!(part.as_deref(), Some("…xxxxxxxxneedle\";\nb();"));
+    }
+
+    #[test]
+    fn code_keeps_its_shape_wherever_it_is_cut_off() {
+        let code = "if a {\n            b();\n            c();\n        ";
+        let whole = tidy_code(code, 9);
+        for end in ["", " ", "\n", "\n    "] {
+            let cut = with_end(&(code.trim_end().to_owned() + end), true);
+            assert_eq!(tidy_code(&cut, 9), format!("{whole}…"), "{end:?}");
+        }
+        assert_eq!(with_end("a \n", false), "a \n");
     }
 
     #[test]
