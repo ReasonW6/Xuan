@@ -291,6 +291,10 @@ impl App {
 
     /// Makes room for changing a picture, as far as the screen allows.
     pub fn grow_for(&mut self, picture: (u32, u32)) -> Option<Growth> {
+        // A drag would go on from where the panel was.
+        if matches!(self.drag, Some(Drag::Window(_))) {
+            self.finish_drag();
+        }
         let before = self.window_area();
         let work = work_area(unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) });
         let sheet = self.frame.sheet();
@@ -312,6 +316,8 @@ impl App {
 
     /// Undoes [`grow_for`](Self::grow_for).
     pub fn shrink(&mut self, growth: Growth) {
+        // A drag would go on with the large panel, and its size would be remembered.
+        self.drag.take_if(|drag| matches!(drag, Drag::Window(_)));
         let RECT {
             left,
             top,

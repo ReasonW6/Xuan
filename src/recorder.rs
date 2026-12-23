@@ -4,6 +4,8 @@
 //! replaces it. Another one does what takes longer.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -59,9 +61,10 @@ impl Recorder {
     pub fn start(home: Home, settings: Settings, window: HWND) -> Self {
         let (jobs, queue) = channel();
         let (tasks, work) = channel();
+        let taken = Arc::new(AtomicU32::new(0));
         let listener = Listener {
             settings: settings.clone(),
-            sequence: 0,
+            taken: taken.clone(),
         };
         let listener = std::thread::spawn(move || listener.run(&queue, &tasks));
         let window = window.0 as isize;
@@ -74,6 +77,7 @@ impl Recorder {
                 window,
                 round: Round::default(),
                 pending: None,
+                taken,
             }
             .run(&work);
         });
@@ -97,7 +101,8 @@ impl Recorder {
 
 struct Listener {
     settings: Settings,
-    sequence: u32,
+    /// Number of the clipboard state that was taken last.
+    taken: Arc<AtomicU32>,
 }
 
 impl Listener {
@@ -125,16 +130,19 @@ impl Listener {
     /// What was copied, unless it is not to be recorded.
     fn take(&mut self, program: Option<PathBuf>, time: i64) -> Option<Copied> {
         let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence == self.sequence || clipboard::is_ours() {
+        if sequence == self.taken.load(Ordering::Acquire) || clipboard::is_ours() {
             return None;
         }
-        self.sequence = sequence;
         let is_excluded = |path: &PathBuf| self.settings.excludes(path);
-        if self.settings.paused || program.as_ref().is_some_and(is_excluded) {
-            return None;
-        }
-        Some(Copied {
-            content: clipboard::read().ok()?,
+        let copy = if self.settings.paused || program.as_ref().is_some_and(is_excluded) {
+            None
+        } else {
+            clipboard::read_copy().ok().flatten()
+        };
+        let sequence = copy.as_ref().map_or(sequence, |(_, sequence)| *sequence);
+        self.taken.store(sequence, Ordering::Release);
+        copy.map(|(content, _)| Copied {
+            content,
             program,
             time,
         })
@@ -162,6 +170,8 @@ struct Worker {
     window: HWND,
     round: Round,
     pending: Option<Pending>,
+    /// The same number as in the [`Listener`].
+    taken: Arc<AtomicU32>,
 }
 
 impl Worker {
@@ -213,8 +223,9 @@ impl Worker {
     }
 
     fn record(&mut self, copy: Copied) -> Result<()> {
-        // The user copied something new, which now is what Ctrl+V has to paste.
-        self.pending = None;
+        // What was copied after the last paste is what Ctrl+V has to paste. But this copy may have
+        // waited here since before that paste, and then it is what has to return.
+        self.pending = self.pending.take().filter(Pending::is_there);
         let (mut content, now) = (copy.content, copy.time);
         content.read_picture_file(self.settings.limit());
         let Some(entry) = content.into_entry()? else {
@@ -252,10 +263,22 @@ impl Worker {
         Ok(None)
     }
 
+    /// Gives the listener time to take what was copied a moment ago, before a paste replaces it.
+    fn wait_for_listener(&self) {
+        for _ in 0..5 {
+            let sequence = unsafe { GetClipboardSequenceNumber() };
+            if sequence == self.taken.load(Ordering::Acquire) || clipboard::is_ours() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn paste_next(&mut self) -> Result<()> {
         let Some((content, progress)) = self.next_content()? else {
             return Ok(());
         };
+        self.wait_for_listener();
         // Something newer may be there that is not recorded.
         let original = match self.pending.take().filter(Pending::is_there) {
             Some(pending) => pending.content,
@@ -331,13 +354,14 @@ mod tests {
             window,
             round: Round::default(),
             pending: None,
+            taken: Arc::default(),
         }
     }
 
     fn listener() -> Listener {
         Listener {
             settings: Settings::default(),
-            sequence: 0,
+            taken: Arc::default(),
         }
     }
 
@@ -354,6 +378,8 @@ mod tests {
             worker.record(copied).unwrap();
             clipboard::write(window, &text("ours")).unwrap();
             assert!(listener.take(None, 2000).is_none());
+            // The same if that happened after the listener had looked.
+            assert!(clipboard::read_copy().unwrap().is_none());
             copy("hidden");
             let secret = Some("c:\\SECRET.exe".into());
             assert!(listener.take(secret, 3000).is_none());
@@ -437,6 +463,25 @@ mod tests {
                 .map(|_| worker.next_content().unwrap().unwrap().0.text.unwrap())
                 .collect();
             assert_eq!(order, ["a", "a", "c", "a"]);
+        });
+    }
+
+    #[test]
+    fn a_copy_that_waited_behind_a_paste_returns_as_well() {
+        with_private_clipboard(|window| {
+            let (mut listener, mut worker) = (listener(), worker("recorder-waiting", window));
+            copy("last");
+            let waiting = listener.take(None, now_ms()).unwrap();
+            // The paste was asked for before the copy, so it comes first.
+            clipboard::write(window, &text("pasted")).unwrap();
+            worker.pending = Some(Pending {
+                content: text("last"),
+                due: Instant::now(),
+                sequence: unsafe { GetClipboardSequenceNumber() },
+            });
+            worker.record(waiting).unwrap();
+            worker.restore();
+            assert_eq!(clipboard::read().unwrap().text.as_deref(), Some("last"));
         });
     }
 

@@ -8,7 +8,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use super::KeyPress;
 use super::app::{Action, App, Focus, View};
 use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Place, Rect, Style, rect};
 use super::field::{Edit, Field};
@@ -22,6 +21,7 @@ use super::overlay::{Dialog, DialogKind};
 use super::preview::Preview;
 use super::sketch::{Area, Point, Sketch, Step, arrow, frame};
 use super::widgets::Button;
+use super::{Event, KeyPress};
 use crate::clipboard::Content;
 use crate::image::{self, Pixels};
 use crate::store::{Entry, Format, Kind};
@@ -61,6 +61,29 @@ pub enum Command {
     ApplyCrop,
     /// The picture, on which the mouse draws.
     Surface,
+}
+
+/// A picture that is being read to change it.
+pub struct Opening {
+    pub entry: i64,
+    ticket: u64,
+    /// The page on which the user wants that. `None` after they went on to something else.
+    pub from: Option<View>,
+}
+
+impl Opening {
+    /// The picture is still read, but does not open any more if the user does something else.
+    pub fn follow(&mut self, event: &Event) {
+        let goes_on = match event {
+            // A key that repeats may be the one that asked for the picture.
+            Event::Key(press) => !press.repeated,
+            Event::MouseDown(..) | Event::RightClick(..) => true,
+            _ => false,
+        };
+        if goes_on {
+            self.from = None;
+        }
+    }
 }
 
 pub struct Editor {
@@ -547,6 +570,12 @@ impl App {
         if !can_change(&entry) {
             return self.notify("文件不能在这里修改");
         }
+        let from = Some(self.view);
+        if let Some(opening) = self.opening.as_mut().filter(|opening| opening.entry == id) {
+            // Still being read since the user asked for it before.
+            opening.from = from;
+            return;
+        }
         let original = match entry.kind {
             Kind::Text | Kind::Link => {
                 if entry.length > MAX_LENGTH {
@@ -569,17 +598,25 @@ impl App {
             Kind::Files => Original::File(entry.preview.into()),
         };
         // Reading a picture can take a while. The page opens when that is done.
-        self.opening = Some((id, self.view));
-        self.loader.request(Request::Open(id, original));
+        let ticket = self.ticket();
+        self.opening = Some(Opening {
+            entry: id,
+            ticket,
+            from,
+        });
+        self.loader.request(Request::Open(ticket, original));
     }
 
     /// The picture that the user wants to change has been read.
-    pub fn picture_opened(&mut self, id: i64, picture: std::result::Result<Pixels, &str>) {
+    pub fn picture_opened(&mut self, ticket: u64, picture: std::result::Result<Pixels, &str>) {
+        let Some(opening) = self.opening.take_if(|opening| opening.ticket == ticket) else {
+            return;
+        };
         // Meanwhile the user may have done something else.
-        if self.opening != Some((id, self.view)) || self.entry(id).is_none() {
+        let id = opening.entry;
+        if opening.from != Some(self.view) || self.entry(id).is_none() {
             return;
         }
-        self.opening = None;
         match picture {
             Ok(pixels) => {
                 let body = PictureBody::new(Sketch::new(pixels));
@@ -1182,6 +1219,29 @@ fn draw_crop(canvas: &mut Canvas, area: Rect, [left, top, right, bottom]: [f32; 
 mod tests {
     use super::*;
     use crate::ui::field::Key;
+
+    #[test]
+    fn a_picture_opens_while_its_key_is_held() {
+        let mut opening = Opening {
+            entry: 1,
+            ticket: 1,
+            from: Some(View::List),
+        };
+        let press = |repeated| {
+            Event::Key(KeyPress {
+                key: VK_E,
+                repeated,
+                shift: false,
+                control: true,
+                alt: false,
+            })
+        };
+        opening.follow(&Event::MouseMove(1.0, 1.0));
+        opening.follow(&press(true));
+        assert!(opening.from.is_some());
+        opening.follow(&press(false));
+        assert!(opening.from.is_none());
+    }
 
     const PICTURE: (f32, f32) = (100.0, 50.0);
 

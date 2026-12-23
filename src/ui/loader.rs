@@ -1,6 +1,10 @@
-//! Slow lookups on a separate thread, so the panel never waits for a disk or network drive.
+//! Slow lookups on separate threads, so the panel never waits for a disk or network drive.
+//!
+//! By the time an answer arrives, the entry may have changed. Answers about pictures carry the
+//! ticket of their request, so that late ones can be told from those that still are awaited.
 
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
@@ -14,7 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
 use super::LOADED;
-use crate::clipboard::{Content, Refusal, exists, is_on_network, is_too_large, read_picture};
+use crate::clipboard::{
+    Content, Refusal, exists, is_in_cloud, is_on_network, is_too_large, read_picture,
+};
 use crate::image::{self, Pixels};
 use crate::store::{Kind, Limit, NewEntry};
 use crate::win::{Result, initialize_com};
@@ -45,14 +51,21 @@ pub enum Request {
     SourceIcon(i64, PathBuf),
     /// Icon or thumbnail of a file.
     FileIcon(PathBuf),
-    /// Part of the picture of an entry: the size to scale it to and the area to keep.
-    Picture(i64, Original, (u32, u32), (u32, u32, u32, u32)),
+    /// Part of a picture for the list: the size to scale it to and the area to keep.
+    Picture(u64, Original, (u32, u32), (u32, u32, u32, u32)),
     /// The picture file that an entry consists of, which is not in the history yet.
     PictureFile(i64, PathBuf, Limit),
-    /// The picture file of an entry in this size, for the preview.
-    View(i64, PathBuf, (u32, u32)),
-    /// The whole picture of an entry, to change it.
-    Open(i64, Original),
+    /// A picture file for the preview.
+    View {
+        ticket: u64,
+        path: PathBuf,
+        /// The size that the picture is thought to have.
+        expected: (u32, u32),
+        /// The size to scale it to if that is right.
+        size: (u32, u32),
+    },
+    /// A whole picture, to change it.
+    Open(u64, Original),
     /// Which files of an entry no longer exist.
     MissingFiles(i64, Vec<PathBuf>),
     /// Anything else that takes long; the result is passed on.
@@ -75,10 +88,11 @@ pub enum PictureFile {
 impl PictureFile {
     fn read(path: PathBuf, limit: Limit) -> Self {
         match read_picture(&path, limit) {
-            Ok(file) => {
+            Ok((file, stamp)) => {
                 let content = Content {
                     files: vec![path],
                     original: Some(file),
+                    stamp: Some(stamp),
                     ..Default::default()
                 };
                 match content.into_entry() {
@@ -102,6 +116,31 @@ impl PictureFile {
     }
 }
 
+/// A picture file as it is now.
+pub struct View {
+    pub size: (u32, u32),
+    /// Length of the file.
+    pub length: u64,
+    /// `None` if the picture has another size than was expected.
+    pub pixels: Option<Pixels>,
+}
+
+impl View {
+    fn read(path: &Path, expected: (u32, u32), (width, height): (u32, u32)) -> Result<Self> {
+        if is_in_cloud(path) {
+            return Err("尚未下载".into());
+        }
+        let size = image::size_of(path)?;
+        let area = (0, 0, width, height);
+        let pixels = (size == expected).then(|| image::resize(path, (width, height), area));
+        Ok(Self {
+            size,
+            length: std::fs::metadata(path)?.len(),
+            pixels: pixels.transpose()?,
+        })
+    }
+}
+
 fn open(original: &Original) -> std::result::Result<Pixels, &'static str> {
     if let Original::File(path) = original
         && !exists(path)
@@ -118,22 +157,38 @@ pub enum Loaded {
     /// The icon as pixels to draw and as a file to keep.
     SourceIcon(i64, Option<(Pixels, Vec<u8>)>),
     FileIcon(PathBuf, Option<Pixels>),
-    Picture(i64, Option<Pixels>),
+    Picture(u64, Option<Pixels>),
     PictureFile(i64, PictureFile),
-    /// The pixels for the preview and the size of the file.
-    View(i64, Option<(Pixels, u64)>),
-    Open(i64, std::result::Result<Pixels, &'static str>),
+    View(u64, Option<View>),
+    Open(u64, std::result::Result<Pixels, &'static str>),
     MissingFiles(i64, bool),
     Task(Done),
 }
 
+/// Requests that wait for each other.
+#[derive(Debug, PartialEq)]
+enum Lane {
+    Quick,
+    /// Whole pictures. They need a lot of memory, so there is only one at a time.
+    Large,
+    /// A drive that is gone can take minutes to say so, and nothing else may wait for that.
+    Network,
+}
+
 impl Request {
-    /// Whether this may take so long that nothing else should wait for it.
-    fn is_slow(&self) -> bool {
+    fn lane(&self) -> Lane {
+        let files = match self {
+            Self::View { path, .. } | Self::Open(_, Original::File(path)) => slice::from_ref(path),
+            Self::PictureFile(_, path, _) | Self::FileIcon(path) => slice::from_ref(path),
+            Self::MissingFiles(_, files) => files,
+            _ => &[],
+        };
         match self {
-            Self::View(..) | Self::Open(..) | Self::Picture(_, Original::File(_), ..) => true,
-            Self::PictureFile(_, path, _) => is_on_network(path),
-            _ => false,
+            _ if files.iter().any(|file| is_on_network(file)) => Lane::Network,
+            Self::View { .. } | Self::Open(..) | Self::Picture(_, Original::File(_), ..) => {
+                Lane::Large
+            }
+            _ => Lane::Quick,
         }
     }
 
@@ -151,26 +206,60 @@ impl Request {
                 let icon = shell_image(&path, size, SIIGBF_RESIZETOFIT);
                 Loaded::FileIcon(path, icon.ok().map(|(pixels, _)| pixels))
             }
-            Self::Picture(id, original, size, area) => {
-                // The list is no reason to load a whole file from a network drive.
-                let is_far = matches!(&original, Original::File(path) if is_on_network(path));
+            Self::Picture(ticket, original, size, area) => {
+                // The list is no reason to load a whole file from somewhere else.
+                let is_far = matches!(
+                    &original,
+                    Original::File(path) if is_on_network(path) || is_in_cloud(path)
+                );
                 let picture = (!is_far).then(|| image::resize(&original, size, area).ok());
-                Loaded::Picture(id, picture.flatten())
+                Loaded::Picture(ticket, picture.flatten())
             }
             Self::PictureFile(id, path, limit) => {
                 Loaded::PictureFile(id, PictureFile::read(path, limit))
             }
-            Self::View(id, path, size) => {
-                let picture = image::resize(path.as_path(), size, (0, 0, size.0, size.1)).ok();
-                let length = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
-                Loaded::View(id, picture.map(|pixels| (pixels, length)))
-            }
-            Self::Open(id, original) => Loaded::Open(id, open(&original)),
+            Self::View {
+                ticket,
+                path,
+                expected,
+                size,
+            } => Loaded::View(ticket, View::read(&path, expected, size).ok()),
+            Self::Open(ticket, original) => Loaded::Open(ticket, open(&original)),
             Self::MissingFiles(id, files) => {
                 Loaded::MissingFiles(id, !files.iter().all(|file| exists(file)))
             }
             Self::Task(task) => Loaded::Task(task()),
         }
+    }
+}
+
+/// Performs requests and tells the panel about it.
+#[derive(Clone)]
+struct Clerk {
+    results: Sender<Loaded>,
+    window: isize,
+}
+
+impl Clerk {
+    fn work(self, requests: impl IntoIterator<Item = Request> + Send + 'static) {
+        std::thread::spawn(move || {
+            initialize_com();
+            for request in requests {
+                if self.results.send(request.perform()).is_err() {
+                    return;
+                }
+                let window = Some(HWND(self.window as *mut _));
+                unsafe {
+                    let _ = PostMessageW(window, LOADED, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    fn queue(&self) -> Sender<Request> {
+        let (sender, requests) = channel();
+        self.clone().work(requests);
+        sender
     }
 }
 
@@ -181,30 +270,24 @@ pub struct Loader {
 
 impl Loader {
     pub fn start(window: HWND) -> Self {
-        let (requests, queue) = channel::<Request>();
         let (sender, results) = channel();
-        let window = window.0 as isize;
+        let clerk = Clerk {
+            results: sender,
+            window: window.0 as isize,
+        };
+        let (requests, queue) = channel::<Request>();
+        // Even asking what kind of drive a file is on may take a moment.
         std::thread::spawn(move || {
-            initialize_com();
+            let (quick, large) = (clerk.queue(), clerk.queue());
             for request in queue {
-                let is_slow = request.is_slow();
-                let sender = sender.clone();
-                let perform = move || {
-                    if sender.send(request.perform()).is_ok() {
-                        let window = Some(HWND(window as *mut _));
-                        unsafe {
-                            let _ = PostMessageW(window, LOADED, WPARAM(0), LPARAM(0));
-                        }
+                let _ = match request.lane() {
+                    Lane::Quick => quick.send(request),
+                    Lane::Large => large.send(request),
+                    Lane::Network => {
+                        clerk.clone().work([request]);
+                        Ok(())
                     }
                 };
-                if is_slow {
-                    std::thread::spawn(move || {
-                        initialize_com();
-                        perform();
-                    });
-                } else {
-                    perform();
-                }
             }
         });
         Self { requests, results }
@@ -232,5 +315,41 @@ fn shell_image(path: &Path, length: i32, flags: SIIGBF) -> Result<(Pixels, Vec<u
         let result = image::from_shell_bitmap(bitmap);
         let _ = DeleteObject(bitmap.into());
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::test_dir;
+
+    #[test]
+    fn nothing_waits_for_the_network() {
+        let share = || PathBuf::from("\\\\server\\share\\a.png");
+        let local = || PathBuf::from("C:\\a.png");
+        let open = |path| Request::Open(1, Original::File(path));
+        assert_eq!(open(share()).lane(), Lane::Network);
+        assert_eq!(open(local()).lane(), Lane::Large);
+        assert_eq!(Request::Open(1, Original::Data(vec![])).lane(), Lane::Large);
+        let missing = |files| Request::MissingFiles(1, files).lane();
+        assert_eq!(missing(vec![local(), share()]), Lane::Network);
+        assert_eq!(missing(vec![local()]), Lane::Quick);
+    }
+
+    #[test]
+    fn a_view_tells_that_the_picture_has_another_size() {
+        initialize_com();
+        let file = test_dir("loader-view").join("a.png");
+        let pixels = Pixels {
+            width: 4,
+            height: 2,
+            data: vec![255; 32],
+        };
+        std::fs::write(&file, image::encode_png(&pixels).unwrap()).unwrap();
+        let view = View::read(&file, (4, 2), (2, 1)).unwrap();
+        let pixels = view.pixels.unwrap();
+        assert_eq!((view.size, pixels.width, pixels.height), ((4, 2), 2, 1));
+        let view = View::read(&file, (40, 40), (20, 20)).unwrap();
+        assert!(view.size == (4, 2) && view.pixels.is_none() && view.length > 0);
     }
 }

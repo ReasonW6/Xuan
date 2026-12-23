@@ -38,6 +38,15 @@ const MAX_STRIP: f32 = 120.0;
 /// Distance between the buttons to the right of the details.
 const BUTTON: f32 = 26.0;
 
+/// A picture as it is drawn in the list.
+#[derive(Default)]
+pub struct ListPicture {
+    /// `None` if it cannot be shown.
+    bitmap: Option<Bitmap>,
+    /// The ticket under which the loader makes a better one.
+    awaits: Option<u64>,
+}
+
 /// Where an entry is in the list.
 pub struct Row {
     pub top: f32,
@@ -109,7 +118,9 @@ impl App {
     /// Pictures that Windows cannot read are shown like other files.
     fn look(&self, entry: &Entry) -> Look {
         match Look::of(entry) {
-            Look::Image if self.unreadable.contains(&entry.id) => Look::File,
+            Look::Image if entry.kind == Kind::Files && self.unreadable.contains(&entry.id) => {
+                Look::File
+            }
             look => look,
         }
     }
@@ -601,28 +612,40 @@ impl App {
     }
 
     fn picture(&mut self, canvas: &Canvas, entry: &Entry, framing: &Framing) -> Option<Bitmap> {
-        for (id, pixels) in std::mem::take(&mut self.loaded_pictures) {
-            if let Some(Some(picture)) = self.pictures.get_mut(&id)
+        for (ticket, pixels) in std::mem::take(&mut self.loaded_pictures) {
+            // It may have been changed or drawn in another size since it was asked for.
+            let mut pictures = self.pictures.values_mut();
+            if let Some(picture) = pictures.find(|picture| picture.awaits == Some(ticket))
                 && let Ok(bitmap) = canvas.create_bitmap(&pixels)
             {
-                *picture = bitmap;
+                *picture = ListPicture {
+                    bitmap: Some(bitmap),
+                    awaits: None,
+                };
             }
         }
         if let Some(picture) = self.pictures.get(&entry.id) {
-            return picture.clone();
+            return picture.bitmap.clone();
         }
         let picture = self.make_picture(canvas, entry, framing);
-        self.pictures.insert(entry.id, picture.clone());
-        picture
+        let picture = picture.unwrap_or_default();
+        let bitmap = picture.bitmap.clone();
+        self.pictures.insert(entry.id, picture);
+        bitmap
     }
 
-    fn make_picture(&self, canvas: &Canvas, entry: &Entry, framing: &Framing) -> Option<Bitmap> {
+    fn make_picture(
+        &mut self,
+        canvas: &Canvas,
+        entry: &Entry,
+        framing: &Framing,
+    ) -> Option<ListPicture> {
         use crate::image::{decode_premultiplied, resize};
         use crate::store::Format;
-        let read = |format| self.store.payload(entry.id, format).ok().flatten();
-        let thumbnail = read(Format::Thumbnail)?;
+        let thumbnail = self.store.payload(entry.id, Format::Thumbnail).ok()??;
         let bitmap = resize(&thumbnail, framing.size, framing.area).ok()?;
         let bitmap = canvas.create_bitmap(&bitmap).ok()?;
+        let mut awaits = None;
         // Thumbnails of long pictures are too narrow, so the original replaces them soon.
         let width = decode_premultiplied(&thumbnail).map_or(0, |pixels| pixels.width);
         if width < framing.size.0.min(entry.width) * 9 / 10 {
@@ -636,15 +659,17 @@ impl App {
                     .map(Original::Data),
             };
             if let Some(original) = original {
-                self.loader.request(Request::Picture(
-                    entry.id,
-                    original,
-                    framing.size,
-                    framing.area,
-                ));
+                let ticket = self.ticket();
+                let (size, area) = (framing.size, framing.area);
+                self.loader
+                    .request(Request::Picture(ticket, original, size, area));
+                awaits = Some(ticket);
             }
         }
-        Some(bitmap)
+        Some(ListPicture {
+            bitmap: Some(bitmap),
+            awaits,
+        })
     }
 
     fn draw_files(

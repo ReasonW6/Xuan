@@ -247,8 +247,9 @@ impl Store {
     }
 
     /// Adds the picture to an entry that was only a file so far. If the history has this picture
-    /// already, that entry takes over the star and groups of this one. Returns the entry with the
-    /// picture, or `None` if the file entry is gone or was changed meanwhile.
+    /// already, both become one, which keeps the id of the picture and the content of the later
+    /// copy. The file is kept in any case. Returns the entry with the picture, or `None` if the
+    /// file entry is gone or was changed meanwhile.
     pub fn complete(&mut self, id: i64, entry: &NewEntry, limit: Limit) -> Result<Option<i64>> {
         let sealed = self.seal(entry)?;
         let sql = format!("SELECT {TEMPORARY} FROM entry WHERE id = ?1 AND kind = ?2");
@@ -269,20 +270,34 @@ impl Store {
             return Ok(Some(id));
         }
         let transaction = self.database.transaction()?;
-        let same: Option<i64> = transaction
+        // The entry with the same picture, whether it is older, and whether it knows its file.
+        let same: Option<(i64, bool, bool)> = transaction
             .query_row(
-                "SELECT id FROM entry WHERE hash = ?1 AND id <> ?2",
-                params![sealed.hash.as_slice(), id],
-                |row| row.get(0),
+                "SELECT id, time < (SELECT time FROM entry WHERE id = ?2),
+                     EXISTS (SELECT 1 FROM payload WHERE payload.entry = entry.id AND format = ?3)
+                 FROM entry WHERE hash = ?1 AND id <> ?2",
+                params![sealed.hash.as_slice(), id, Format::Files as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some(same) = same {
+        let kept = same.map_or(id, |(same, ..)| same);
+        if let Some((same, is_older, has_file)) = same {
+            if is_older {
+                transaction.execute(
+                    "UPDATE entry SET source = (SELECT source FROM entry WHERE id = ?1)
+                     WHERE id = ?2",
+                    [id, same],
+                )?;
+            }
             merge(&transaction, id, same)?;
+            if is_older || !has_file {
+                update(&transaction, same, entry, &sealed)?;
+            }
         } else {
             update(&transaction, id, entry, &sealed)?;
         }
         transaction.commit()?;
-        Ok(Some(same.unwrap_or(id)))
+        Ok(Some(kept))
     }
 
     fn seal(&self, entry: &NewEntry) -> Result<Sealed> {
@@ -872,6 +887,45 @@ mod tests {
         assert_eq!((entries.len(), entries[0].id), (2, new));
         assert!(entries[0].favorite && entries[0].groups == [group]);
         assert_eq!(store.complete(old, &again, LIMIT).unwrap(), None);
+        let path = |store: &Store, id| store.payload(id, Format::Files).unwrap();
+        // The later copy came from the other file.
+        assert_eq!(path(&store, new).as_deref(), Some(b"a".as_slice()));
+    }
+
+    #[test]
+    fn a_picture_learns_its_file_when_both_become_one() {
+        let mut store = Store::open(&test_dir("store-complete-file")).unwrap();
+        let mut shot = picture("", "picture");
+        shot.payloads.retain(|(format, _)| *format != Format::Files);
+        let (first, second) = (
+            Some((Path::new("shot.exe"), "Shot")),
+            Some((Path::new("explorer.exe"), "Explorer")),
+        );
+        let source = |store: &Store| {
+            let entry = store.entries().unwrap().remove(0);
+            store.sources().unwrap()[&entry.source.unwrap()]
+                .name
+                .clone()
+        };
+        let id = store.add(&shot, first, 2, LIMIT).unwrap().unwrap();
+        for (path, time, expected) in [("later", 3, "Explorer"), ("last", 4, "Explorer")] {
+            let copied = store
+                .add(&file(path), second, time, LIMIT)
+                .unwrap()
+                .unwrap();
+            let read = picture(path, "picture");
+            assert_eq!(store.complete(copied, &read, LIMIT).unwrap(), Some(id));
+            let entry = store.entries().unwrap().remove(0);
+            assert_eq!((entry.id, entry.time, &*entry.preview), (id, time, path));
+            assert_eq!(source(&store), expected);
+        }
+        // The picture is the later copy, but did not come with a file.
+        let copied = store.add(&file("old"), second, 5, LIMIT).unwrap().unwrap();
+        store.add(&shot, first, 6, LIMIT).unwrap();
+        let read = picture("old", "picture");
+        assert_eq!(store.complete(copied, &read, LIMIT).unwrap(), Some(id));
+        assert_eq!(store.entries().unwrap()[0].preview, "old");
+        assert_eq!(source(&store), "Shot");
     }
 
     #[test]

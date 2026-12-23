@@ -10,7 +10,7 @@ use windows::Win32::System::Com::{
     STGM_SHARE_DENY_NONE, STREAM_SEEK_SET,
 };
 use windows::Win32::UI::Shell::{SHCreateMemStream, SHCreateStreamOnFileEx};
-use windows::core::{HSTRING, Interface, w};
+use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::win::Result;
 
@@ -70,21 +70,33 @@ fn factory() -> Result<IWICImagingFactory> {
 }
 
 fn open(factory: &IWICImagingFactory, file: &(impl File + ?Sized)) -> Result<IWICBitmapSource> {
-    upright(factory, &first_frame(factory, file)?)
+    let (frame, orientation) = first_frame(factory, file)?;
+    upright(factory, &frame, orientation)
 }
 
+/// The picture in a file and how a camera noted that it has to be turned.
 fn first_frame(
     factory: &IWICImagingFactory,
     file: &(impl File + ?Sized),
-) -> Result<IWICBitmapFrameDecode> {
+) -> Result<(IWICBitmapFrameDecode, u16)> {
     unsafe {
         let decoder = factory.CreateDecoderFromStream(
             &file.stream()?,
             std::ptr::null(),
             WICDecodeMetadataCacheOnDemand,
         )?;
-        if decoder.GetContainerFormat()? != GUID_ContainerFormatIco {
-            return Ok(decoder.GetFrame(0)?);
+        let container = decoder.GetContainerFormat()?;
+        if container != GUID_ContainerFormatIco {
+            let frame = decoder.GetFrame(0)?;
+            // The decoder of HEIF has turned the picture already, so its note does not count.
+            let orientation = if container == GUID_ContainerFormatJpeg {
+                orientation(&frame, w!("/app1/ifd/{ushort=274}"))
+            } else if [GUID_ContainerFormatTiff, GUID_ContainerFormatWebp].contains(&container) {
+                orientation(&frame, w!("/ifd/{ushort=274}"))
+            } else {
+                1
+            };
+            return Ok((frame, orientation));
         }
         // Icons contain the same picture in several sizes, often beginning with the smallest.
         let frames = (0..decoder.GetFrameCount()?).filter_map(|index| decoder.GetFrame(index).ok());
@@ -93,18 +105,17 @@ fn first_frame(
             let _ = frame.GetSize(&mut width, &mut height);
             width as u64 * height as u64
         };
-        Ok(frames.max_by_key(area).ok_or("图片尺寸不受支持")?)
+        Ok((frames.max_by_key(area).ok_or("图片尺寸不受支持")?, 1))
     }
 }
 
-/// How a camera noted that its picture has to be turned.
-fn orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+fn orientation(frame: &IWICBitmapFrameDecode, place: PCWSTR) -> u16 {
     unsafe {
         let mut note = PROPVARIANT::default();
         frame
             .GetMetadataQueryReader()
             .and_then(|reader| {
-                reader.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut note)?;
+                reader.GetMetadataByName(place, &mut note)?;
                 u16::try_from(&note)
             })
             .unwrap_or(1)
@@ -115,13 +126,14 @@ fn orientation(frame: &IWICBitmapFrameDecode) -> u16 {
 fn upright(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
+    orientation: u16,
 ) -> Result<IWICBitmapSource> {
     unsafe {
         // Flips before it turns.
         let flip_and = |turn: WICBitmapTransformOptions| {
             WICBitmapTransformOptions(turn.0 | WICBitmapTransformFlipHorizontal.0)
         };
-        let turn = match orientation(frame) {
+        let turn = match orientation {
             2 => WICBitmapTransformFlipHorizontal,
             3 => WICBitmapTransformRotate180,
             4 => WICBitmapTransformFlipVertical,
@@ -227,9 +239,9 @@ pub fn thumbnail(pixels: &Pixels) -> Result<Vec<u8>> {
 
 /// The size of the picture in a file, which is known without decoding it.
 pub fn size_of(file: &(impl File + ?Sized)) -> Result<(u32, u32)> {
-    let frame = first_frame(&factory()?, file)?;
+    let (frame, orientation) = first_frame(&factory()?, file)?;
     let (width, height) = size(&frame.cast()?)?;
-    Ok(match orientation(&frame) {
+    Ok(match orientation {
         5..=8 => (height, width),
         _ => (width, height),
     })
@@ -527,6 +539,42 @@ mod tests {
             let [blue, _, red] = photo.data[at..at + 3].try_into().unwrap();
             assert!(red > 200 && blue < 80, "{orientation}: {red} {blue}");
         }
+    }
+
+    #[test]
+    fn tiff_photos_are_turned_as_well() {
+        initialize_com();
+        let factory = factory().unwrap();
+        let source = bitmap(&factory, &sample()).unwrap();
+        let file = unsafe {
+            let stream = CreateStreamOnHGlobal(Default::default(), true).unwrap();
+            let encoder = factory
+                .CreateEncoder(&GUID_ContainerFormatTiff, std::ptr::null())
+                .unwrap();
+            encoder
+                .Initialize(&stream, WICBitmapEncoderNoCache)
+                .unwrap();
+            let mut frame = None;
+            encoder
+                .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                .unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            let notes = frame.GetMetadataQueryWriter().unwrap();
+            let turned = PROPVARIANT::from(6u16);
+            notes
+                .SetMetadataByName(w!("/ifd/{ushort=274}"), &turned)
+                .unwrap();
+            frame.WriteSource(&source, std::ptr::null()).unwrap();
+            frame.Commit().unwrap();
+            encoder.Commit().unwrap();
+            read_stream(&stream).unwrap()
+        };
+        assert_eq!(size_of(&file).unwrap(), (2, 3));
+        let turned = decode(&file).unwrap();
+        // The first pixel of the last row comes first after a quarter turn.
+        assert_eq!((turned.width, turned.height), (2, 3));
+        assert_eq!(turned.data[..4], sample().data[12..16]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Reading from and writing to the system clipboard.
 
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ use crate::win::Result;
 /// Picture files with more bytes or pixels are only remembered by their path.
 const MAX_ORIGINAL: i64 = 32 << 20;
 const MAX_PIXELS: u64 = 64 << 20;
+/// Files whose path is kept with an entry for the list.
+const LISTED_FILES: usize = 20;
 
 struct Formats {
     html: u32,
@@ -61,7 +64,7 @@ pub struct Content {
     pub cut: bool,
     /// What is in the only file, if that is a picture.
     pub original: Option<Vec<u8>>,
-    /// How that file was when it was copied together with its picture.
+    /// How that file was when it was copied.
     pub stamp: Option<Stamp>,
 }
 
@@ -69,31 +72,33 @@ pub struct Content {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stamp {
     length: u64,
-    /// Seconds and nanoseconds since 1970.
-    modified: (u64, u32),
+    /// In units of 100 nanoseconds since 1601. Some programs leave this at zero.
+    written: u64,
 }
 
 impl Stamp {
     fn of(file: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(file).ok()?;
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         Some(Self {
             length: metadata.len(),
-            modified: (modified.as_secs(), modified.subsec_nanos()),
+            written: metadata.last_write_time(),
         })
     }
 
-    fn age(self) -> Duration {
-        let (seconds, rest) = self.modified;
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH + Duration::new(seconds, rest))
-            .unwrap_or_default()
+    /// Whether the file was written so long ago that nobody can be busy with it.
+    fn is_old(self) -> bool {
+        const SECOND: u64 = 10_000_000;
+        const YEAR_1970: u64 = 11_644_473_600;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |time| (time.as_secs() + YEAR_1970) * SECOND);
+        self.written + 5 * SECOND < now
     }
 
     fn bytes(self) -> Vec<u8> {
-        let (seconds, rest) = self.modified;
-        let parts = [self.length, seconds, rest.into()];
-        parts.into_iter().flat_map(u64::to_le_bytes).collect()
+        [self.length, self.written]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect()
     }
 }
 
@@ -172,8 +177,23 @@ pub fn is_ours() -> bool {
 }
 
 pub fn read() -> Result<Content> {
-    let formats = formats();
+    Ok(contents(&OpenedClipboard::new(None)?))
+}
+
+/// What another program has copied, with the number of this state of the clipboard. `None` for
+/// what Xuan wrote, perhaps while this waited for the clipboard.
+pub fn read_copy() -> Result<Option<(Content, u32)>> {
     let clipboard = OpenedClipboard::new(None)?;
+    if is_ours() {
+        return Ok(None);
+    }
+    let content = contents(&clipboard);
+    // Some programs provide a format only when it is read, which changes the number.
+    Ok(Some((content, unsafe { GetClipboardSequenceNumber() })))
+}
+
+fn contents(clipboard: &OpenedClipboard) -> Content {
+    let formats = formats();
     let mut content = Content::default();
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok()
@@ -198,9 +218,9 @@ pub fn read() -> Result<Content> {
     if !content.files.is_empty() {
         // Some programs provide the picture together with its file.
         if content.picture_file().is_some() {
-            (content.png, content.dib) = picture(&clipboard);
+            (content.png, content.dib) = picture(clipboard);
         }
-        return Ok(content);
+        return content;
     }
     content.text = clipboard.data(CF_UNICODETEXT.0 as u32).map(|data| {
         let units: Vec<u16> = data
@@ -217,10 +237,10 @@ pub fn read() -> Result<Content> {
     {
         content.html = clipboard.data(formats.html).map(until_zero);
         content.rtf = clipboard.data(formats.rtf).map(until_zero);
-        return Ok(content);
+        return content;
     }
-    (content.png, content.dib) = picture(&clipboard);
-    Ok(content)
+    (content.png, content.dib) = picture(clipboard);
+    content
 }
 
 /// A picture as PNG or, if there is none, as a bitmap.
@@ -310,7 +330,9 @@ impl Content {
             return;
         };
         if self.png.is_none() && self.dib.is_none() {
-            self.original = read_picture(file, limit).ok();
+            if let Ok((file, stamp)) = read_picture(file, limit) {
+                (self.original, self.stamp) = (Some(file), Some(stamp));
+            }
         } else {
             let finished = (!is_in_cloud(file)).then(|| finished(file)).flatten();
             self.stamp = finished.or_else(|| Stamp::of(file));
@@ -326,7 +348,7 @@ impl Content {
                 .map(|path| path.to_string_lossy())
                 .collect();
             let list = lines.join("\n");
-            let preview = lines[..lines.len().min(20)].join("\n");
+            let preview = listed(&lines).join("\n");
             let picture = match self.original {
                 Some(file) => original_entry(file).map(Some),
                 None => picture_entry(self.png, self.dib),
@@ -398,25 +420,18 @@ impl Content {
             content.rtf = store.payload(entry, Format::Rtf)?;
         }
         content.png = store.payload(entry, Format::Png)?;
-        // Programs may have used the same name for another picture meanwhile.
-        if let Some(original) = store.payload(entry, Format::Original)? {
-            let is_same = |file: &PathBuf| {
-                Stamp::of(file).is_some_and(|stamp| stamp.length == original.len() as u64)
-                    && std::fs::read(file).is_ok_and(|data| data == original)
-            };
-            if !content.files.iter().all(is_same) {
-                content.files.clear();
-                content.png = Some(image::to_png(original)?);
-            }
-        } else if content.png.is_some() && !content.files.is_empty() {
-            let copied = store.payload(entry, Format::Stamp)?;
-            let is_same = |file: &PathBuf| match &copied {
-                Some(copied) => Stamp::of(file).is_some_and(|stamp| stamp.bytes() == *copied),
-                None => exists(file),
-            };
+        let original = store.payload(entry, Format::Original)?;
+        if content.png.is_some() || original.is_some() {
+            // Programs may have used the same name for another picture meanwhile.
+            let stamp = store.payload(entry, Format::Stamp)?;
+            let is_same =
+                |file: &PathBuf| is_unchanged(file, stamp.as_deref(), original.as_deref());
             if !content.files.iter().all(is_same) {
                 content.files.clear();
             }
+        }
+        if let Some(original) = original.filter(|_| content.files.is_empty()) {
+            content.png = Some(image::to_png(original)?);
         }
         let empty = content.text.is_none() && content.files.is_empty() && content.png.is_none();
         Ok((!empty).then_some(content))
@@ -425,6 +440,42 @@ impl Content {
     /// Files that were moved or deleted since they were copied.
     pub fn has_missing_files(&self) -> bool {
         self.files.iter().any(|file| !exists(file))
+    }
+}
+
+/// The first files of a copy. How an entry looks depends on whether all of them are pictures, so
+/// one that is not has to be there.
+fn listed<'a>(files: &[Cow<'a, str>]) -> Vec<Cow<'a, str>> {
+    let is_picture = |file: &Cow<str>| image::is_picture(Path::new(&**file));
+    let (first, rest) = files.split_at(files.len().min(LISTED_FILES));
+    let mut listed = first.to_vec();
+    if first.iter().all(is_picture)
+        && let Some(other) = rest.iter().find(|file| !is_picture(file))
+        && let Some(last) = listed.last_mut()
+    {
+        *last = other.clone();
+    }
+    listed
+}
+
+/// Whether a file still is as it was when it was copied. Without a stamp and the content, all
+/// that can be told is whether it is there.
+fn is_unchanged(file: &Path, stamp: Option<&[u8]>, original: Option<&[u8]>) -> bool {
+    let Some(now) = Stamp::of(file) else {
+        return false;
+    };
+    if stamp.is_some_and(|stamp| stamp == now.bytes()) {
+        return true;
+    }
+    match original {
+        // The same picture may have another time, for example after it was restored.
+        Some(original) => {
+            now.length == original.len() as u64
+                && !is_in_cloud(file)
+                && !is_on_network(file)
+                && std::fs::read(file).is_ok_and(|data| data == original)
+        }
+        None => stamp.is_none(),
     }
 }
 
@@ -460,8 +511,8 @@ fn entry_of_pixels(pixels: Pixels, file: (Format, Vec<u8>)) -> Result<NewEntry> 
     })
 }
 
-/// The content of a picture file for the history.
-pub fn read_picture(path: &Path, limit: Limit) -> std::result::Result<Vec<u8>, Refusal> {
+/// The content of a picture file for the history, and how the file was then.
+pub fn read_picture(path: &Path, limit: Limit) -> std::result::Result<(Vec<u8>, Stamp), Refusal> {
     // One picture must not push everything else out of the history.
     let most = MAX_ORIGINAL.min(limit.bytes / 8) as u64;
     if is_on_network(path) {
@@ -486,7 +537,7 @@ pub fn read_picture(path: &Path, limit: Limit) -> std::result::Result<Vec<u8>, R
     if is_too_large(size) {
         return Err(Refusal::TooLarge);
     }
-    Ok(file)
+    Ok((file, stamp))
 }
 
 /// Whether a picture has too many pixels to have all of them in memory.
@@ -501,7 +552,8 @@ pub fn is_on_network(path: &Path) -> bool {
     root.starts_with(&[b'\\' as u16; 2]) || unsafe { GetDriveTypeW(&root) } == DRIVE_REMOTE
 }
 
-fn is_in_cloud(path: &Path) -> bool {
+/// Whether reading a file would download it first.
+pub fn is_in_cloud(path: &Path) -> bool {
     let absent = FILE_ATTRIBUTE_OFFLINE
         | FILE_ATTRIBUTE_RECALL_ON_OPEN
         | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
@@ -522,7 +574,7 @@ fn finished(path: &Path) -> Option<Stamp> {
     let mut before = None;
     for _ in 0..20 {
         let stamp = Stamp::of(path)?;
-        let rests = stamp.age() > Duration::from_secs(5) || before == Some(stamp);
+        let rests = stamp.is_old() || before == Some(stamp);
         if rests && !is_written() {
             return Some(stamp);
         }
@@ -721,6 +773,11 @@ pub mod tests {
             (load(first).files.len(), load(first).png),
             (0, Some(picture(10)))
         );
+        // Only its time is different.
+        let touched = std::fs::File::options().write(true).open(&file).unwrap();
+        touched.set_modified(UNIX_EPOCH).unwrap();
+        drop(touched);
+        assert_eq!(load(second).files.len(), 1);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(load(second).png, Some(picture(90)));
         assert!(!load(second).has_missing_files());
@@ -734,7 +791,7 @@ pub mod tests {
         let read = |name: &str, data: &[u8], bytes: i64| {
             let file = directory.join(name);
             std::fs::write(&file, data).unwrap();
-            read_picture(&file, Limit { count: 9, bytes }).map(|file| file == data)
+            read_picture(&file, Limit { count: 9, bytes }).map(|(file, _)| file == data)
         };
         let pixels = Pixels {
             width: 1,
@@ -785,8 +842,43 @@ pub mod tests {
             std::thread::sleep(Duration::from_millis(350));
             writer.write_all(rest).unwrap();
             drop(writer);
-            assert_eq!(reader.join().unwrap(), Ok(png.clone()));
+            assert_eq!(reader.join().unwrap().unwrap().0, png);
         });
+    }
+
+    #[test]
+    fn files_without_a_time_are_read() {
+        initialize_com();
+        let path = test_dir("clipboard-picture-time").join("a.png");
+        let pixels = Pixels {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+        };
+        let png = image::encode_png(&pixels).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH - Duration::from_secs(1 << 32))
+            .unwrap();
+        drop(file);
+        assert_eq!(read_picture(&path, LIMIT).unwrap().0, png);
+    }
+
+    #[test]
+    fn one_other_file_among_many_pictures_is_noticed() {
+        let entry = |last: &str| {
+            let names = (0..24).map(|index| format!("C:\\{index}.png"));
+            let content = Content {
+                files: names.chain([last.to_owned()]).map(PathBuf::from).collect(),
+                ..Default::default()
+            };
+            content.into_entry().unwrap().unwrap()
+        };
+        let (pictures, mixed) = (entry("C:\\24.png"), entry("C:\\24.pdf"));
+        assert_eq!((pictures.length, mixed.length), (25, 25));
+        assert_eq!(pictures.preview.lines().last(), Some("C:\\19.png"));
+        assert_eq!(mixed.preview.lines().last(), Some("C:\\24.pdf"));
+        assert_eq!(mixed.preview.lines().count(), LISTED_FILES);
     }
 
     #[test]

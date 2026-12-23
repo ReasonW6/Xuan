@@ -11,11 +11,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::canvas::{Align, Bitmap, Canvas, Rect, rect};
-use super::edit::{Command, Editor};
+use super::edit::{Command, Editor, Opening};
 use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
 use super::icons::Icon;
-use super::list::Row;
+use super::list::{ListPicture, Row};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
 use super::look::{has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH};
@@ -181,11 +181,12 @@ pub struct App {
     /// File icons that became a bitmap with the next frame.
     loaded_icons: Vec<(PathBuf, Option<Pixels>)>,
     /// The same for pictures in the list.
-    pub loaded_pictures: Vec<(i64, Pixels)>,
+    pub loaded_pictures: Vec<(u64, Pixels)>,
     /// Picture files that have been read, for their entries.
     read_pictures: Vec<(i64, PictureFile)>,
-    /// The picture that is being read to change it, and the page on which the user wanted that.
-    pub opening: Option<(i64, View)>,
+    pub opening: Option<Opening>,
+    /// Number of the last request about a picture.
+    last_ticket: u64,
     /// The selection moved with the keyboard and has to be scrolled into view.
     pub reveal_selection: bool,
     /// Entries that disappear for good when the undo message does.
@@ -193,7 +194,7 @@ pub struct App {
 
     pub source_icons: HashMap<i64, Option<Bitmap>>,
     pub file_icons: HashMap<PathBuf, Option<Bitmap>>,
-    pub pictures: HashMap<i64, Option<super::canvas::Bitmap>>,
+    pub pictures: HashMap<i64, ListPicture>,
     pub missing: HashMap<i64, bool>,
     pub requested: HashSet<i64>,
     /// Entries whose picture file is being read, and those where that failed.
@@ -278,6 +279,7 @@ impl App {
             loaded_pictures: Vec::new(),
             read_pictures: Vec::new(),
             opening: None,
+            last_ticket: 0,
             reveal_selection: false,
             deleted: Vec::new(),
             source_icons: HashMap::new(),
@@ -339,6 +341,12 @@ impl App {
         self.missing.remove(&id);
         self.requested.remove(&id);
         self.unreadable.remove(&id);
+    }
+
+    /// Identifies a request to the loader, whose answer may come when it is not wanted any more.
+    pub fn ticket(&mut self) -> u64 {
+        self.last_ticket += 1;
+        self.last_ticket
     }
 
     pub fn entry(&self, id: i64) -> Option<&Entry> {
@@ -594,11 +602,8 @@ impl App {
         if self.closing {
             return;
         }
-        if matches!(
-            event,
-            Event::Key(_) | Event::MouseDown(..) | Event::RightClick(..)
-        ) {
-            self.opening = None;
+        if let Some(opening) = &mut self.opening {
+            opening.follow(&event);
         }
         match event {
             Event::MouseMove(x, y) => {
@@ -973,7 +978,7 @@ impl App {
                 self.perform(Action::Back);
                 true
             }
-            (View::Preview, VK_E) if press.control => {
+            (View::Preview, VK_E) if press.control && !repeated => {
                 if let Some(id) = self.preview.as_ref().map(|preview| preview.entry) {
                     self.perform(Action::Change(id));
                 }
@@ -1046,7 +1051,7 @@ impl App {
                     self.perform(Action::OpenPreview(id));
                 }
             }
-            VK_E if control => {
+            VK_E if control && !repeated => {
                 if let Some(id) = selected {
                     self.perform(Action::Change(id));
                 }
@@ -1497,18 +1502,17 @@ impl App {
                 Loaded::FileIcon(path, pixels) => {
                     self.loaded_icons.push((path, pixels));
                 }
-                Loaded::Picture(id, pixels) => {
+                Loaded::Picture(ticket, pixels) => {
                     self.loaded_pictures
-                        .extend(pixels.map(|pixels| (id, pixels)));
+                        .extend(pixels.map(|pixels| (ticket, pixels)));
                 }
                 Loaded::PictureFile(id, picture) => self.read_pictures.push((id, picture)),
-                Loaded::View(id, picture) => {
-                    let preview = self.preview.as_mut().filter(|preview| preview.entry == id);
-                    if let (Some(preview), Some((pixels, length))) = (preview, picture) {
-                        preview.picture_loaded(pixels, length);
+                Loaded::View(ticket, view) => {
+                    if let (Some(preview), Some(view)) = (&mut self.preview, view) {
+                        preview.picture_loaded(ticket, view);
                     }
                 }
-                Loaded::Open(id, picture) => self.picture_opened(id, picture),
+                Loaded::Open(ticket, picture) => self.picture_opened(ticket, picture),
                 Loaded::MissingFiles(id, missing) => {
                     self.missing.insert(id, missing);
                 }
@@ -1541,7 +1545,7 @@ impl App {
             .map(|index| &mut self.entries[*index].id);
         let editor = self.editor.as_mut().map(|editor| &mut editor.entry);
         let preview = self.preview.as_mut().map(|preview| &mut preview.entry);
-        let opening = self.opening.as_mut().map(|(id, _)| id);
+        let opening = self.opening.as_mut().map(|opening| &mut opening.entry);
         let new_group = match self.dialog.as_mut().map(|dialog| &mut dialog.kind) {
             Some(DialogKind::NewGroup(Some(id))) => Some(id),
             _ => None,
@@ -1561,6 +1565,11 @@ impl App {
     }
 
     fn take_picture(&mut self, id: i64, picture: PictureFile) {
+        self.examined.remove(&id);
+        // The user may have changed or deleted it meanwhile.
+        if self.entry(id).is_none_or(|entry| entry.kind != Kind::Files) {
+            return;
+        }
         let result = match picture {
             PictureFile::Entry(entry) => {
                 let limit = self.settings.limit();
@@ -1574,7 +1583,6 @@ impl App {
             PictureFile::Unreadable => Err("".into()),
         };
         self.forget(id);
-        self.examined.remove(&id);
         // The first visible entry stays in place while others get higher.
         self.anchor_scroll();
         if result.and_then(|()| self.load()).is_err() {
@@ -1615,7 +1623,10 @@ impl App {
     }
 
     pub fn files_missing(&mut self, entry: &Entry) -> bool {
-        if entry.kind == Kind::Files && self.requested.insert(entry.id) {
+        if entry.kind != Kind::Files {
+            return false;
+        }
+        if self.requested.insert(entry.id) {
             let files = entry.preview.lines().map(PathBuf::from).collect();
             self.loader.request(Request::MissingFiles(entry.id, files));
         }

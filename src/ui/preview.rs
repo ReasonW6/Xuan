@@ -8,7 +8,7 @@ use super::edit::can_change;
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
 use super::list::{describe_time, file_name, local_time};
-use super::loader::{Original, Request};
+use super::loader::{Original, Request, View};
 use super::look::{Look, has_files, is_code};
 use super::motion::SMOOTH;
 use super::widgets::Button;
@@ -39,8 +39,8 @@ struct Picture {
     bitmap: Option<Bitmap>,
     /// Came from the loader and has to become the bitmap.
     loaded: Option<Pixels>,
-    /// The size that the loader was asked for.
-    asked: [u32; 2],
+    /// The size that the loader was asked for, and the ticket of that request.
+    asked: Option<([u32; 2], u64)>,
 }
 
 impl Picture {
@@ -50,7 +50,7 @@ impl Picture {
             size,
             bitmap: None,
             loaded,
-            asked: [0, 0],
+            asked: None,
         }
     }
 }
@@ -139,13 +139,21 @@ impl Preview {
         Ok(Self::new(entry.id, body, details))
     }
 
-    /// The loader has read the picture and knows how large its file is.
-    pub fn picture_loaded(&mut self, pixels: Pixels, length: u64) {
-        if let Body::Image(picture) = &mut self.body {
-            let (width, height) = picture.size;
-            self.details = format!("{width}×{height}，{}", format_size(length as i64));
-            picture.loaded = Some(pixels);
+    /// The loader has read the picture file.
+    pub fn picture_loaded(&mut self, ticket: u64, view: View) {
+        let Body::Image(picture) = &mut self.body else {
+            return;
+        };
+        if picture.asked.is_none_or(|(_, asked)| asked != ticket) {
+            return;
         }
+        let (width, height) = view.size;
+        self.details = format!("{width}×{height}，{}", format_size(view.length as i64));
+        if view.pixels.is_none() {
+            // The file was changed since it was copied, so the next frame asks once more.
+            (picture.size, picture.bitmap, picture.asked) = (view.size, None, None);
+        }
+        picture.loaded = view.pixels;
     }
 
     fn new(entry: i64, body: Body, details: String) -> Self {
@@ -255,11 +263,17 @@ impl App {
                             picture.original = None;
                         }
                     }
-                    Some(Original::File(path)) if !fits && picture.asked != pixels => {
-                        picture.asked = pixels;
-                        let path = path.clone();
-                        self.loader
-                            .request(Request::View(entry.id, path, (width, height)));
+                    Some(Original::File(path))
+                        if !fits && picture.asked.is_none_or(|(asked, _)| asked != pixels) =>
+                    {
+                        let ticket = self.ticket();
+                        picture.asked = Some((pixels, ticket));
+                        self.loader.request(Request::View {
+                            ticket,
+                            path: path.clone(),
+                            expected: picture.size,
+                            size: (width, height),
+                        });
                     }
                     _ => {}
                 }
