@@ -109,9 +109,10 @@ float4 merge(float4 at : SV_Position) : SV_Target {
     return float4(content.rgb + (1.0 - content.a) * frosted.Load(place).rgb, 1.0);
 }
 
-// The next smaller level, in which every pixel is the average of four.
+// The next smaller level, in which every pixel is the average of four. The texture may be larger
+// than what is in it, and nothing from out there may get in.
 float4 halve(float4 at : SV_Position) : SV_Target {
-    return below.SampleLevel(linearClamp, at.xy * belowScale, 0.0);
+    return below.SampleLevel(linearClamp, clamp(at.xy * 2.0, 0.5, bounds.zw - 0.5) * belowScale, 0.0);
 }
 
 float2 readable(float2 pixel) {

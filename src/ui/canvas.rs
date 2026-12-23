@@ -280,6 +280,8 @@ struct Shadow {
     corner: Bitmap,
     margin: f32,
     size: f32,
+    /// Length of one of its pixels.
+    pixel: f32,
 }
 
 /// What is below everything else on the panel.
@@ -332,7 +334,8 @@ pub struct Canvas {
     /// All lines have round ends and corners.
     pen: ID2D1StrokeStyle,
     icons: HashMap<Icon, ID2D1PathGeometry>,
-    shadows: HashMap<(u32, u32), Shadow>,
+    /// By radius, blur and fineness.
+    shadows: HashMap<[u32; 3], Shadow>,
     /// For each edge and the two heights in pixels.
     fades: HashMap<(Edge, u32, u32), Bitmap>,
     /// What is behind everything else, and its color.
@@ -515,6 +518,11 @@ impl Canvas {
                 self.shadows.clear();
                 self.fades.clear();
                 self.backdrop = None;
+                // They are as large as they were at the old scale.
+                self.stills.clear();
+                if let Some(pipeline) = &mut self.glass {
+                    pipeline.forget_stills();
+                }
             }
             if size != self.size {
                 self.swap_chain.ResizeBuffers(
@@ -1303,12 +1311,20 @@ impl Canvas {
     }
 
     pub fn create_bitmap(&self, pixels: &Pixels) -> Result<Bitmap> {
+        self.create_bitmap_with(pixels, self.scale)
+    }
+
+    fn create_bitmap_with(&self, pixels: &Pixels, scale: f32) -> Result<Bitmap> {
         let size = D2D_SIZE_U {
             width: pixels.width,
             height: pixels.height,
         };
         let data = Some(pixels.data.as_ptr().cast());
-        let properties = self.bitmap_properties();
+        let properties = D2D1_BITMAP_PROPERTIES1 {
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            ..self.bitmap_properties()
+        };
         Ok(unsafe {
             self.context
                 .CreateBitmap(size, data, pixels.width * 4, &properties)?
@@ -1373,16 +1389,33 @@ impl Canvas {
 
     /// Soft shadow of a floating surface. `blur` is how far it spreads.
     pub fn shadow(&mut self, area: Rect, radius: f32, blur: f32, strength: f32) {
-        let key = (radius.to_bits(), blur.to_bits());
+        self.draw_shadow(area, radius, blur, strength, self.scale);
+    }
+
+    /// The same for surfaces that change their size all the time. The shadow is painted with only
+    /// as many pixels as its blur needs, and in steps of the radius that nobody can tell apart.
+    pub fn moving_shadow(&mut self, area: Rect, radius: f32, blur: f32, strength: f32) {
+        const STEP: f32 = 4.0;
+        let radius = radius.min(area.width.min(area.height) / 2.0);
+        let radius = (radius / STEP).round() * STEP;
+        // The bell curve then falls off within a few pixels.
+        let scale = self.scale.min(5.0 / blur);
+        self.draw_shadow(area, radius, blur, strength, scale);
+    }
+
+    /// `fineness` is how many pixels of the shadow there are for one of the user interface.
+    fn draw_shadow(&mut self, area: Rect, radius: f32, blur: f32, strength: f32, fineness: f32) {
+        let key = [radius, blur, fineness].map(f32::to_bits);
         if !self.shadows.contains_key(&key) {
-            let (pixels, margin, size) = paint_shadow(radius, blur, self.scale);
-            let Ok(corner) = self.create_bitmap(&pixels) else {
+            let (pixels, margin, size) = paint_shadow(radius, blur, fineness);
+            let Ok(corner) = self.create_bitmap_with(&pixels, fineness) else {
                 return;
             };
             let shadow = Shadow {
                 corner,
                 margin,
                 size,
+                pixel: 1.0 / fineness,
             };
             self.shadows.insert(key, shadow);
         }
@@ -1390,7 +1423,13 @@ impl Canvas {
             corner,
             margin,
             size,
+            pixel,
         } = &self.shadows[&key];
+        let mode = if fineness == self.scale {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        };
         let snap = |value: f32| (value * self.scale).round() / self.scale;
         let area = rect(
             snap(area.x),
@@ -1404,27 +1443,33 @@ impl Canvas {
             size.min(snap(area.width / 2.0)),
             size.min(snap(area.height / 2.0)),
         );
-        let pixel = 1.0 / self.scale;
+        // Half of an odd number of pixels is rounded up, and the other side gets the rest.
+        let (right, below) = (w.min(area.width - w), h.min(area.height - h));
         let columns = [
             (area.x, w, false),
-            (area.x + w, area.width - 2.0 * w, true),
-            (area.right() - w, w, false),
+            (area.x + w, area.width - w - right, true),
+            (area.right() - right, right, false),
         ];
         let rows = [
             (area.y, h, false),
-            (area.y + h, area.height - 2.0 * h, true),
-            (area.bottom() - h, h, false),
+            (area.y + h, area.height - h - below, true),
+            (area.bottom() - below, below, false),
         ];
         let mut before = Matrix3x2::default();
         unsafe { self.context.GetTransform(&mut before) };
         for (row, (y, height, stretch_y)) in rows.into_iter().enumerate() {
             for (column, (x, width, stretch_x)) in columns.into_iter().enumerate() {
-                if width <= 0.0 || height <= 0.0 {
+                // Less than half a pixel is only a rounding error.
+                if width * self.scale < 0.5 || height * self.scale < 0.5 {
                     continue;
                 }
+                let (w, h) = (
+                    if stretch_x { w } else { width },
+                    if stretch_y { h } else { height },
+                );
                 let source = D2D_RECT_F {
-                    left: if stretch_x { w - pixel } else { 0.0 },
-                    top: if stretch_y { h - pixel } else { 0.0 },
+                    left: if stretch_x { (w - pixel).max(0.0) } else { 0.0 },
+                    top: if stretch_y { (h - pixel).max(0.0) } else { 0.0 },
                     right: w,
                     bottom: h,
                 };
@@ -1447,7 +1492,7 @@ impl Canvas {
                         corner,
                         Some(&rect(x, y, width, height).d2d()),
                         strength * self.opacity,
-                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        mode,
                         Some(&source),
                         None,
                     );
@@ -1813,7 +1858,81 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{create_window, glass};
     use super::*;
+    use crate::win::with_private_clipboard;
+
+    const SIZE: (u32, u32) = (300, 200);
+
+    fn canvas(scale: f32) -> Canvas {
+        let area = whole(SIZE);
+        let device = Canvas::create_device().unwrap();
+        Canvas::new(device, create_window(area).unwrap(), SIZE, scale).unwrap()
+    }
+
+    /// A panel with a button of glass on it, as it is shown.
+    fn draw_button(canvas: &mut Canvas) -> Pixels {
+        let (width, height) = SIZE;
+        let margin = 64;
+        let pixels = Pixels {
+            width: width + 2 * margin,
+            height: height + 2 * margin,
+            data: [40, 90, 200, 255].repeat(((width + 128) * (height + 128)) as usize),
+        };
+        let area = rect(
+            0.0,
+            0.0,
+            width as f32 / canvas.scale,
+            height as f32 / canvas.scale,
+        );
+        let panel = Lens {
+            area,
+            ..Lens::CLEAR
+        };
+        let desktop = Desktop { pixels, margin };
+        canvas.set_panel(Some((&desktop, &panel))).unwrap();
+        let button = Lens {
+            area: rect(50.0, 40.0, 60.0, 30.0),
+            radius: 15.0,
+            ..Lens::CLEAR
+        };
+        let draw = |canvas: &mut Canvas| canvas.still_glass(1, &button);
+        canvas.frame(Backdrop::Glass(20.0), draw).unwrap();
+        unsafe {
+            let shown = canvas.swap_chain.GetBuffer(1).unwrap();
+            glass::tests::read(&canvas.device.cast().unwrap(), &shown).unwrap()
+        }
+    }
+
+    #[test]
+    fn glass_has_the_right_size_after_a_move_to_a_screen_with_another_scale() {
+        with_private_clipboard(|_| {
+            let mut moved = canvas(1.0);
+            draw_button(&mut moved);
+            moved.resize(SIZE, 1.5).unwrap();
+            let fresh = draw_button(&mut canvas(1.5));
+            assert!(draw_button(&mut moved).data == fresh.data);
+        });
+    }
+
+    #[test]
+    fn surfaces_that_change_their_size_leave_few_shadows_behind() {
+        with_private_clipboard(|_| {
+            let mut canvas = canvas(1.0);
+            canvas
+                .frame(Backdrop::Color(Color::hex(0)), |canvas| {
+                    for step in 0..500 {
+                        let area = rect(20.0, 20.0, 252.0, 252.0);
+                        canvas.moving_shadow(area, step as f32 * 0.2, 40.0, 0.2);
+                        // Never rounder than a half circle.
+                        let tip = rect(20.0, 20.0, 60.0, 26.0);
+                        canvas.moving_shadow(tip, step as f32, 10.0, 0.2);
+                    }
+                })
+                .unwrap();
+            assert!(canvas.shadows.len() < 40, "{}", canvas.shadows.len());
+        });
+    }
 
     fn layout(text: &str, style: Style, width: f32) -> Layout {
         let units: Vec<u16> = text.encode_utf16().collect();

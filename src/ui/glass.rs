@@ -612,7 +612,7 @@ impl Pipeline {
                 0,
             );
         }
-        self.shrink(&levels, whole(size));
+        self.shrink(&levels, whole(size), size);
         let margin = desktop.margin as f32;
         let mut constants = Constants::new(lens, place);
         constants.below_offset = [margin; 2];
@@ -624,7 +624,7 @@ impl Pipeline {
         ];
         let area = whole((width, height));
         let result = self.draw_lens(lens, &levels, &panel, area, constants);
-        self.shrink(&panel, area);
+        self.shrink(&panel, area, (width, height));
         self.panels += 1;
         let surface = panel.surface();
         (self.desktop, self.panel) = (Some(levels), Some(panel));
@@ -738,6 +738,10 @@ impl Pipeline {
 
     pub fn has_still(&self, name: u64) -> bool {
         self.stills.contains_key(&name)
+    }
+
+    pub fn forget_stills(&mut self) {
+        self.stills.clear();
     }
 
     /// Forgets pictures that were not used for a frame.
@@ -880,23 +884,28 @@ impl Pipeline {
             &constants,
             false,
         );
-        self.shrink(&levels, area);
+        self.shrink(&levels, area, size);
         self.below = Some(levels);
         Ok(())
     }
 
-    /// Fills the smaller levels within `area`.
-    fn shrink(&self, levels: &Levels, area: RECT) {
+    /// Fills the smaller levels within `area`. The picture has this `length` and is in the corner
+    /// of a texture that may be larger.
+    fn shrink(&self, levels: &Levels, area: RECT, length: (u32, u32)) {
         for level in 1..levels.each.len() {
             let size = (levels.size.0 >> level, levels.size.1 >> level);
+            // One more pixel, because it is read together with the last one of the picture.
             let part = RECT {
                 left: area.left >> level,
                 top: area.top >> level,
-                right: (area.right + (1 << level) - 1) >> level,
-                bottom: (area.bottom + (1 << level) - 1) >> level,
+                right: ((area.right + (1 << level) - 1) >> level) + 1,
+                bottom: ((area.bottom + (1 << level) - 1) >> level) + 1,
             };
+            let part = overlap(part, whole(size));
+            let filled = |length: u32| length.div_ceil(1 << (level - 1)) as f32;
             let constants = Constants {
-                below_scale: inverse(size),
+                below_scale: inverse((2 * size.0, 2 * size.1)),
+                bounds: [0.0, 0.0, filled(length.0), filled(length.1)],
                 ..Default::default()
             };
             let views = [Some(levels.each[level - 1].1.clone())];
@@ -1162,7 +1171,7 @@ pub fn is_empty(area: RECT) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::super::canvas::{Canvas, rect};
     use super::*;
 
@@ -1238,6 +1247,38 @@ mod tests {
     }
 
     #[test]
+    fn nothing_from_beyond_the_desktop_shows_at_the_edges() {
+        let device = Canvas::create_device().unwrap();
+        let mut pipeline = Pipeline::new(&device).unwrap();
+        let make = |pipeline: &mut Pipeline| {
+            pipeline
+                .make_panel(&desktop(), &pane(0.0), &place(), SIZE)
+                .unwrap();
+            let panel = pipeline.panel.as_ref().unwrap();
+            read(&pipeline.device, &panel.texture).unwrap()
+        };
+        let fresh = make(&mut pipeline);
+        // The same textures were filled by a larger panel before.
+        let size = (SIZE.0 + 50, SIZE.1 + 50);
+        let (width, height) = (size.0 + 2 * MARGIN, size.1 + 2 * MARGIN);
+        let larger = Desktop {
+            pixels: Pixels {
+                width,
+                height,
+                data: [0, 255, 0, 255].repeat((width * height) as usize),
+            },
+            margin: MARGIN,
+        };
+        pipeline
+            .make_panel(&larger, &pane(0.0), &place(), size)
+            .unwrap();
+        let again = make(&mut pipeline);
+        for (x, y) in [(199, 80), (190, 80), (100, 159), (100, 150), (180, 140)] {
+            assert_eq!(pixel(&again, x, y), pixel(&fresh, x, y), "{x} {y}");
+        }
+    }
+
+    #[test]
     fn glass_on_the_panel_is_only_drawn_again_when_it_changes() {
         let device = Canvas::create_device().unwrap();
         let mut pipeline = Pipeline::new(&device).unwrap();
@@ -1276,7 +1317,7 @@ mod tests {
     }
 
     /// The pixels of a texture.
-    fn read(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Pixels> {
+    pub fn read(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Pixels> {
         unsafe {
             let mut description = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut description);

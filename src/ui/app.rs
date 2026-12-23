@@ -147,8 +147,8 @@ pub struct App {
     pub screen: Option<Screen>,
     camera: Camera,
     is_uncovered: bool,
-    /// Where the panel was when its glass was made, and with which tint.
-    glass_at: Option<(RECT, Theme, f32)>,
+    /// Where the panel was when its glass was made, at which scale, and how it looked.
+    glass_at: Option<(RECT, f32, Theme, f32)>,
     shadow: Option<Shadow>,
     pub motion: Motion,
     pub loader: Loader,
@@ -626,7 +626,12 @@ impl App {
     /// Takes over what the panel begins with, so that it is not made again.
     pub fn begin_on(&mut self, screen: Screen) {
         self.screen = Some(screen);
-        self.glass_at = Some((self.window_area(), self.theme, self.settings.glass_tint));
+        self.glass_at = Some(self.glass_state(self.window_area()));
+    }
+
+    /// Everything but the desktop that decides how the glass of the panel looks.
+    fn glass_state(&self, area: RECT) -> (RECT, f32, Theme, f32) {
+        (area, self.scale, self.theme, self.settings.glass_tint)
     }
 
     /// Makes the panel a piece of glass where it is now, if it should be one.
@@ -641,6 +646,7 @@ impl App {
         }
         let area = self.window_area();
         let around = screen_around(area);
+        let state = self.glass_state(area);
         let mut is_new = false;
         while let Some(picture) = self.camera.next() {
             // Without a new one the last one is still better than none.
@@ -673,7 +679,6 @@ impl App {
             windows.extend(self.shadow.as_ref().map(|shadow| shadow.window));
             self.camera.take(wanted, &windows);
         }
-        let state = (area, self.theme, self.settings.glass_tint);
         if self.glass_at != Some(state) || is_new {
             let whole = self.frame.full();
             let lens = self.theme.panel(whole, self.settings.glass_tint);
@@ -856,7 +861,11 @@ impl App {
                     self.perform(action);
                 }
             }
-            Event::CaptureLost => self.finish_drag(),
+            // After a click there is nothing left of it.
+            Event::CaptureLost => {
+                self.finish_drag();
+                (self.pressed, self.tab_drag) = (None, None);
+            }
             Event::Rescaled(scale, area) => self.rescale(scale, area),
             Event::RightClick(x, y) => self.right_click(x, y),
             Event::Wheel(notches) => self.wheel(notches),
@@ -876,11 +885,15 @@ impl App {
                     self.close();
                 }
             }
-            Event::Uncovered => {
-                self.is_uncovered = true;
+            Event::Activated => {
+                self.dirty = was_dirty || self.theme.glass;
                 if let Some(shadow) = &mut self.shadow {
                     shadow.follow();
                 }
+            }
+            Event::Uncovered => {
+                self.dirty = was_dirty || self.theme.glass;
+                self.is_uncovered = true;
             }
             Event::Refresh => {
                 // Recording can be paused in the tray as well.
@@ -938,10 +951,16 @@ impl App {
     }
 
     /// Last work before the process ends.
-    pub fn finish(&mut self) {
+    /// Its shadow is a window of its own, which would stay until the process ends.
+    fn hide(&mut self) {
         unsafe {
             let _ = ShowWindow(self.window, SW_HIDE);
         }
+        self.shadow = None;
+    }
+
+    pub fn finish(&mut self) {
+        self.hide();
         self.delete_for_good();
         if self.options.recording.is_some() {
             system::reload_daemon();
@@ -1573,9 +1592,7 @@ impl App {
             return self.notify(format!("无法写入剪贴板：{error}"));
         }
         // Disappear at once: the target must have the focus before it receives the keys.
-        unsafe {
-            let _ = ShowWindow(self.window, SW_HIDE);
-        }
+        self.hide();
         self.finished = true;
         let target = self.arguments.target();
         if !target.is_invalid() && paste::focus(target) && win::accepts_input_from_us(target) {
@@ -1937,6 +1954,7 @@ pub fn is_down(key: VIRTUAL_KEY) -> bool {
 mod tests {
     use super::*;
     use crate::clipboard::picture_from_pixels;
+    use crate::ui::options::Page;
     use crate::win::{test_dir, with_private_clipboard};
 
     /// A panel that shows a history with one picture. Its window never has the focus.
@@ -1959,6 +1977,28 @@ mod tests {
             ..Default::default()
         };
         App::new(arguments, window, (380, 560), 1.0, store, settings).unwrap()
+    }
+
+    #[test]
+    fn a_click_works_after_the_drag_of_a_tab_was_interrupted() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-interrupted", window, Some("NUL".to_owned()));
+            app.perform(Action::OpenSettings);
+            app.pressed = Some(Action::Option(Choice::Page(Page::Appearance)));
+            app.tab_drag = Some(TabDrag {
+                action: Action::Option(Choice::Page(Page::System)),
+                is_chosen: false,
+            });
+            // Another program takes the mouse away.
+            app.handle(Event::CaptureLost);
+            assert!(app.pressed.is_none() && app.tab_drag.is_none());
+
+            app.hits = vec![(rect(0.0, 0.0, 40.0, 40.0), Action::Back)];
+            app.handle(Event::MouseDown(20.0, 20.0));
+            app.handle(Event::MouseUp(20.0, 20.0));
+            app.handle(Event::CaptureLost);
+            assert!(app.view == View::List);
+        });
     }
 
     fn wait_until(app: &mut App, is_done: impl Fn(&App) -> bool) {

@@ -28,8 +28,8 @@ use std::collections::VecDeque;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromRect, ValidateRect,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromRect, ValidateRect,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,7 +39,7 @@ use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::TextServices::{CLSID_TF_ThreadMgr, ITfThreadMgr};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 use crate::arguments::Arguments;
 use crate::settings::{Material, PanelSize, Settings};
@@ -57,6 +57,7 @@ use glass::Pipeline;
 pub const LOADED: u32 = WM_APP + 2;
 const TIMER_CARET: usize = 1;
 pub const TIMER_TIP: usize = 2;
+const TIMER_UNCOVERED: usize = 3;
 const CARET_BLINK: u32 = 530;
 
 /// A pressed key with the state of the others at that moment. By the time the event is handled,
@@ -90,7 +91,9 @@ pub enum Event {
     Committed(String),
     /// The panel lost the focus.
     Deactivated,
-    /// What is below the panel may have changed.
+    /// The panel got the focus, or the screens changed.
+    Activated,
+    /// What is below the panel may look different since then.
     Uncovered,
     /// The history or the pause changed in the background process.
     Refresh,
@@ -173,8 +176,9 @@ pub fn run(arguments: Arguments) -> Result<()> {
         SetTimer(Some(window), TIMER_CARET, CARET_BLINK, None);
         // Activation messages from showing the window say nothing about the user.
         EVENTS.with_borrow_mut(|events| {
-            events.retain(|event| !matches!(event, Event::Deactivated | Event::Uncovered))
+            events.retain(|event| !matches!(event, Event::Deactivated | Event::Activated))
         });
+        let _ = KillTimer(Some(window), TIMER_UNCOVERED);
 
         let mut message = MSG::default();
         loop {
@@ -360,17 +364,38 @@ fn work_area(monitor: HMONITOR) -> RECT {
     info.rcWork
 }
 
-/// All of the screen that a window is on, or most of it.
+/// All of the screens that a window is on.
 fn screen_around(area: RECT) -> RECT {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
-        let _ = GetMonitorInfoW(monitor, &mut info);
+    unsafe extern "system" fn add(_: HMONITOR, _: HDC, screen: *mut RECT, screens: LPARAM) -> BOOL {
+        unsafe { (*(screens.0 as *mut Vec<RECT>)).push(*screen) };
+        true.into()
     }
-    info.rcMonitor
+    let mut screens: Vec<RECT> = Vec::new();
+    unsafe {
+        let screens = LPARAM(&raw mut screens as isize);
+        let _ = EnumDisplayMonitors(None, Some(&area), Some(add), screens);
+    }
+    around_all(&screens).unwrap_or_else(|| {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
+            let _ = GetMonitorInfoW(monitor, &mut info);
+        }
+        info.rcMonitor
+    })
+}
+
+/// The smallest area with all of these in it.
+fn around_all(areas: &[RECT]) -> Option<RECT> {
+    areas.iter().copied().reduce(|a, b| RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    })
 }
 
 /// Below the anchor if there is room, otherwise above or beside it, and always inside the work area.
@@ -494,7 +519,9 @@ extern "system" fn window_proc(
             }
             WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => push(Event::Deactivated),
             WM_ACTIVATE | WM_DISPLAYCHANGE => {
-                push(Event::Uncovered);
+                push(Event::Activated);
+                // The window that had the focus may still be fading out.
+                SetTimer(Some(window), TIMER_UNCOVERED, 300, None);
                 DefWindowProcW(window, message, wparam, lparam)
             }
             WM_MOUSEMOVE => {
@@ -513,8 +540,10 @@ extern "system" fn window_proc(
                 push(Event::MouseDown(x, y))
             }
             WM_LBUTTONUP => {
+                // In this order, losing the capture without a click means that it was interrupted.
+                let result = push(Event::MouseUp(x, y));
                 let _ = ReleaseCapture();
-                push(Event::MouseUp(x, y))
+                result
             }
             WM_CAPTURECHANGED => push(Event::CaptureLost),
             WM_RBUTTONUP => push(Event::RightClick(x, y)),
@@ -551,6 +580,10 @@ extern "system" fn window_proc(
             WM_IME_ENDCOMPOSITION => push(Event::Composition(String::new())),
             WM_SETTINGCHANGE => push(Event::ThemeChanged),
             WM_TIMER if wparam.0 == TIMER_TIP => push(Event::TipDue),
+            WM_TIMER if wparam.0 == TIMER_UNCOVERED => {
+                let _ = KillTimer(Some(window), TIMER_UNCOVERED);
+                push(Event::Uncovered)
+            }
             WM_TIMER => push(Event::CaretBlink),
             WM_CLOSE => push(Event::Close),
             WM_DESTROY => {
@@ -582,6 +615,21 @@ mod tests {
             right: x,
             bottom,
         }
+    }
+
+    #[test]
+    fn screens_side_by_side_are_seen_as_one() {
+        let right = RECT {
+            left: 1920,
+            top: -200,
+            right: 4480,
+            bottom: 1240,
+        };
+        let both = around_all(&[WORK, right]).unwrap();
+        assert_eq!((both.left, both.top), (0, -200));
+        assert_eq!((both.right, both.bottom), (4480, 1240));
+        assert_eq!(around_all(&[WORK]), Some(WORK));
+        assert_eq!(around_all(&[]), None);
     }
 
     #[test]

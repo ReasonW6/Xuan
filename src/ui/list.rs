@@ -417,7 +417,12 @@ impl App {
         let settings = rect(header.right() - side - 3.0, header.y, side, side);
         let search = rect(header.x, header.y, settings.x - 4.0 - header.x, side);
         let has_text = !self.search.display().is_empty();
-        let right = if has_text { 38.0 } else { 14.0 };
+        let right = match has_text {
+            // The button to clear it is a drop that has left the glass of the field.
+            true if theme.glass => 58.0,
+            true => 38.0,
+            false => 14.0,
+        };
         let hint = "搜索内容、文件名或应用";
         self.draw_field(canvas, Focus::Search, search, hint, (37.0, right));
         let glass = rect(search.x + 12.0, search.y, 17.0, search.height);

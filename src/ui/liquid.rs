@@ -252,10 +252,10 @@ impl Theme {
     /// The shadows below sheets of glass.
     pub fn float_shadow(&self, canvas: &mut Canvas, area: Rect, radius: f32, strength: f32) {
         if self.dark {
-            canvas.shadow(area.offset(0.0, 16.0), radius, 44.0, 0.34 * strength);
+            canvas.moving_shadow(area.offset(0.0, 16.0), radius, 44.0, 0.34 * strength);
         } else {
-            canvas.shadow(area.offset(0.0, 14.0), radius, 40.0, 0.16 * strength);
-            canvas.shadow(area.offset(0.0, 3.0), radius, 10.0, 0.07 * strength);
+            canvas.moving_shadow(area.offset(0.0, 14.0), radius, 40.0, 0.16 * strength);
+            canvas.moving_shadow(area.offset(0.0, 3.0), radius, 10.0, 0.07 * strength);
         }
     }
 }
@@ -726,16 +726,7 @@ impl App {
         let mut lens = theme.thumb(press, UNIT, middle, REST, LENS, 37.0);
         let wide = lens.area.width * (1.0 + stretch.abs());
         let high = lens.area.height * (1.0 - 0.45 * stretch.abs());
-        // It stays on the sheet, as far as it can.
-        let x = middle.0.clamp(
-            track.x + 0.28 * wide,
-            (track.right() - 0.28 * wide).max(track.x + 0.28 * wide),
-        );
-        let x = if press <= 0.0 {
-            x.clamp(track.x + wide / 2.0, track.right() - wide / 2.0)
-        } else {
-            x
-        };
+        let x = within_track(middle.0, &track, wide, press);
         lens.area = rect(x - wide / 2.0, middle.1 - high / 2.0, wide, high);
         canvas.glass(&Lens { aim, ..lens });
     }
@@ -784,6 +775,15 @@ impl App {
             ..theme.clear()
         });
     }
+}
+
+/// Where the middle of a thumb is that belongs at `x`. At rest all of it is on the track, and while
+/// it is large it goes as far beyond the ends as it can without leaving the sheet. In between it
+/// changes from one to the other, because `press` swings around 0 before it comes to rest.
+fn within_track(x: f32, track: &Rect, width: f32, press: f32) -> f32 {
+    let inside = width * mix(0.5, 0.28, press.clamp(0.0, 1.0));
+    let first = track.x + inside;
+    x.clamp(first, (track.right() - inside).max(first))
 }
 
 impl Theme {
@@ -896,5 +896,28 @@ impl Touch {
             radius: (1.8 * half.0.max(half.1)).clamp(36.0, 180.0),
             amount: self.shine.value.clamp(0.0, 1.0) * if dark { 0.16 } else { 0.3 },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thumb_at_the_end_does_not_jump_while_it_comes_to_rest() {
+        let track = rect(20.0, 0.0, 300.0, 8.0);
+        let width = 33.0;
+        for (end, direction) in [(track.x, 1.0), (track.right(), -1.0)] {
+            // The spring swings to both sides of 0 at last.
+            let presses = [1.1, 1.0, 0.6, 0.2, 0.05, -0.04, 0.02, -0.01, 0.0];
+            let places = presses.map(|press| within_track(end, &track, width, press));
+            for pair in places.windows(2) {
+                assert!((pair[1] - pair[0]).abs() < 3.0, "{places:?}");
+            }
+            let inside = (places[8] - end) * direction;
+            assert_eq!(inside, width / 2.0);
+            assert!(((places[1] - end) * direction - 0.28 * width).abs() < 0.01);
+        }
+        assert_eq!(within_track(100.0, &track, width, 0.0), 100.0);
     }
 }
