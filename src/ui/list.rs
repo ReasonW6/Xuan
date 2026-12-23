@@ -14,7 +14,7 @@ use super::icons::Icon;
 use super::loader::{Original, Request};
 use super::look::{
     Look, code_excerpt, code_shows, excerpt, find_terms, fold, found_word, has_files,
-    heading_length, is_cut, shorten_link, show_found,
+    heading_length, is_cut, shorten_link, show_found, with_end,
 };
 use super::motion::{FAST, GENTLE, SMOOTH};
 use super::widgets::{MARGIN, OPENS, Tab, draw_dot, keys_width};
@@ -296,13 +296,10 @@ impl App {
                 if found.first().is_some_and(|(_, end)| *end <= layout.shown) {
                     return Look::Text(whole);
                 }
-                let Some(mut part) = excerpt(text, &self.terms) else {
+                let Some(part) = excerpt(text, &self.terms) else {
                     return Look::Text(whole);
                 };
-                if goes_on {
-                    part.push('…');
-                }
-                Look::Text(fold(&part, lines as usize))
+                Look::Text(fold(&with_end(&part, goes_on), lines as usize))
             }
             Look::Code(code) if !self.terms.is_empty() => {
                 let width = self.text_width();
@@ -311,7 +308,9 @@ impl App {
                 if code_shows(&code, &self.terms, code_lines as usize, &mut fits) {
                     return Look::Code(code);
                 }
-                Look::Code(code_excerpt(text, &self.terms, fits).unwrap_or(code))
+                Look::Code(
+                    code_excerpt(&with_end(text, goes_on), &self.terms, fits).unwrap_or(code),
+                )
             }
             Look::Link(site, _) if passage.is_some_and(|passage| passage.is_late) => {
                 Look::Link(site, format!("/...{text}"))

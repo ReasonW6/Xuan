@@ -10,9 +10,10 @@ use crate::store::{Entry, Kind, PREVIEW_LENGTH};
 /// most.
 const MOST_LINES: usize = 12;
 const MOST_CODE_LINES: usize = 6;
-/// Characters before and behind a found word that are kept of a long text, and those that stand
-/// before it in an entry.
+/// Characters before a found word that are kept of a long text, those behind it, which fill all lines
+/// of an entry, and those that stand before it in an entry.
 const AROUND_FOUND: usize = 200;
+const BEHIND_FOUND: usize = 600;
 const BEFORE_FOUND: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +52,11 @@ pub fn is_cut(entry: &Entry) -> bool {
     entry.length > PREVIEW_LENGTH && entry.preview.chars().count() >= PREVIEW_LENGTH
 }
 
+/// A text that tells whether it goes on. Otherwise a line that is cut off would look complete.
+pub fn with_end(text: &str, goes_on: bool) -> String {
+    format!("{text}{}", if goes_on { "…" } else { "" })
+}
+
 impl Look {
     pub fn of(entry: &Entry) -> Self {
         match entry.kind {
@@ -73,13 +79,12 @@ impl Look {
                 if let Some(color) = parse_color(text) {
                     Self::Color(color, text.to_owned())
                 } else if is_code(text) {
-                    Self::Code(tidy_code(&entry.preview, MOST_CODE_LINES))
+                    let code = with_end(&entry.preview, is_cut(entry));
+                    Self::Code(tidy_code(&code, MOST_CODE_LINES))
                 } else {
-                    let mut shown = tidy(text, MOST_LINES);
-                    if is_cut(entry) && !shown.ends_with('…') {
-                        shown.push('…');
-                    }
-                    Self::Text(shown)
+                    let shown = tidy(text, MOST_LINES);
+                    let goes_on = is_cut(entry) && !shown.ends_with('…');
+                    Self::Text(with_end(&shown, goes_on))
                 }
             }
         }
@@ -196,7 +201,7 @@ impl Passage {
             .take_while(|(_, character)| *character != '\n')
             .last()
             .map_or(place, |(start, _)| start);
-        let length = text[start..place].chars().count() + term.chars().count() + AROUND_FOUND;
+        let length = text[start..place].chars().count() + term.chars().count() + BEHIND_FOUND;
         let (end, _) = text[start..]
             .char_indices()
             .nth(length)
@@ -711,7 +716,7 @@ mod tests {
         let text = format!("İ{}\n发票Needle{}", "字".repeat(900), "后".repeat(900));
         let passage = Passage::new(&text, &text.to_lowercase(), &terms("needle")).unwrap();
         assert!(passage.text.starts_with("发票Needle后"));
-        assert_eq!(passage.text.chars().count(), 8 + AROUND_FOUND);
+        assert_eq!(passage.text.chars().count(), 8 + BEHIND_FOUND);
         assert!(passage.goes_on && passage.is_late);
         let part = excerpt(&passage.text, &terms("needle")).unwrap();
         assert!(part.starts_with("…发票Needle后"));
@@ -749,6 +754,44 @@ mod tests {
         let long = format!("let a = \"{}needle\";\nb();", "x".repeat(90));
         let part = code_excerpt(&long, &terms("needle"), fits);
         assert_eq!(part.as_deref(), Some("…xxxxxxxxneedle\";\nb();"));
+    }
+
+    #[test]
+    fn code_tells_where_it_is_cut_off() {
+        let line = |number: usize| {
+            format!("let number_{number} = read(\"some/path/of/a/file\", options, limit, retries);")
+        };
+        let code: Vec<String> = (10..60).map(line).collect();
+        let code = code.join("\n");
+        let entry = |length: usize| Entry {
+            id: 1,
+            kind: Kind::Text,
+            time: 0,
+            source: None,
+            favorite: false,
+            length,
+            width: 0,
+            height: 0,
+            rich: false,
+            preview: code.chars().take(length.min(PREVIEW_LENGTH)).collect(),
+            groups: Vec::new(),
+        };
+        let shown = |length: usize| match Look::of(&entry(length)) {
+            Look::Code(shown) => shown,
+            look => panic!("{look:?}"),
+        };
+        let cut = shown(code.chars().count());
+        assert!(cut.lines().last().unwrap().starts_with("let number_1"));
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(shown(line(10).len()).ends_with(';'));
+
+        // What follows a found word fills all lines.
+        let words = terms("number_25");
+        let passage = Passage::new(&code, &code, &words).unwrap();
+        let part = with_end(&passage.text, passage.goes_on);
+        let part = code_excerpt(&part, &words, |_| true).unwrap();
+        assert!(part.lines().count() >= MOST_CODE_LINES);
+        assert!(part.lines().all(|line| line.ends_with(';')), "{part}");
     }
 
     #[test]
