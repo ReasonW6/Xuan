@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::crypt::Key;
 use crate::win::Result;
@@ -281,7 +281,12 @@ impl Store {
             }
             return Ok(Some(id));
         }
-        let transaction = self.database.transaction()?;
+        // From now on, the background process cannot record another copy in between.
+        let behavior = TransactionBehavior::Immediate;
+        let transaction = self.database.transaction_with_behavior(behavior)?;
+        if !transaction.prepare(&sql)?.exists(file)? {
+            return Ok(None);
+        }
         // The entry with the same picture, whether it is older, and whether it knows its file.
         let same: Option<(i64, bool, bool)> = transaction
             .query_row(

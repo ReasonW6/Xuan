@@ -1,6 +1,7 @@
 //! The page that shows one entry completely.
 
 use std::fs::{Metadata, symlink_metadata};
+use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -271,7 +272,9 @@ impl Preview {
 
     /// Takes the place of an earlier preview of the same entry.
     pub fn go_on_from(&mut self, before: Self) {
-        (self.scroll, self.height) = (before.scroll, before.height);
+        if discriminant(&self.body) == discriminant(&before.body) {
+            (self.scroll, self.height) = (before.scroll, before.height);
+        }
         if let (Body::Image(picture), Body::Image(old)) = (&mut self.body, before.body)
             && picture.small.is_some()
             && (&picture.small, picture.size) == (&old.small, old.size)
@@ -319,9 +322,9 @@ impl App {
 
         let limit = (preview.height - self.frame.sheet().height).max(0.0);
         preview.scroll = preview.scroll.clamp(0.0, limit);
-        let scroll = self
-            .motion
-            .approach(("preview", entry.id), 0.0, preview.scroll, SMOOTH);
+        // Something else begins at its top.
+        let name = ("preview", entry.id, discriminant(&preview.body));
+        let scroll = self.motion.approach(name, 0.0, preview.scroll, SMOOTH);
         let clip = self.clip;
         self.clip = clip.intersect(&self.frame.sheet());
         canvas.fill(self.frame.sheet(), theme.slip, theme.sheet);
@@ -560,6 +563,11 @@ impl App {
         let theme = self.theme;
         canvas.stroke(self.frame.sheet(), theme.slip, theme.edge, 1.0);
         self.clip = clip;
+        // Its height is only known now, and the next frame goes back if it has become less.
+        let limit = (preview.height - self.frame.sheet().height).max(0.0);
+        if preview.scroll > limit {
+            self.redraw();
+        }
         self.draw_sheet_scrollbar(canvas, scroll, preview.height);
 
         let back = self.frame.back();

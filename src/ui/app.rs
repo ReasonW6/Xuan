@@ -438,16 +438,21 @@ impl App {
             for path in self.files(&entry) {
                 self.file_icons.remove(&path);
             }
-            if !self.is_previewed(id) {
-                continue;
-            }
-            let preview = self.preview.as_ref();
-            if self.is_unread(&entry) && preview.is_some_and(Preview::shows_picture) {
-                // Until the file has been read, nothing better can be shown than what is there.
-                self.examine(&entry);
-            } else {
-                self.load_preview(&entry);
-            }
+            self.refresh_preview(id);
+        }
+    }
+
+    /// Loads the preview again if it shows this entry, of which something else is known now.
+    fn refresh_preview(&mut self, id: i64) {
+        let Some(entry) = self.entry(id).filter(|_| self.is_previewed(id)).cloned() else {
+            return;
+        };
+        let preview = self.preview.as_ref();
+        if self.is_unread(&entry) && preview.is_some_and(Preview::shows_picture) {
+            // Until the file has been read, nothing better can be shown than what is there.
+            self.examine(&entry);
+        } else {
+            self.load_preview(&entry);
         }
     }
 
@@ -510,15 +515,6 @@ impl App {
         });
         if self.deleted.is_empty() {
             self.toast.take_if(|toast| toast.undo);
-        }
-    }
-
-    fn set_missing(&mut self, id: i64, missing: bool) {
-        let was_missing = self.missing.insert(id, missing).unwrap_or(false);
-        // The preview looks for more than one file itself.
-        let entry = self.entry(id).filter(|entry| entry.length == 1).cloned();
-        if let Some(entry) = entry.filter(|_| was_missing != missing && self.is_previewed(id)) {
-            self.load_preview(&entry);
         }
     }
 
@@ -711,6 +707,11 @@ impl App {
     /// The window is visible from now on, so its shadow can be as well.
     pub fn appear(&mut self) {
         self.dirty |= self.theme.glass;
+    }
+
+    /// Asks for another frame.
+    pub fn redraw(&mut self) {
+        self.dirty = true;
     }
 
     pub fn needs_frame(&self) -> bool {
@@ -1772,7 +1773,8 @@ impl App {
             Err(error) => return self.notify(error.to_string()),
         };
         if content.has_missing_files() {
-            self.set_missing(id, true);
+            self.missing.insert(id, true);
+            self.refresh_preview(id);
             return self.notify("原文件已移动或删除，无法粘贴");
         }
         if let Err(error) = clipboard::write(&content) {
@@ -2011,7 +2013,12 @@ impl App {
             Loaded::Saved(ticket, picture) => self.picture_saved(ticket, picture),
             Loaded::MissingFiles(ticket, id, missing) => {
                 if self.requested.get(&id) == Some(&ticket) {
-                    self.set_missing(id, missing);
+                    let was_missing = self.missing.insert(id, missing).unwrap_or(false);
+                    // The preview has looked for more than one file itself.
+                    let is_single = self.entry(id).is_some_and(|entry| entry.length == 1);
+                    if is_single && was_missing != missing {
+                        self.refresh_preview(id);
+                    }
                 }
             }
             Loaded::Task(Done::ExplorerRestarted(result)) => self.explorer_restarted(result),
@@ -2080,6 +2087,7 @@ impl App {
         let Some(copy) = entry.map(|entry| (id, entry.time)) else {
             return;
         };
+        let was_read = !matches!(picture, PictureFile::Unreadable);
         let is_previewed = self.is_previewed(id);
         let result = match picture {
             PictureFile::Entry(entry) => {
@@ -2093,7 +2101,12 @@ impl App {
             PictureFile::Thumbnail(size, file) => self.store.set_thumbnail(copy, size, &file),
             PictureFile::Unreadable => Err("".into()),
         };
-        self.forget_look(id);
+        if was_read {
+            self.forget(id);
+        } else {
+            // That says nothing new about whether the file is there.
+            self.forget_look(id);
+        }
         // The first visible entry stays in place while others get higher.
         self.anchor_scroll();
         if result.and_then(|()| self.load()).is_err() {
@@ -2101,8 +2114,8 @@ impl App {
         }
         // It may be another entry now.
         let open = self.preview.as_ref().filter(|_| is_previewed);
-        if let Some(entry) = open.and_then(|open| self.entry(open.entry)).cloned() {
-            self.load_preview(&entry);
+        if let Some(id) = open.map(|open| open.entry) {
+            self.refresh_preview(id);
         }
     }
 
@@ -2552,7 +2565,8 @@ pub mod tests {
             assert!(!shows_picture(&app) && app.unreadable.contains(&id));
 
             // There is no picture that could stay, and the file is asked for nevertheless.
-            app.set_missing(id, true);
+            app.missing.insert(id, true);
+            app.refresh_preview(id);
             assert!(app.preview.as_ref().unwrap().shows_missing_files());
             copy(&mut app, 5);
             assert!(!app.preview.as_ref().unwrap().shows_missing_files());
@@ -2574,7 +2588,18 @@ pub mod tests {
             app.store.add(&again, None, 7, limit).unwrap();
             answer(&mut app, fifth, id, read());
             assert_eq!(app.entry(id).unwrap().width, 0);
-            assert_ne!(app.examined[&id], fifth);
+            let sixth = app.examined[&id];
+            assert_ne!(sixth, fifth);
+
+            // The same while there is a picture, which stays.
+            answer(&mut app, sixth, id, read());
+            assert!(shows_picture(&app));
+            copy(&mut app, 8);
+            let seventh = app.examined[&id];
+            app.store.add(&again, None, 9, limit).unwrap();
+            answer(&mut app, seventh, id, read());
+            assert_eq!(app.entry(id).unwrap().width, 0);
+            assert!(shows_picture(&app) && app.examined[&id] != seventh);
         });
     }
 
@@ -2663,6 +2688,62 @@ pub mod tests {
             app.take_pictures();
             assert!(shows_missing(&app) && app.unreadable.contains(&id));
             assert!(app.examined.is_empty());
+
+            // The drive came back after the file had been looked for.
+            app.forget(id);
+            app.perform(Action::OpenPreview(id));
+            let (files, picture) = (app.requested[&id], app.examined[&id]);
+            app.take(Loaded::MissingFiles(files, id, true));
+            assert!(shows_missing(&app));
+            let small = Pixels {
+                width: 2,
+                height: 2,
+                data: vec![255; 16],
+            };
+            let small = image::encode_png(&small).unwrap();
+            // A long one, which can be scrolled.
+            let read = PictureFile::Thumbnail((100, 1000), small);
+            app.take(Loaded::PictureFile(picture, id, read));
+            app.take_pictures();
+            assert!(!shows_missing(&app) && !app.missing.contains_key(&id));
+            assert!(app.preview.as_ref().unwrap().shows_picture());
+
+            // What takes its place is not as long.
+            let mut canvas = hidden_canvas();
+            app.draw(&mut canvas).unwrap();
+            app.preview.as_mut().unwrap().scroll = 1000.0;
+            app.draw(&mut canvas).unwrap();
+            assert!(app.preview.as_ref().unwrap().scroll > 100.0);
+            let files = app.requested[&id];
+            app.take(Loaded::MissingFiles(files, id, true));
+            app.draw(&mut canvas).unwrap();
+            assert!(shows_missing(&app));
+            assert_eq!(app.preview.as_ref().unwrap().scroll, 0.0);
+        });
+    }
+
+    #[test]
+    fn the_preview_of_several_files_tells_which_one_could_not_be_pasted() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-paste-missing", window, None);
+            let folder = test_dir("app-paste-missing-folder");
+            let files = ["a.txt", "b.txt"].map(|name| folder.join(name));
+            for file in &files {
+                std::fs::write(file, "text").unwrap();
+            }
+            let content = Content {
+                files: files.to_vec(),
+                ..Default::default()
+            };
+            let entry = content.into_entry().unwrap().unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            app.perform(Action::OpenPreview(id));
+            assert!(!app.preview.as_ref().unwrap().shows_missing_files());
+            std::fs::remove_file(&files[1]).unwrap();
+            app.perform(Action::Paste(id));
+            assert!(app.preview.as_ref().unwrap().shows_missing_files());
         });
     }
 
