@@ -944,12 +944,7 @@ impl App {
         canvas.fill(frame, corner, theme.well);
         if entry.width == 0 {
             canvas.icon(Icon::Image, 24.0, frame, theme.icon);
-            if self.examined.insert(entry.id) {
-                let file = PathBuf::from(&entry.preview);
-                let limit = self.settings.limit();
-                self.loader
-                    .request(Request::PictureFile(entry.id, file, limit));
-            }
+            self.examine(entry);
             return;
         }
         let Some(picture) = self.picture(canvas, entry, &framing) else {

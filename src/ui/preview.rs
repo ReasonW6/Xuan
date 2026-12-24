@@ -244,6 +244,11 @@ impl Preview {
         matches!(&self.body, Body::Files(files, _) if files.iter().any(|file| !file.exists))
     }
 
+    #[cfg(test)]
+    pub fn shows_picture(&self) -> bool {
+        matches!(self.body, Body::Image(_))
+    }
+
     fn new(entry: i64, body: Body, details: String) -> Self {
         Self {
             entry,

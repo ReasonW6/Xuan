@@ -1,7 +1,8 @@
 //! Slow lookups on separate threads, so the panel never waits for a disk or network drive.
 //!
-//! By the time an answer arrives, the entry may have changed. Answers about pictures carry the
-//! ticket of their request, so that late ones can be told from those that still are awaited.
+//! By the time an answer arrives, the entry may have changed. Answers about pictures, icons of
+//! files and missing files carry the ticket of their request, so that late ones can be told from
+//! those that still are awaited.
 
 use std::path::{Path, PathBuf};
 use std::slice;
@@ -51,7 +52,7 @@ pub enum Request {
     /// Icon of the program with this source id.
     SourceIcon(i64, PathBuf),
     /// Icon or thumbnail of a file.
-    FileIcon(PathBuf),
+    FileIcon(u64, PathBuf),
     /// Part of a picture for the list.
     Picture {
         ticket: u64,
@@ -63,7 +64,7 @@ pub enum Request {
         area: (u32, u32, u32, u32),
     },
     /// The picture file that an entry consists of, which is not in the history yet.
-    PictureFile(i64, PathBuf, Limit),
+    PictureFile(u64, i64, PathBuf, Limit),
     /// A picture file for the preview.
     View {
         ticket: u64,
@@ -167,9 +168,9 @@ fn open(original: &Original) -> std::result::Result<Pixels, &'static str> {
 pub enum Loaded {
     /// The icon as pixels to draw and as a file to keep.
     SourceIcon(i64, Option<(Pixels, Vec<u8>)>),
-    FileIcon(PathBuf, Option<Pixels>),
+    FileIcon(u64, PathBuf, Option<Pixels>),
     Picture(u64, Option<Pixels>),
-    PictureFile(i64, PictureFile),
+    PictureFile(u64, i64, PictureFile),
     View(u64, Option<View>),
     Open(u64, std::result::Result<Pixels, &'static str>),
     Saved(u64, Result<NewEntry>),
@@ -192,7 +193,7 @@ impl Request {
     fn lane(&self) -> Lane {
         let files = match self {
             Self::View { path, .. } | Self::Open(_, Original::File(path)) => slice::from_ref(path),
-            Self::PictureFile(_, path, _) | Self::FileIcon(path) => slice::from_ref(path),
+            Self::PictureFile(_, _, path, _) | Self::FileIcon(_, path) => slice::from_ref(path),
             Self::MissingFiles(_, _, files) => files,
             _ => &[],
         };
@@ -214,14 +215,14 @@ impl Request {
             Self::SourceIcon(id, path) => {
                 Loaded::SourceIcon(id, shell_image(&path, ICON_SIZE, SIIGBF_ICONONLY).ok())
             }
-            Self::FileIcon(path) => {
+            Self::FileIcon(ticket, path) => {
                 let size = if image::is_picture(&path) {
                     PICTURE_SIZE
                 } else {
                     ICON_SIZE
                 };
                 let icon = shell_image(&path, size, SIIGBF_RESIZETOFIT);
-                Loaded::FileIcon(path, icon.ok().map(|(pixels, _)| pixels))
+                Loaded::FileIcon(ticket, path, icon.ok().map(|(pixels, _)| pixels))
             }
             Self::Picture {
                 ticket,
@@ -243,8 +244,8 @@ impl Request {
                 let picture = fits.then(|| image::resize(&original, size, area).ok());
                 Loaded::Picture(ticket, picture.flatten())
             }
-            Self::PictureFile(id, path, limit) => {
-                Loaded::PictureFile(id, PictureFile::read(path, limit))
+            Self::PictureFile(ticket, id, path, limit) => {
+                Loaded::PictureFile(ticket, id, PictureFile::read(path, limit))
             }
             Self::View {
                 ticket,

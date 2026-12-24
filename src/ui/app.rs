@@ -22,7 +22,7 @@ use super::liquid::{TabRow, Touch};
 use super::list::file_name;
 use super::list::{ListPicture, Row};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
-use super::look::{Passage, has_files, is_picture};
+use super::look::{Look, Passage, has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH, Spring};
 use super::options::{Choice, Options};
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
@@ -215,11 +215,11 @@ pub struct App {
     pub tip: Option<Tip>,
     pub tip_visible: bool,
     /// File icons that became a bitmap with the next frame.
-    loaded_icons: Vec<(PathBuf, Option<Pixels>)>,
+    loaded_icons: Vec<(u64, PathBuf, Option<Pixels>)>,
     /// The same for pictures in the list.
     pub loaded_pictures: Vec<(u64, Pixels)>,
     /// Picture files that have been read, for their entries.
-    read_pictures: Vec<(i64, PictureFile)>,
+    read_pictures: Vec<(u64, i64, PictureFile)>,
     pub opening: Option<Opening>,
     /// Number of the last request about a picture.
     last_ticket: u64,
@@ -229,13 +229,15 @@ pub struct App {
     deleted: Vec<(i64, i64)>,
 
     pub source_icons: HashMap<i64, Option<Bitmap>>,
-    pub file_icons: HashMap<PathBuf, Option<Bitmap>>,
+    /// With the ticket of the request for each.
+    file_icons: HashMap<PathBuf, (u64, Option<Bitmap>)>,
     pub pictures: HashMap<i64, ListPicture>,
     pub missing: HashMap<i64, bool>,
     /// Entries whose files are looked for or were, and the ticket of that request.
     requested: HashMap<i64, u64>,
-    /// Entries whose picture file is being read, and those where that failed.
-    pub examined: HashSet<i64>,
+    /// Entries whose picture file is being read, with the ticket of that request, and those where
+    /// that failed.
+    examined: HashMap<i64, u64>,
     pub unreadable: HashSet<i64>,
 
     pub mouse: Option<(f32, f32)>,
@@ -353,7 +355,7 @@ impl App {
             pictures: HashMap::new(),
             missing: HashMap::new(),
             requested: HashMap::new(),
-            examined: HashSet::new(),
+            examined: HashMap::new(),
             unreadable: HashSet::new(),
             mouse: None,
             last_mouse: None,
@@ -433,13 +435,45 @@ impl App {
                 continue;
             };
             let entry = entry.clone();
-            for path in entry.preview.lines().map(Path::new) {
-                self.file_icons.remove(path);
-                self.loaded_icons.retain(|(loaded, _)| loaded != path);
+            for path in self.files(&entry) {
+                self.file_icons.remove(&path);
             }
-            if self.preview.as_ref().is_some_and(|open| open.entry == id) {
+            if !self.is_previewed(id) {
+                continue;
+            }
+            if entry.width == 0 && Look::of(&entry) == Look::Image {
+                // Until the file has been read, nothing better can be shown than what is there.
+                self.examine(&entry);
+            } else {
                 self.load_preview(&entry);
             }
+        }
+    }
+
+    fn is_previewed(&self, id: i64) -> bool {
+        let preview = self.preview.as_ref();
+        self.view == View::Preview && preview.is_some_and(|preview| preview.entry == id)
+    }
+
+    /// All files of an entry. It keeps only some of them with it for the list.
+    fn files(&self, entry: &Entry) -> Vec<PathBuf> {
+        let paths = |list: &str| list.lines().map(PathBuf::from).collect::<Vec<_>>();
+        let listed = paths(&entry.preview);
+        if listed.len() >= entry.length {
+            return listed;
+        }
+        let all = self.store.payload(entry.id, Format::Files).ok().flatten();
+        all.map_or(listed, |all| paths(&String::from_utf8_lossy(&all)))
+    }
+
+    /// Has the picture file read that an entry consists of.
+    pub fn examine(&mut self, entry: &Entry) {
+        if !self.examined.contains_key(&entry.id) {
+            let ticket = self.ticket();
+            self.examined.insert(entry.id, ticket);
+            let (file, limit) = (PathBuf::from(&entry.preview), self.settings.limit());
+            let request = Request::PictureFile(ticket, entry.id, file, limit);
+            self.loader.request(request);
         }
     }
 
@@ -476,6 +510,7 @@ impl App {
         self.found_files.remove(&id);
         self.missing.remove(&id);
         self.requested.remove(&id);
+        self.examined.remove(&id);
         self.unreadable.remove(&id);
     }
 
@@ -1916,41 +1951,47 @@ impl App {
 
     fn take_loaded(&mut self) {
         while let Some(loaded) = self.loader.next() {
-            match loaded {
-                Loaded::SourceIcon(id, icon) => {
-                    if let Some((_, file)) = icon {
-                        let _ = self.store.set_source_icon(id, &file);
-                        if let Some(source) = self.sources.get_mut(&id) {
-                            source.icon = Some(file);
-                        }
-                        // Decoded from the stored file with the next frame.
-                        self.source_icons.remove(&id);
+            self.take(loaded);
+        }
+    }
+
+    fn take(&mut self, loaded: Loaded) {
+        match loaded {
+            Loaded::SourceIcon(id, icon) => {
+                if let Some((_, file)) = icon {
+                    let _ = self.store.set_source_icon(id, &file);
+                    if let Some(source) = self.sources.get_mut(&id) {
+                        source.icon = Some(file);
                     }
+                    // Decoded from the stored file with the next frame.
+                    self.source_icons.remove(&id);
                 }
-                Loaded::FileIcon(path, pixels) => {
-                    self.loaded_icons.push((path, pixels));
+            }
+            Loaded::FileIcon(ticket, path, pixels) => {
+                self.loaded_icons.push((ticket, path, pixels));
+            }
+            Loaded::Picture(ticket, pixels) => {
+                self.loaded_pictures
+                    .extend(pixels.map(|pixels| (ticket, pixels)));
+            }
+            Loaded::PictureFile(ticket, id, picture) => {
+                self.read_pictures.push((ticket, id, picture));
+            }
+            Loaded::View(ticket, view) => {
+                if let (Some(preview), Some(view)) = (&mut self.preview, view) {
+                    preview.picture_loaded(ticket, view);
                 }
-                Loaded::Picture(ticket, pixels) => {
-                    self.loaded_pictures
-                        .extend(pixels.map(|pixels| (ticket, pixels)));
+            }
+            Loaded::Open(ticket, picture) => self.picture_opened(ticket, picture),
+            Loaded::Saved(ticket, picture) => self.picture_saved(ticket, picture),
+            Loaded::MissingFiles(ticket, id, missing) => {
+                if self.requested.get(&id) == Some(&ticket) {
+                    self.missing.insert(id, missing);
                 }
-                Loaded::PictureFile(id, picture) => self.read_pictures.push((id, picture)),
-                Loaded::View(ticket, view) => {
-                    if let (Some(preview), Some(view)) = (&mut self.preview, view) {
-                        preview.picture_loaded(ticket, view);
-                    }
-                }
-                Loaded::Open(ticket, picture) => self.picture_opened(ticket, picture),
-                Loaded::Saved(ticket, picture) => self.picture_saved(ticket, picture),
-                Loaded::MissingFiles(ticket, id, missing) => {
-                    if self.requested.get(&id) == Some(&ticket) {
-                        self.missing.insert(id, missing);
-                    }
-                }
-                Loaded::Task(Done::ExplorerRestarted(result)) => self.explorer_restarted(result),
-                Loaded::Task(Done::AdminMode(enabled, result)) => {
-                    self.admin_mode_changed(enabled, result)
-                }
+            }
+            Loaded::Task(Done::ExplorerRestarted(result)) => self.explorer_restarted(result),
+            Loaded::Task(Done::AdminMode(enabled, result)) => {
+                self.admin_mode_changed(enabled, result)
             }
         }
     }
@@ -1960,9 +2001,11 @@ impl App {
         // That can make two entries one. If one of them was deleted and may still come back, the
         // other one would be lost with it.
         if self.deleted.is_empty() {
-            for (id, picture) in std::mem::take(&mut self.read_pictures) {
-                self.take_picture(id, picture);
-                self.dirty = true;
+            for (ticket, id, picture) in std::mem::take(&mut self.read_pictures) {
+                if self.examined.get(&id) == Some(&ticket) {
+                    self.take_picture(id, picture);
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -2011,6 +2054,7 @@ impl App {
         if self.entry(id).is_none_or(|entry| entry.kind != Kind::Files) {
             return;
         }
+        let is_previewed = self.is_previewed(id);
         let result = match picture {
             PictureFile::Entry(entry) => {
                 let limit = self.settings.limit();
@@ -2028,6 +2072,11 @@ impl App {
         self.anchor_scroll();
         if result.and_then(|()| self.load()).is_err() {
             self.unreadable.insert(id);
+        }
+        // It may be another entry now.
+        let open = self.preview.as_ref().filter(|_| is_previewed);
+        if let Some(entry) = open.and_then(|open| self.entry(open.entry)).cloned() {
+            self.load_preview(&entry);
         }
     }
 
@@ -2051,18 +2100,20 @@ impl App {
     }
 
     pub fn file_icon(&mut self, canvas: &Canvas, path: &std::path::Path) -> Option<Bitmap> {
-        for (path, pixels) in std::mem::take(&mut self.loaded_icons) {
-            let icon = pixels.and_then(|pixels| canvas.create_bitmap(&pixels).ok());
-            // An older request can fail later, when the file has come back meanwhile.
-            if icon.is_some() || !matches!(self.file_icons.get(&path), Some(Some(_))) {
-                self.file_icons.insert(path, icon);
+        for (ticket, path, pixels) in std::mem::take(&mut self.loaded_icons) {
+            if let Some((awaited, icon)) = self.file_icons.get_mut(&path)
+                && *awaited == ticket
+            {
+                *icon = pixels.and_then(|pixels| canvas.create_bitmap(&pixels).ok());
             }
         }
-        if let Some(icon) = self.file_icons.get(path) {
+        if let Some((_, icon)) = self.file_icons.get(path) {
             return icon.clone();
         }
-        self.loader.request(Request::FileIcon(path.to_owned()));
-        self.file_icons.insert(path.to_owned(), None);
+        let ticket = self.ticket();
+        self.loader
+            .request(Request::FileIcon(ticket, path.to_owned()));
+        self.file_icons.insert(path.to_owned(), (ticket, None));
         None
     }
 
@@ -2073,7 +2124,7 @@ impl App {
         if !self.requested.contains_key(&entry.id) {
             let ticket = self.ticket();
             self.requested.insert(entry.id, ticket);
-            let files = entry.preview.lines().map(PathBuf::from).collect();
+            let files = self.files(entry);
             let request = Request::MissingFiles(ticket, entry.id, files);
             self.loader.request(request);
         }
@@ -2402,7 +2453,7 @@ pub mod tests {
             wait_until(&mut app, |app| app.missing.contains_key(&id));
             assert!(is_missing(&mut app));
             app.perform(Action::OpenPreview(id));
-            app.file_icons.insert(file.clone(), None);
+            app.file_icons.insert(file.clone(), (0, None));
             let late = app.requested[&id];
 
             std::fs::write(&file, "back").unwrap();
@@ -2415,12 +2466,105 @@ pub mod tests {
             assert!(app.file_icons.is_empty());
             let preview = app.preview.as_ref().unwrap();
             assert!(preview.scroll == 7.0 && !preview.shows_missing_files());
-            assert_ne!(
-                app.requested[&id], late,
-                "an answer to the first request is ignored"
-            );
+            app.take(Loaded::MissingFiles(late, id, true));
+            assert!(!is_missing(&mut app), "nobody waits for this answer");
             wait_until(&mut app, |app| app.missing.contains_key(&id));
             assert!(!is_missing(&mut app));
+        });
+    }
+
+    #[test]
+    fn a_picture_file_stays_in_the_preview_when_it_is_copied_again() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-picture-again", window, None);
+            let pixels = Pixels {
+                width: 2,
+                height: 2,
+                data: vec![255; 16],
+            };
+            let small = image::encode_png(&pixels).unwrap();
+            let file = test_dir("app-picture-again-file").join("large.png");
+            std::fs::write(&file, &small).unwrap();
+            let limit = app.settings.limit();
+            let copy = |app: &mut App, time| {
+                let content = Content {
+                    files: vec![file.clone()],
+                    ..Default::default()
+                };
+                let entry = content.into_entry().unwrap().unwrap();
+                let id = app.store.add(&entry, None, time, limit).unwrap().unwrap();
+                app.load().unwrap();
+                assert_eq!(app.entry(id).unwrap().width, 0);
+                id
+            };
+            // What the loader itself finds is not taken here, because the file is not large.
+            let answer = |app: &mut App, ticket, id, picture| {
+                app.take(Loaded::PictureFile(ticket, id, picture));
+                app.take_pictures();
+            };
+            let read = || PictureFile::Thumbnail((2, 2), small.clone());
+            let shows_picture = |app: &App| app.preview.as_ref().unwrap().shows_picture();
+
+            let id = copy(&mut app, 2);
+            app.examine(&app.entry(id).unwrap().clone());
+            let first = app.examined[&id];
+            answer(&mut app, first, id, read());
+            app.perform(Action::OpenPreview(id));
+            assert!(shows_picture(&app));
+
+            copy(&mut app, 3);
+            assert!(shows_picture(&app));
+            answer(&mut app, first, id, PictureFile::Unreadable);
+            assert!(shows_picture(&app) && !app.unreadable.contains(&id));
+            let second = app.examined[&id];
+            answer(&mut app, second, id, read());
+            assert!(shows_picture(&app) && app.entry(id).unwrap().width == 2);
+
+            copy(&mut app, 4);
+            let third = app.examined[&id];
+            answer(&mut app, third, id, PictureFile::Unreadable);
+            assert!(!shows_picture(&app) && app.unreadable.contains(&id));
+
+            // Nobody sees it any more.
+            app.view = View::List;
+            copy(&mut app, 5);
+            assert!(app.examined.is_empty());
+        });
+    }
+
+    #[test]
+    fn files_that_the_list_does_not_show_are_looked_for_too() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-many-files", window, None);
+            let folder = test_dir("app-many-files-folder");
+            let files: Vec<PathBuf> = (0..25)
+                .map(|index| folder.join(format!("{index}.txt")))
+                .collect();
+            for file in &files {
+                std::fs::write(file, "text").unwrap();
+            }
+            std::fs::remove_file(&files[22]).unwrap();
+            let copy = |app: &mut App, time| {
+                let content = Content {
+                    files: files.clone(),
+                    ..Default::default()
+                };
+                let entry = content.into_entry().unwrap().unwrap();
+                let limit = app.settings.limit();
+                let id = app.store.add(&entry, None, time, limit).unwrap().unwrap();
+                app.load().unwrap();
+                app.entry(id).unwrap().clone()
+            };
+            let entry = copy(&mut app, 2);
+            app.files_missing(&entry);
+            wait_until(&mut app, |app| app.missing.contains_key(&entry.id));
+            assert!(app.files_missing(&entry));
+
+            for file in &files {
+                app.file_icons.insert(file.clone(), (0, None));
+            }
+            copy(&mut app, 3);
+            assert!(app.file_icons.is_empty());
         });
     }
 
