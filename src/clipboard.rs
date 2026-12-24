@@ -151,6 +151,8 @@ impl Drop for Owner {
 
 /// These go in this order after the clipboard was closed.
 struct OpenedClipboard {
+    #[cfg(test)]
+    since: std::time::Instant,
     _owner: Option<Owner>,
     _turn: MutexGuard<'static, ()>,
 }
@@ -177,6 +179,8 @@ impl OpenedClipboard {
             if result.is_ok() {
                 HELD.store(0, Ordering::Relaxed);
                 return Ok(Self {
+                    #[cfg(test)]
+                    since: std::time::Instant::now(),
                     _owner: owner,
                     _turn: turn,
                 });
@@ -226,8 +230,14 @@ impl Drop for OpenedClipboard {
         unsafe {
             let _ = CloseClipboard();
         }
+        #[cfg(test)]
+        LONGEST.fetch_max(self.since.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
+
+/// For how many microseconds the clipboard was open at most.
+#[cfg(test)]
+pub static LONGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether Windows keeps much of what was read in the memory of this process.
 pub fn holds_much() -> bool {

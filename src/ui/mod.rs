@@ -1,6 +1,8 @@
 //! The panel process: its window, messages and frame loop.
 
 mod app;
+#[cfg(test)]
+mod bench;
 mod canvas;
 mod desktop;
 mod edit;
@@ -24,6 +26,7 @@ mod widgets;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::Path;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -124,10 +127,7 @@ pub fn run(arguments: Arguments) -> Result<()> {
     std::thread::spawn(Canvas::load_fonts);
     std::thread::spawn(load_input_method);
     let data = arguments.home().data();
-    let store = std::thread::spawn(move || {
-        let _lock = Lock::acquire(recorder::STORE_LOCK)?;
-        Store::open(&data)
-    });
+    let store = std::thread::spawn(move || open_store(&data));
     let device = Canvas::create_device()?;
     arguments.trace("device ready");
     let store = store.join().map_err(|_| "无法打开历史")??;
@@ -220,6 +220,11 @@ pub fn run(arguments: Arguments) -> Result<()> {
             }
         }
     }
+}
+
+fn open_store(data: &Path) -> Result<Store> {
+    let _lock = Lock::acquire(recorder::STORE_LOCK)?;
+    Store::open(data)
 }
 
 /// Loads the input method of the user into the process. Otherwise that happens when the panel

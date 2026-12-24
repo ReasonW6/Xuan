@@ -1,0 +1,273 @@
+//! Measures how long the thread of the panel is busy with large content, see `crate::bench`.
+
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::HWND;
+
+use super::Event;
+use super::app::tests::{hidden_canvas, plain_app};
+use super::app::{Action, App};
+use super::canvas::Canvas;
+use crate::bench::{Meter, long_text, put, screenshot, wide};
+use crate::clipboard::{Content, picture_from_pixels};
+use crate::recorder::{Job, Recorder};
+use crate::settings::{Home, Settings};
+use crate::store::Limit;
+use crate::win::{initialize_com, test_dir, with_private_clipboard};
+
+const LIMIT: Limit = Limit {
+    count: 500,
+    bytes: 1 << 30,
+};
+
+/// The longest that the panel was busy, and how often for longer than a frame.
+#[derive(Default)]
+struct Steps {
+    longest: Duration,
+    total: Duration,
+    count: u32,
+}
+
+impl Steps {
+    fn step(&mut self, work: impl FnOnce()) -> Duration {
+        let start = Instant::now();
+        work();
+        let time = start.elapsed();
+        self.longest = self.longest.max(time);
+        self.total += time;
+        self.count += 1;
+        time
+    }
+
+    fn average(&self) -> Duration {
+        self.total / self.count.max(1)
+    }
+}
+
+/// Draws a frame and waits until it is done.
+fn draw(app: &mut App, canvas: &mut Canvas) {
+    app.draw(canvas).unwrap();
+    canvas.shown();
+}
+
+/// Lets the panel go on until nothing moves and nothing is awaited for a while.
+fn settle(app: &mut App, canvas: &mut Canvas, steps: &mut Steps, time: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < time {
+        steps.step(|| {
+            app.handle(Event::Loaded);
+            app.take_pictures();
+            draw(app, canvas);
+        });
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn preview(name: &'static str, content: impl FnOnce() -> Content + Send + 'static) {
+    with_private_clipboard(move |window: HWND| {
+        let mut app = plain_app(&format!("bench-{name}"), window);
+        let entry = content().into_entry().unwrap().unwrap();
+        let id = app.store.add(&entry, None, 2, LIMIT).unwrap().unwrap();
+        drop(entry);
+        app.load().unwrap();
+        let mut canvas = hidden_canvas();
+        let mut steps = Steps::default();
+        settle(
+            &mut app,
+            &mut canvas,
+            &mut steps,
+            Duration::from_millis(500),
+        );
+        let meter = Meter::start();
+        let mut steps = Steps::default();
+        let open = steps.step(|| {
+            app.perform(Action::OpenPreview(id));
+            draw(&mut app, &mut canvas);
+        });
+        settle(
+            &mut app,
+            &mut canvas,
+            &mut steps,
+            Duration::from_millis(900),
+        );
+        let mut scroll = Steps::default();
+        for _ in 0..100 {
+            scroll.step(|| {
+                app.handle(Event::Wheel(-3.0));
+                draw(&mut app, &mut canvas);
+            });
+        }
+        println!(
+            "BENCH preview {name:<14} opens in {open:>9.1?}, longest step {:>9.1?}, scrolls in {:>7.1?} (at most {:.1?})",
+            steps.longest,
+            scroll.average(),
+            scroll.longest,
+        );
+        meter.report(&format!("preview {name}"));
+    });
+}
+
+fn text(text: String) -> Content {
+    Content {
+        text: Some(text),
+        ..Default::default()
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_preview_text() {
+    preview("40K", || text(long_text(40_000)));
+}
+
+#[test]
+#[ignore]
+fn bench_preview_large_text() {
+    preview("50 MB", || text(long_text(50 << 20)));
+}
+
+#[test]
+#[ignore]
+fn bench_preview_json() {
+    preview("JSON line", || {
+        let items = (0..40_000).map(|index| format!("{{\"id\":{index},\"name\":\"条目{index}\"}}"));
+        text(format!("[{}]", items.collect::<Vec<_>>().join(",")))
+    });
+}
+
+#[test]
+#[ignore]
+fn bench_preview_html() {
+    preview("HTML 5 MB", || {
+        let row = "<style>a{}</style><p style=\"color:red\">一段<b>加粗</b>的文字 and more</p>";
+        let html = format!("Version:0.9\r\n<body>{}</body>", row.repeat(60_000));
+        Content {
+            html: Some(html.into_bytes()),
+            ..text("一段加粗的文字 and more\r\n\r\n".repeat(60_000))
+        }
+    });
+}
+
+#[test]
+#[ignore]
+fn bench_preview_picture() {
+    preview("picture 8K", || {
+        initialize_com();
+        let entry = picture_from_pixels(screenshot(7680, 4320)).unwrap();
+        let (_, png) = entry.payloads.into_iter().next().unwrap();
+        Content {
+            png: Some(png),
+            ..Default::default()
+        }
+    });
+}
+
+#[test]
+#[ignore]
+fn bench_search() {
+    with_private_clipboard(|window| {
+        let mut app = plain_app("bench-search", window);
+        for index in 0..10 {
+            let entry = text(format!("{index} {}", long_text(5 << 20)));
+            let entry = entry.into_entry().unwrap().unwrap();
+            app.store.add(&entry, None, 2 + index, LIMIT).unwrap();
+        }
+        app.load().unwrap();
+        let mut canvas = hidden_canvas();
+        let mut before = Steps::default();
+        let settling = Duration::from_millis(500);
+        settle(&mut app, &mut canvas, &mut before, settling);
+        let meter = Meter::start();
+        let mut steps = Steps::default();
+        for unit in "81920".encode_utf16() {
+            let time = steps.step(|| {
+                app.handle(Event::Character(unit));
+                draw(&mut app, &mut canvas);
+            });
+            print!("{time:.1?} ");
+        }
+        println!();
+        let start = Instant::now();
+        while app.shown.len() < 10 && start.elapsed() < Duration::from_secs(10) {
+            let short = Duration::from_millis(10);
+            settle(&mut app, &mut canvas, &mut steps, short);
+        }
+        println!(
+            "BENCH search in 50 MB: longest step {:.1?}, all {} found after another {:.1?}",
+            steps.longest,
+            app.shown.len(),
+            start.elapsed(),
+        );
+        meter.report("search 50 MB");
+    });
+}
+
+/// The first frame of a list with pictures.
+#[test]
+#[ignore]
+fn bench_list() {
+    with_private_clipboard(|window| {
+        let mut app = plain_app("bench-list", window);
+        for index in 0..12 {
+            // Some are so long that their small version is not enough.
+            let (width, height) = if index % 3 == 0 {
+                (1200, 9000 + index)
+            } else {
+                (1920, 1080 + index)
+            };
+            let entry = picture_from_pixels(screenshot(width, height)).unwrap();
+            app.store
+                .add(&entry, None, 2 + i64::from(index), LIMIT)
+                .unwrap();
+        }
+        app.load().unwrap();
+        let mut canvas = hidden_canvas();
+        let mut steps = Steps::default();
+        let first = steps.step(|| draw(&mut app, &mut canvas));
+        let settling = Duration::from_millis(800);
+        settle(&mut app, &mut canvas, &mut steps, settling);
+        let mut scroll = Steps::default();
+        for _ in 0..60 {
+            scroll.step(|| {
+                app.handle(Event::Wheel(-0.5));
+                app.handle(Event::Loaded);
+                draw(&mut app, &mut canvas);
+            });
+        }
+        println!(
+            "BENCH list: first frame {first:.1?}, longest {:.1?}, scrolls in {:.1?} (at most {:.1?})",
+            steps.longest,
+            scroll.average(),
+            scroll.longest,
+        );
+    });
+}
+
+/// How long the history takes to open while a large copy is recorded.
+#[test]
+#[ignore]
+fn bench_open_while_recording() {
+    with_private_clipboard(|window| {
+        initialize_com();
+        let home = Home::new(&test_dir("bench-open"));
+        let recorder = Recorder::start(home.clone(), Settings::default(), window);
+        let mut opened = Steps::default();
+        let alone = opened.step(|| drop(super::open_store(&home.data()).unwrap()));
+        put(&[(13, &wide(&long_text(100 << 20)))]);
+        recorder.send(Job::Copied(None));
+        let start = Instant::now();
+        let mut steps = Steps::default();
+        while start.elapsed() < Duration::from_millis(2500) {
+            steps.step(|| {
+                let store = super::open_store(&home.data()).unwrap();
+                store.entries().unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        recorder.stop();
+        println!(
+            "BENCH history opens in {alone:.1?}, while recording in at most {:.1?}",
+            steps.longest
+        );
+    });
+}

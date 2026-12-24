@@ -53,6 +53,10 @@ features = [
 [dependencies.windows-numerics]
 version = "0.101"
 
+[dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_System_ProcessStatus"]
+
 [build-dependencies]
 winresource = "0.1"
 

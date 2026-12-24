@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod arguments;
+#[cfg(test)]
+mod bench;
 mod clipboard;
 mod crypt;
 mod daemon;

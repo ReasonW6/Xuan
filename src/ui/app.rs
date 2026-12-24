@@ -2252,8 +2252,13 @@ pub mod tests {
         App::new(arguments, window, (380, 560), 1.0, store, settings).unwrap()
     }
 
+    /// One that stays open next to other windows.
+    pub fn plain_app(name: &str, window: HWND) -> App {
+        app(name, window, Some("NUL".to_owned()))
+    }
+
     pub fn glass_app(name: &str, window: HWND) -> App {
-        let mut app = app(name, window, Some("NUL".to_owned()));
+        let mut app = plain_app(name, window);
         app.settings.material = Material::Glass;
         app.theme = Theme::new(&app.settings);
         app
