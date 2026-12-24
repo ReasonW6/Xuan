@@ -260,7 +260,6 @@ impl Preview {
         }
     }
 
-    #[cfg(test)]
     pub fn shows_missing_files(&self) -> bool {
         matches!(&self.body, Body::Files(files, _) if files.iter().any(|file| !file.exists))
     }
@@ -337,7 +336,7 @@ fn describe_files<'a>(files: impl Iterator<Item = (&'a Path, Option<Metadata>)>)
     let missing = files.iter().filter(|file| !file.exists).count();
     // The size of a single file is beside it.
     let details = match total {
-        _ if files.len() == 1 => String::new(),
+        _ if files.len() <= 1 => String::new(),
         _ if missing > 0 => format!("{missing} 个已失效"),
         Some(total) => format!("共 {}", format_size(total as i64)),
         None => String::new(),

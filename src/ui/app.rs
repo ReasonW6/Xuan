@@ -468,6 +468,13 @@ impl App {
         self.view == View::Preview && preview.is_some_and(|preview| preview.entry == id)
     }
 
+    /// Whether the list or the preview tells that files of an entry are missing. The preview looks
+    /// for several files itself, and later than the list.
+    fn seems_missing(&self, id: i64) -> bool {
+        let preview = self.preview.as_ref().filter(|_| self.is_previewed(id));
+        self.missing.get(&id) == Some(&true) || preview.is_some_and(Preview::shows_missing_files)
+    }
+
     /// All files of an entry. It keeps only some of them with it for the list.
     fn files(&self, entry: &Entry) -> Vec<PathBuf> {
         let paths = |list: &str| list.lines().map(PathBuf::from).collect::<Vec<_>>();
@@ -1788,8 +1795,11 @@ impl App {
             return self.notify("原文件已移动或删除，无法粘贴");
         }
         // Their paths can be pasted as text whether they are there or not.
-        if !content.files.is_empty() && self.missing.get(&id) == Some(&true) {
+        if !content.files.is_empty() && self.seems_missing(id) {
             self.look_again(id);
+            // The list may show another file of it, or a picture, which is higher.
+            self.anchor_scroll();
+            self.update_shown();
         }
         if let Err(error) = clipboard::write(&content) {
             return self.notify(format!("无法写入剪贴板：{error}"));
@@ -2772,6 +2782,25 @@ pub mod tests {
             app.perform(Action::Paste(id));
             assert!(!app.preview.as_ref().unwrap().shows_missing_files());
             assert!(!app.missing.contains_key(&id));
+
+            // Only the preview has seen this.
+            std::fs::remove_file(&files[1]).unwrap();
+            app.missing.insert(id, false);
+            app.perform(Action::OpenPreview(id));
+            assert!(app.preview.as_ref().unwrap().shows_missing_files());
+            std::fs::write(&files[1], "back").unwrap();
+            app.perform(Action::Paste(id));
+            assert!(!app.preview.as_ref().unwrap().shows_missing_files());
+
+            // The list goes on to show the file that was searched for.
+            app.view = View::List;
+            app.search.insert("b.txt");
+            app.update_shown();
+            assert_eq!(app.found_files.get(&id), Some(&files[1]));
+            app.missing.insert(id, true);
+            app.perform(Action::Paste(id));
+            assert!(!app.missing.contains_key(&id));
+            assert_eq!(app.found_files.get(&id), Some(&files[1]));
         });
     }
 
