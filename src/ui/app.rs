@@ -1471,7 +1471,7 @@ impl App {
                         text,
                         ..Default::default()
                     };
-                    let _ = clipboard::write(self.window, &content);
+                    let _ = clipboard::write(&content);
                     if key == VK_X {
                         self.edit(|field| field.key(Key::Delete, false, false));
                     }
@@ -1509,7 +1509,7 @@ impl App {
                     text: Some(text.clone()),
                     ..Default::default()
                 };
-                match clipboard::write(self.window, &content) {
+                match clipboard::write(&content) {
                     Ok(()) => self.notify(format!("已复制 {text}")),
                     Err(error) => self.notify(format!("无法写入剪贴板：{error}")),
                 }
@@ -1673,7 +1673,7 @@ impl App {
             self.missing.insert(id, true);
             return self.notify("原文件已移动或删除，无法粘贴");
         }
-        if let Err(error) = clipboard::write(self.window, &content) {
+        if let Err(error) = clipboard::write(&content) {
             return self.notify(format!("无法写入剪贴板：{error}"));
         }
         if !self.is_pinned {

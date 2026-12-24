@@ -163,6 +163,12 @@ impl Pending {
     }
 }
 
+/// Gives back what a finished job no longer needs.
+fn release_memory() {
+    clipboard::release_memory();
+    win::trim_memory();
+}
+
 struct Worker {
     home: Home,
     settings: Settings,
@@ -183,7 +189,7 @@ impl Worker {
                         Ok(task) => task,
                         Err(RecvTimeoutError::Timeout) => {
                             self.restore();
-                            win::trim_memory();
+                            release_memory();
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -205,7 +211,7 @@ impl Worker {
                 }
             };
             if self.pending.is_none() {
-                win::trim_memory();
+                release_memory();
             }
         }
     }
@@ -270,7 +276,7 @@ impl Worker {
         // newer does, which the listener has to take first.
         let known = self.pending.as_ref().map(|pending| pending.state);
         let is_taken = |state| state == self.taken.load(Ordering::Acquire);
-        let newer = clipboard::exchange(self.window, &content, known, is_taken)?;
+        let newer = clipboard::exchange(&content, known, is_taken)?;
         let pending = self.pending.take().map(|pending| pending.content);
         let original = newer.or(pending).unwrap_or_default();
         if !win::accepts_input_from_us(unsafe { GetForegroundWindow() }) {
@@ -290,7 +296,7 @@ impl Worker {
 
     fn restore(&mut self) {
         if let Some(pending) = self.pending.take().filter(Pending::is_there) {
-            let _ = clipboard::write_over(self.window, &pending.content, pending.state);
+            let _ = clipboard::write_over(&pending.content, pending.state);
         }
     }
 
@@ -362,7 +368,7 @@ mod tests {
             // Announced twice.
             assert!(listener.take(notepad(), 1001).is_none());
             worker.record(copied).unwrap();
-            clipboard::write(window, &text("ours")).unwrap();
+            clipboard::write(&text("ours")).unwrap();
             assert!(listener.take(None, 2000).is_none());
             // The same if that happened after the listener had looked.
             assert!(clipboard::read_copy().unwrap().is_none());
@@ -425,6 +431,21 @@ mod tests {
     }
 
     #[test]
+    fn a_large_copy_does_not_stay_in_memory() {
+        with_private_clipboard(|window| {
+            initialize_com();
+            let home = Home::new(&test_dir("recorder-large"));
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
+            copy(&"large".repeat(1 << 20));
+            recorder.send(Job::Copied(None));
+            recorder.stop();
+            assert!(!clipboard::holds_much());
+            let store = Store::open(&home.data()).unwrap();
+            assert_eq!(store.entries().unwrap()[0].length, 5 << 20);
+        });
+    }
+
+    #[test]
     fn sequence_skips_deleted_entries_and_repeats() {
         with_private_clipboard(|window| {
             let (mut listener, mut worker) = (listener(), worker("recorder-sequence", window));
@@ -459,7 +480,7 @@ mod tests {
             copy("last");
             let waiting = listener.take(None, now_ms()).unwrap();
             // The paste was asked for before the copy, so it comes first.
-            clipboard::write(window, &text("pasted")).unwrap();
+            clipboard::write(&text("pasted")).unwrap();
             worker.pending = Some(Pending {
                 content: text("last"),
                 due: Instant::now(),
@@ -473,7 +494,7 @@ mod tests {
 
     #[test]
     fn a_paste_leaves_the_listener_time_to_take_a_copy() {
-        with_private_clipboard(|window| {
+        with_private_clipboard(|_| {
             let mut listener = listener();
             copy("last");
             let asked = std::cell::Cell::new(0);
@@ -482,12 +503,12 @@ mod tests {
                 assert_eq!(state, clipboard::state());
                 asked.get() == 3
             };
-            let before = clipboard::exchange(window, &text("pasted"), None, is_taken).unwrap();
+            let before = clipboard::exchange(&text("pasted"), None, is_taken).unwrap();
             assert_eq!((before, asked.get()), (Some(text("last")), 3));
             // Once Xuan has written something, there is nothing to take.
             assert!(listener.take(None, now_ms()).is_none());
             let never = |_| -> bool { unreachable!() };
-            clipboard::exchange(window, &text("next"), None, never).unwrap();
+            clipboard::exchange(&text("next"), None, never).unwrap();
         });
     }
 
@@ -496,7 +517,7 @@ mod tests {
         with_private_clipboard(|window| {
             let mut worker = worker("recorder-restore", window);
             for (newer, expected) in [(None, "last"), (Some("newer"), "newer")] {
-                clipboard::write(window, &text("pasted")).unwrap();
+                clipboard::write(&text("pasted")).unwrap();
                 worker.pending = Some(Pending {
                     content: text("last"),
                     due: Instant::now(),

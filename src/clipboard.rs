@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -16,6 +17,9 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
 use windows::core::{HSTRING, w};
 
 use crate::image::{self, Pixels};
@@ -27,6 +31,12 @@ const MAX_ORIGINAL: i64 = 32 << 20;
 const MAX_PIXELS: u64 = 64 << 20;
 /// Files whose path is kept with an entry for the list.
 const LISTED_FILES: usize = 20;
+/// Less than this is not worth keeping other programs from the clipboard for another moment.
+const MUCH: usize = 1 << 20;
+
+/// Bytes this process has read from the clipboard since it last opened it. Windows keeps a copy of
+/// them in the memory of this process until it opens the clipboard again.
+static HELD: AtomicUsize = AtomicUsize::new(0);
 
 struct Formats {
     html: u32,
@@ -114,16 +124,62 @@ pub enum Refusal {
     Unreadable,
 }
 
-struct OpenedClipboard;
+/// A window that owns what Xuan puts on the clipboard, only while it does so. As long as the owner
+/// exists, Windows keeps a copy of everything in the memory of its process.
+struct Owner(HWND);
+
+impl Owner {
+    fn new() -> Result<Self> {
+        let (style, more) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
+        let (class, parent) = (w!("STATIC"), Some(HWND_MESSAGE));
+        let window = unsafe {
+            CreateWindowExW(
+                more, class, None, style, 0, 0, 0, 0, parent, None, None, None,
+            )?
+        };
+        Ok(Self(window))
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+/// These go in this order after the clipboard was closed.
+struct OpenedClipboard {
+    _owner: Option<Owner>,
+    _turn: MutexGuard<'static, ()>,
+}
 
 impl OpenedClipboard {
+    fn to_read() -> Result<Self> {
+        Self::new(false)
+    }
+
+    fn to_write() -> Result<Self> {
+        Self::new(true)
+    }
+
     /// Another program may hold the clipboard for a moment, so this retries for a while.
-    fn new(owner: Option<HWND>) -> Result<Self> {
+    fn new(writes: bool) -> Result<Self> {
+        // Windows lets two threads of a process open it at the same time. One of them would free
+        // what the other one is reading.
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|error| error.into_inner());
+        let owner = writes.then(Owner::new).transpose()?;
         let mut result = Ok(());
         for _ in 0..25 {
-            result = unsafe { OpenClipboard(owner) };
+            result = unsafe { OpenClipboard(owner.as_ref().map(|owner| owner.0)) };
             if result.is_ok() {
-                return Ok(Self);
+                HELD.store(0, Ordering::Relaxed);
+                return Ok(Self {
+                    _owner: owner,
+                    _turn: turn,
+                });
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -140,6 +196,7 @@ impl OpenedClipboard {
             }
             let data = std::slice::from_raw_parts(start.cast::<u8>(), GlobalSize(memory)).to_vec();
             let _ = GlobalUnlock(memory);
+            HELD.fetch_add(data.len(), Ordering::Relaxed);
             Some(data)
         }
     }
@@ -172,18 +229,31 @@ impl Drop for OpenedClipboard {
     }
 }
 
+/// Whether Windows keeps much of what was read in the memory of this process.
+pub fn holds_much() -> bool {
+    HELD.load(Ordering::Relaxed) >= MUCH
+}
+
+/// Lets go of that memory, which otherwise stays until the next copy. What is on the clipboard and
+/// its state do not change.
+pub fn release_memory() {
+    if holds_much() {
+        let _ = OpenedClipboard::to_read();
+    }
+}
+
 pub fn is_ours() -> bool {
     unsafe { IsClipboardFormatAvailable(formats().marker).is_ok() }
 }
 
 pub fn read() -> Result<Content> {
-    Ok(contents(&OpenedClipboard::new(None)?))
+    Ok(contents(&OpenedClipboard::to_read()?))
 }
 
 /// What another program has copied, with the state of the clipboard. `None` for what Xuan wrote,
 /// perhaps while this waited for the clipboard.
 pub fn read_copy() -> Result<Option<(Content, u32)>> {
-    let clipboard = OpenedClipboard::new(None)?;
+    let clipboard = OpenedClipboard::to_read()?;
     if is_ours() {
         return Ok(None);
     }
@@ -271,16 +341,16 @@ pub fn state_if_ours() -> Option<u32> {
     is_ours().then_some(state)
 }
 
-/// Replaces the clipboard content. `owner` must be a window of this process.
-pub fn write(owner: HWND, content: &Content) -> Result<()> {
+/// Replaces the clipboard content.
+pub fn write(content: &Content) -> Result<()> {
     let dib = bitmap(content)?;
-    fill(&OpenedClipboard::new(Some(owner))?, content, dib)
+    fill(&OpenedClipboard::to_write()?, content, dib)
 }
 
 /// Writes `content` only if the clipboard still is in this state.
-pub fn write_over(owner: HWND, content: &Content, expected: u32) -> Result<()> {
+pub fn write_over(content: &Content, expected: u32) -> Result<()> {
     let dib = bitmap(content)?;
-    let clipboard = OpenedClipboard::new(Some(owner))?;
+    let clipboard = OpenedClipboard::to_write()?;
     if state() == expected {
         fill(&clipboard, content, dib)?;
     }
@@ -291,20 +361,19 @@ pub fn write_over(owner: HWND, content: &Content, expected: u32) -> Result<()> {
 /// state `known`, what was there is known and not returned. A copy that was not `seen` yet stays
 /// there for a moment.
 pub fn exchange(
-    owner: HWND,
     content: &Content,
     known: Option<u32>,
     seen: impl Fn(u32) -> bool,
 ) -> Result<Option<Content>> {
     let dib = bitmap(content)?;
-    let mut clipboard = OpenedClipboard::new(Some(owner))?;
+    let mut clipboard = OpenedClipboard::to_write()?;
     for _ in 0..5 {
         if is_ours() || seen(state()) {
             break;
         }
         drop(clipboard);
         std::thread::sleep(Duration::from_millis(20));
-        clipboard = OpenedClipboard::new(Some(owner))?;
+        clipboard = OpenedClipboard::to_write()?;
     }
     let before = (known != Some(state())).then(|| contents(&clipboard));
     fill(&clipboard, content, dib)?;
@@ -692,8 +761,8 @@ pub mod tests {
     };
 
     fn round_trip(content: Content) -> Content {
-        with_private_clipboard(move |window| {
-            write(window, &content).unwrap();
+        with_private_clipboard(move |_| {
+            write(&content).unwrap();
             assert!(is_ours());
             read().unwrap()
         })
@@ -730,24 +799,21 @@ pub mod tests {
             height: 2,
             data: (0..4).flat_map(|i| [i, 9, 99, 255]).collect(),
         };
-        let result = with_private_clipboard(move |window| {
+        let result = with_private_clipboard(move |_| {
             initialize_com();
             // As a screenshot tool would provide it: only a bitmap.
             let dib = Some(image::dib_from_pixels(&pixels));
-            write(
-                window,
-                &Content {
-                    dib,
-                    ..Default::default()
-                },
-            )
+            write(&Content {
+                dib,
+                ..Default::default()
+            })
             .unwrap();
             let entry = read().unwrap().into_entry().unwrap().unwrap();
             assert_eq!((entry.kind, entry.width, entry.height), (Kind::Image, 2, 2));
 
             let mut store = Store::open(&test_dir("clipboard-image")).unwrap();
             let id = store.add(&entry, None, 1, LIMIT).unwrap().unwrap();
-            write(window, &Content::load(&store, id, false).unwrap().unwrap()).unwrap();
+            write(&Content::load(&store, id, false).unwrap().unwrap()).unwrap();
             // The same picture as PNG counts as the same content.
             let again = read().unwrap();
             assert!(again.png.is_some());
@@ -764,7 +830,7 @@ pub mod tests {
     fn pictures_copied_with_their_file_outlive_it() {
         let directory = test_dir("clipboard-picture-file");
         let file = directory.join("shot.png");
-        with_private_clipboard(move |window| {
+        with_private_clipboard(move |_| {
             initialize_com();
             let pixels = Pixels {
                 width: 2,
@@ -778,7 +844,7 @@ pub mod tests {
                 files: vec![file.clone()],
                 ..Default::default()
             };
-            write(window, &copied).unwrap();
+            write(&copied).unwrap();
             let entry = read().unwrap().into_entry().unwrap().unwrap();
             assert_eq!((entry.kind, entry.width), (Kind::Image, 2));
             assert_eq!(entry.preview, file.to_string_lossy());
@@ -1014,23 +1080,72 @@ pub mod tests {
     }
 
     #[test]
+    fn windows_keeps_no_copy_of_large_content_after_releasing_it() {
+        with_private_clipboard(|_| {
+            const LENGTH: usize = 32 << 20;
+            let content = Content {
+                text: Some("a".repeat(LENGTH / 2)),
+                ..Default::default()
+            };
+            write(&content).unwrap();
+            let (start, before) = {
+                let clipboard = OpenedClipboard::to_read().unwrap();
+                clipboard.data(CF_UNICODETEXT.0 as u32).unwrap();
+                let start = unsafe {
+                    let memory = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).unwrap().0);
+                    let start = GlobalLock(memory) as usize;
+                    let _ = GlobalUnlock(memory);
+                    start
+                };
+                (start, state())
+            };
+            let is_kept = || unsafe {
+                let mut region = MEMORY_BASIC_INFORMATION::default();
+                let length = size_of_val(&region);
+                VirtualQuery(Some(start as *const _), &mut region, length);
+                region.State == MEM_COMMIT && region.RegionSize >= LENGTH
+            };
+            assert!(is_kept() && holds_much());
+            release_memory();
+            assert_eq!((is_kept(), holds_much()), (false, false));
+            assert_eq!(state(), before);
+            assert_eq!(read().unwrap(), content);
+        });
+    }
+
+    #[test]
+    fn only_one_thread_at_a_time_has_the_clipboard_open() {
+        with_private_clipboard(|_| {
+            let opened = OpenedClipboard::to_read().unwrap();
+            let (sender, answer) = std::sync::mpsc::channel();
+            let other = std::thread::spawn(move || {
+                sender.send(OpenedClipboard::to_read().is_ok()).unwrap();
+            });
+            assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
+            drop(opened);
+            assert!(answer.recv().unwrap());
+            other.join().unwrap();
+        });
+    }
+
+    #[test]
     fn what_was_there_is_exchanged_in_one_go() {
-        with_private_clipboard(|window| {
+        with_private_clipboard(|_| {
             let text = |text: &str| Content {
                 text: Some(text.to_owned()),
                 ..Default::default()
             };
-            write(window, &text("first")).unwrap();
-            let before = exchange(window, &text("second"), None, |_| true).unwrap();
+            write(&text("first")).unwrap();
+            let before = exchange(&text("second"), None, |_| true).unwrap();
             assert_eq!(before, Some(text("first")));
             let known = state_if_ours();
             assert!(known.is_some());
-            let before = exchange(window, &text("third"), known, |_| true).unwrap();
+            let before = exchange(&text("third"), known, |_| true).unwrap();
             assert!(before.is_none());
             let pasted = state_if_ours().unwrap();
-            write_over(window, &text("late"), pasted - 1).unwrap();
+            write_over(&text("late"), pasted - 1).unwrap();
             assert_eq!(read().unwrap(), text("third"));
-            write_over(window, &text("back"), pasted).unwrap();
+            write_over(&text("back"), pasted).unwrap();
             assert_eq!(read().unwrap(), text("back"));
         });
     }

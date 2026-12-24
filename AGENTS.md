@@ -38,7 +38,7 @@ cargo fmt
 
 同一个 `xuan.exe` 按参数扮演不同角色（`arguments.rs`、`main.rs`）：
 
-- **后台进程**（`daemon.rs`）常驻，负责快捷键、托盘和启动面板。`recorder.rs` 有两个线程：一个在收到通知后立即取出剪贴板内容，另一个依次完成记录和顺序粘贴，这样耗时的图片不会让下一次复制丢失。内存占用是主要目标（见 spec），因此不要在这里加载面板用的 Direct3D 和 Direct2D，光标旁的提示用 GDI 绘制（`hint.rs`），做完一项工作后用 `win::trim_memory` 归还内存。
+- **后台进程**（`daemon.rs`）常驻，负责快捷键、托盘和启动面板。`recorder.rs` 有两个线程：一个在收到通知后立即取出剪贴板内容，另一个依次完成记录和顺序粘贴，这样耗时的图片不会让下一次复制丢失。内存占用是主要目标（见 spec），因此不要在这里加载面板用的 Direct3D 和 Direct2D，光标旁的提示用 GDI 绘制（`hint.rs`），做完一项工作后归还内存（`recorder.rs` 的 `release_memory`）。Windows 会在本进程中保留一份从剪贴板读取或写入的数据：读取的到再次打开剪贴板时才释放，写入的到所有者窗口销毁时才释放，所以写入用临时窗口（`clipboard::Owner`）。
 - **面板进程**（`--panel`，`ui/`）每次唤出时新建，关闭即退出，用 WARP 软件渲染。原因和实测数据见 [ADR 0002](docs/adr/0002-panel-process-software-rendering.md)。启动速度是主要目标：`ui::run` 把慢的步骤并行，并在取得焦点之前先显示首帧。
 - 管理员模式下，后台进程是 `C:\Program Files\Xuan Admin` 中的副本，由计划任务启动，`--install` 指回安装目录。因此程序所在的文件夹和安装目录不一定相同，查找数据要用 `Arguments::home()`，见 [ADR 0003](docs/adr/0003-protected-copy-for-admin-mode.md)。
 
