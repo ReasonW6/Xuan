@@ -582,6 +582,15 @@ impl Canvas {
         }
     }
 
+    /// The last frame.
+    #[cfg(test)]
+    pub fn shown(&self) -> Pixels {
+        unsafe {
+            let shown = self.swap_chain.GetBuffer(1).unwrap();
+            super::glass::tests::read(&self.device.cast().unwrap(), &shown).unwrap()
+        }
+    }
+
     fn draw_backdrop(&mut self, backdrop: Color) -> Result<()> {
         let (width, height) = self.size;
         let fits = |(bitmap, color): &(Bitmap, Color)| {
@@ -732,14 +741,24 @@ impl Canvas {
             draw(self);
             return;
         }
+        self.draw_apart(blur, None, draw);
+    }
+
+    /// The same for something that is only seen in an area with round corners.
+    pub fn masked(&mut self, area: Rect, radius: f32, blur: f32, draw: impl FnOnce(&mut Self)) {
+        self.draw_apart(blur, Some((area, radius)), draw);
+    }
+
+    fn draw_apart(&mut self, blur: f32, mask: Option<(Rect, f32)>, draw: impl FnOnce(&mut Self)) {
         let content = self.content.take();
-        let result = unsafe { self.draw_blurred(blur, draw) };
+        let result = unsafe { self.record(draw) }
+            .and_then(|list| unsafe { self.draw_record(&list, blur, mask) });
         self.content = content;
         // The rest of the frame is worth more than this part of it.
         let _ = result;
     }
 
-    unsafe fn draw_blurred(&mut self, blur: f32, draw: impl FnOnce(&mut Self)) -> Result<()> {
+    unsafe fn record(&mut self, draw: impl FnOnce(&mut Self)) -> Result<ID2D1CommandList> {
         unsafe {
             let target = self.context.GetTarget()?;
             let list = self.context.CreateCommandList()?;
@@ -747,22 +766,72 @@ impl Canvas {
             draw(self);
             self.context.SetTarget(&target);
             list.Close()?;
-            let effect = self.context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-            effect.SetInput(0, &list, true);
-            effect.SetValue(
-                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                D2D1_PROPERTY_TYPE_FLOAT,
-                &blur.to_ne_bytes(),
-            )?;
+            Ok(list)
+        }
+    }
+
+    unsafe fn draw_record(
+        &mut self,
+        list: &ID2D1CommandList,
+        blur: f32,
+        mask: Option<(Rect, f32)>,
+    ) -> Result<()> {
+        unsafe {
+            let mut image: ID2D1Image = list.cast()?;
+            if blur * self.scale >= 0.2 {
+                let effect = self.context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+                effect.SetInput(0, list, true);
+                effect.SetValue(
+                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                    D2D1_PROPERTY_TYPE_FLOAT,
+                    &blur.to_ne_bytes(),
+                )?;
+                image = effect.GetOutput()?;
+            }
             let transform = self.transform();
-            self.context.SetTransform(&Matrix3x2::identity());
-            self.context.DrawImage(
-                &effect.GetOutput()?,
-                None,
-                None,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            let Some((area, radius)) = mask else {
+                self.context.SetTransform(&Matrix3x2::identity());
+                self.context.DrawImage(
+                    &image,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+                self.context.SetTransform(&transform);
+                return Ok(());
+            };
+            // It was recorded where it belongs, while the mask is still to be moved there.
+            let area = rect(
+                area.x * transform.m11 + transform.m31,
+                area.y * transform.m22 + transform.m32,
+                area.width * transform.m11,
+                area.height * transform.m22,
             );
+            let source = D2D1_IMAGE_BRUSH_PROPERTIES {
+                sourceRectangle: area.d2d(),
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                ..Default::default()
+            };
+            let place = D2D1_BRUSH_PROPERTIES {
+                opacity: 1.0,
+                transform: Matrix3x2 {
+                    m31: area.x,
+                    m32: area.y,
+                    ..Matrix3x2::identity()
+                },
+            };
+            let brush = self
+                .context
+                .CreateImageBrush(&image, &source, Some(&place))?;
+            let radius = radius * transform.m11;
+            let shape = D2D1_ROUNDED_RECT {
+                rect: area.d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.context.FillRoundedRectangle(&shape, &brush);
             self.context.SetTransform(&transform);
             Ok(())
         }
@@ -1858,7 +1927,7 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{create_window, glass};
+    use super::super::create_window;
     use super::*;
     use crate::win::with_private_clipboard;
 
@@ -1898,10 +1967,7 @@ mod tests {
         };
         let draw = |canvas: &mut Canvas| canvas.still_glass(1, &button);
         canvas.frame(Backdrop::Glass(20.0), draw).unwrap();
-        unsafe {
-            let shown = canvas.swap_chain.GetBuffer(1).unwrap();
-            glass::tests::read(&canvas.device.cast().unwrap(), &shown).unwrap()
-        }
+        canvas.shown()
     }
 
     #[test]
@@ -1912,6 +1978,38 @@ mod tests {
             moved.resize(SIZE, 1.5).unwrap();
             let fresh = draw_button(&mut canvas(1.5));
             assert!(draw_button(&mut moved).data == fresh.data);
+        });
+    }
+
+    #[test]
+    fn what_is_masked_is_only_seen_inside_of_round_corners() {
+        with_private_clipboard(|_| {
+            for (scale, blur) in [(1.0, 0.0), (1.5, 0.0), (1.0, 3.0)] {
+                let mut canvas = canvas(scale);
+                let draw = |canvas: &mut Canvas| {
+                    canvas.set_offset(10.0, 0.0);
+                    canvas.masked(rect(10.0, 20.0, 80.0, 80.0), 40.0, blur, |canvas| {
+                        canvas.fill(rect(-50.0, -50.0, 400.0, 400.0), 0.0, Color::hex(0xffffff));
+                    });
+                    canvas.set_offset(0.0, 0.0);
+                };
+                canvas
+                    .frame(Backdrop::Color(Color::hex(0x204060)), draw)
+                    .unwrap();
+                let shown = canvas.shown();
+                let is_white = |x: f32, y: f32| {
+                    let (x, y) = ((x * scale) as u32, (y * scale) as u32);
+                    let at = ((y * shown.width + x) * 4) as usize;
+                    shown.data[at..at + 3].iter().all(|value| *value > 230)
+                };
+                // A circle around (60, 60).
+                for (x, y) in [(60.0, 60.0), (23.0, 60.0), (60.0, 96.0), (85.0, 85.0)] {
+                    assert!(is_white(x, y), "{scale} {blur} {x} {y}");
+                }
+                for (x, y) in [(23.0, 23.0), (96.0, 96.0), (17.0, 60.0), (60.0, 104.0)] {
+                    assert!(!is_white(x, y), "{scale} {blur} {x} {y}");
+                }
+            }
         });
     }
 

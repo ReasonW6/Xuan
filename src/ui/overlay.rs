@@ -342,6 +342,7 @@ impl App {
                     pull,
                     haze: 24.0 * pull,
                     crest: (crest.0, 28.0, crest.1),
+                    corner: theme.corner,
                 });
             }
             let ends = since >= RIPPLE && !is_shown;
@@ -544,13 +545,17 @@ impl App {
             let size = 1.0 - 0.22 * (1.0 - far).powf(1.5) * (1.0 - text);
             let origin = (x + width / 2.0, y + height / 2.0);
             let inside = body.intersect(&area).inset(1.0);
-            canvas.clip(inside, |canvas| {
+            let blur = 8.0 * (1.0 - text);
+            let draw = |canvas: &mut Canvas| {
                 canvas.zoom(size, origin, |canvas| {
-                    canvas.blurred(8.0 * (1.0 - text), |canvas| {
-                        self.draw_menu_items(canvas, menu, area, has_icons, 1.0);
-                    });
+                    self.draw_menu_items(canvas, menu, area, has_icons, 1.0);
                 });
-            });
+            };
+            if radius > own + 0.5 {
+                canvas.masked(body.inset(1.0), radius - 1.0, blur, draw);
+            } else {
+                canvas.clip(inside, |canvas| canvas.blurred(blur, draw));
+            }
             self.clip = clip;
         }
         canvas.opacity = opacity;

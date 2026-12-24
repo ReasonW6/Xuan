@@ -409,7 +409,7 @@ struct LeanConstants {
     crest_width: f32,
     crest_strength: f32,
     unit: f32,
-    unused: f32,
+    corner: f32,
     texture: [f32; 2],
     unused2: [f32; 2],
 }
@@ -426,6 +426,8 @@ pub struct Lean {
     pub haze: f32,
     /// How far the ripple has come, how wide and how strong it is.
     pub crest: (f32, f32, f32),
+    /// How round the panel is.
+    pub corner: f32,
 }
 
 struct Surface {
@@ -810,6 +812,7 @@ impl Pipeline {
             crest_width: width * scale,
             crest_strength: strength,
             unit: scale,
+            corner: lean.corner * scale,
             texture: inverse(levels.size),
             ..Default::default()
         };
@@ -1275,6 +1278,47 @@ pub mod tests {
         let again = make(&mut pipeline);
         for (x, y) in [(199, 80), (190, 80), (100, 159), (100, 150), (180, 140)] {
             assert_eq!(pixel(&again, x, y), pixel(&fresh, x, y), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn the_rim_of_the_panel_stays_where_it_is_when_it_leans() {
+        let device = Canvas::create_device().unwrap();
+        let mut pipeline = Pipeline::new(&device).unwrap();
+        let (width, height) = (380, 560);
+        // Gray with a white rim of three pixels.
+        let is_rim = |x: u32, y: u32| x.min(width - 1 - x).min(y).min(height - 1 - y) < 3;
+        let data: Vec<u8> = (0..width * height)
+            .flat_map(|at| match is_rim(at % width, at / width) {
+                true => [255; 4],
+                false => [90, 90, 90, 255],
+            })
+            .collect();
+        let content = create_texture(&pipeline.device, (width, height), 1).unwrap();
+        for (pull, front, strength) in [(1.0, 0.0, 0.0), (0.3, 90.0, 0.9), (0.0, 170.0, 0.7)] {
+            unsafe {
+                let data = data.as_ptr().cast();
+                let context = &pipeline.context;
+                context.UpdateSubresource(&content, 0, None, data, width * 4, 0);
+            }
+            let lean = Lean {
+                point: (190.0, 528.0),
+                span: 420.0,
+                pull,
+                haze: 24.0 * pull,
+                crest: (front, 28.0, strength),
+                corner: 26.0,
+            };
+            pipeline
+                .lean(&content, (width, height), &lean, 1.0)
+                .unwrap();
+            let shown = read(&pipeline.device, &content).unwrap();
+            for y in 40..height - 40 {
+                for x in [8, 12, 20, 30, width - 9, width - 13, width - 21, width - 31] {
+                    let [blue, ..] = pixel(&shown, x, y);
+                    assert!(blue < 110, "{pull} {front} at {x} {y}: {blue}");
+                }
+            }
         }
     }
 

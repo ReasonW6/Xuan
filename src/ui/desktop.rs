@@ -10,9 +10,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use super::LOADED;
 use super::canvas::{Color, paint_shadow};
 use super::glass::{Desktop, is_empty, overlap};
+use super::{LOADED, screens_in};
 use crate::image::Pixels;
 use crate::win::Result;
 
@@ -34,6 +34,50 @@ fn seen_in(panel: RECT) -> RECT {
         top: panel.top - margin,
         right: panel.right + margin,
         bottom: panel.bottom + margin,
+    }
+}
+
+/// Screens of different heights leave places in a picture of all of them that are on none. They are
+/// black at first, and get the color of the nearest pixel that is on a screen.
+fn fill_gaps(pixels: &mut Pixels, area: RECT, screens: &[RECT]) {
+    let parts: Vec<RECT> = screens
+        .iter()
+        .map(|screen| overlap(*screen, area))
+        .filter(|part| !is_empty(*part))
+        .collect();
+    if parts.is_empty() {
+        return;
+    }
+    let nearest = |x: i32, y: i32| {
+        let places = parts.iter().map(|part| {
+            let place = (
+                x.clamp(part.left, part.right - 1),
+                y.clamp(part.top, part.bottom - 1),
+            );
+            ((place.0 - x).pow(2) + (place.1 - y).pow(2), place)
+        });
+        places.min().map_or((x, y), |(_, place)| place)
+    };
+    let columns = area.right - area.left;
+    let at = |x: i32, y: i32| (((y - area.top) * columns + x - area.left) * 4) as usize;
+    for y in area.top..area.bottom {
+        let mut x = area.left;
+        while x < area.right {
+            let is_here = |part: &&RECT| y >= part.top && y < part.bottom && x < part.right;
+            // On to the end of the screen that this is on, or through the gap before the next one.
+            let on = parts.iter().filter(is_here).find(|part| x >= part.left);
+            if let Some(part) = on {
+                x = part.right;
+                continue;
+            }
+            let next = parts.iter().filter(is_here).map(|part| part.left).min();
+            for x in x..next.unwrap_or(area.right) {
+                let from = nearest(x, y);
+                let from = at(from.0, from.1);
+                pixels.data.copy_within(from..from + 4, at(x, y));
+            }
+            x = next.unwrap_or(area.right);
+        }
     }
 }
 
@@ -85,14 +129,13 @@ impl Screen {
             });
             let _ = DeleteDC(memory);
             ReleaseDC(None, screen);
-            Ok(Self {
-                area,
-                pixels: Pixels {
-                    width: width as u32,
-                    height: height as u32,
-                    data: copied?,
-                },
-            })
+            let mut pixels = Pixels {
+                width: width as u32,
+                height: height as u32,
+                data: copied?,
+            };
+            fill_gaps(&mut pixels, area, &screens_in(area));
+            Ok(Self { area, pixels })
         }
     }
 
@@ -233,7 +276,10 @@ struct Look {
     dark: bool,
 }
 
-/// How far it reaches around the panel at a scale of 100 %.
+/// How large the panel is when it begins to open, compared to its size.
+pub const SMALLEST: f32 = 0.94;
+
+/// How far the shadow reaches around the panel at a scale of 100 %.
 const REACH: f32 = 72.0;
 
 /// The shadow of the panel. Windows only draws one around windows with its own corners, and in the
@@ -387,51 +433,121 @@ impl Drop for Shadow {
     }
 }
 
-/// Two shadows, a wide one and one close to the edge, and nothing below the panel itself.
+/// The corner of one of the shadows, painted with only as many pixels as its blur needs.
+struct Layer {
+    corner: Pixels,
+    margin: f32,
+    fineness: f32,
+    down: f32,
+    strength: f32,
+}
+
+impl Layer {
+    fn new(radius: f32, scale: f32, (blur, down, strength): (f32, f32, f32)) -> Self {
+        let fineness = scale.min(5.0 / blur);
+        let (corner, margin, _) = paint_shadow(radius, blur, fineness);
+        Self {
+            corner,
+            margin,
+            fineness,
+            down,
+            strength,
+        }
+    }
+
+    /// How dark it is this far inside of the edges, at a scale of 100 %.
+    fn at(&self, x: f32, y: f32) -> f32 {
+        if x < -self.margin || y < -self.margin {
+            return 0.0;
+        }
+        let last = self.corner.width as usize - 1;
+        let place = |inside: f32| {
+            let at = (inside + self.margin) * self.fineness - 0.5;
+            let at = at.clamp(0.0, last as f32);
+            (at as usize, at.fract())
+        };
+        let ((column, right), (row, below)) = (place(x), place(y));
+        let alpha = |column: usize, row: usize| {
+            let at = row.min(last) * (last + 1) + column.min(last);
+            f32::from(self.corner.data[at * 4 + 3])
+        };
+        let across = |row: usize| {
+            let (left, next) = (alpha(column, row), alpha(column + 1, row));
+            left + (next - left) * right
+        };
+        let (above, next) = (across(row), across(row + 1));
+        (above + (next - above) * below) / 255.0 * self.strength
+    }
+}
+
+/// How far the shadow goes on below the edges of a panel of this size. The panel is a little smaller
+/// while it opens and closes, and there must be no gap around it then.
+fn below_edges((width, height): (i32, i32)) -> f32 {
+    (width.max(height) as f32 * (1.0 - SMALLEST) / 2.0).ceil() + 2.0
+}
+
+/// Two shadows, a wide one and one close to the edge, and nothing below the middle of the panel.
 fn paint(pixels: &mut [u8], look: Look, columns: usize, reach: i32) {
-    let layers: &[(f32, f32, f32)] = if look.dark {
-        &[(46.0, 16.0, 0.5), (8.0, 2.0, 0.26)]
+    let layers = if look.dark {
+        [(46.0, 16.0, 0.5), (8.0, 2.0, 0.26)]
     } else {
-        &[(46.0, 16.0, 0.26), (9.0, 2.0, 0.12)]
+        [(46.0, 16.0, 0.26), (9.0, 2.0, 0.12)]
     };
-    let layers: Vec<_> = layers
-        .iter()
-        .map(|(blur, down, strength)| {
-            let radius = look.radius / look.scale;
-            let (corner, margin, _) = paint_shadow(radius, *blur, look.scale);
-            let margin = (margin * look.scale).round() as i32;
-            (corner, margin, (down * look.scale).round() as i32, strength)
-        })
-        .collect();
+    let round = look.radius / look.scale;
+    let layers = layers.map(|layer| Layer::new(round, look.scale, layer));
     let (width, height) = look.size;
     let half = (width as f32 / 2.0, height as f32 / 2.0);
-    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-        let x = (index % columns) as i32 - reach;
-        let y = (index / columns) as i32 - reach;
+    let under = below_edges(look.size);
+    let alpha = |x: i32, y: i32| {
         let across = (x as f32 + 0.5 - half.0).abs() - half.0 + look.radius;
         let down = (y as f32 + 0.5 - half.1).abs() - half.1 + look.radius;
         let distance =
             across.max(0.0).hypot(down.max(0.0)) + across.max(down).min(0.0) - look.radius;
-        let outside = (distance + 0.5).clamp(0.0, 1.0);
-        if outside == 0.0 {
+        let shown = (distance + under + 0.5).clamp(0.0, 1.0);
+        if shown == 0.0 {
+            return 0;
+        }
+        // The other corners are mirrored.
+        let inside = |at: f32, length: i32| (at + 0.5).min(length as f32 - at - 0.5) / look.scale;
+        let clear: f32 = layers
+            .iter()
+            .map(|layer| {
+                let y = y as f32 - (layer.down * look.scale).round();
+                1.0 - layer.at(inside(x as f32, width), inside(y, height))
+            })
+            .product();
+        ((1.0 - clear) * shown * 255.0).round() as u8
+    };
+    // This far inside, nothing changes any more along an edge.
+    let flat = (46.0 * look.scale + look.radius)
+        .max(look.radius + under)
+        .ceil() as i32
+        + 2;
+    let lowest = (16.0 * look.scale).ceil() as i32;
+    let (first, last) = (flat + lowest, height - flat);
+    let ends = (reach + flat).min((columns as i32 + 1) / 2) as usize;
+    let mut before: Option<usize> = None;
+    for row in 0..pixels.len() / (columns * 4) {
+        let start = row * columns * 4;
+        let y = row as i32 - reach;
+        let is_same = y > first && y < last;
+        if let Some(before) = before.filter(|_| is_same) {
+            pixels.copy_within(before..before + columns * 4, start);
             continue;
         }
-        let mut clear = 1.0;
-        for (corner, margin, down, strength) in &layers {
-            // The other corners are mirrored, and between them it does not change.
-            let place = |at: i32, length: i32| {
-                let at = at + margin;
-                let whole = length + 2 * margin;
-                (0..whole)
-                    .contains(&at)
-                    .then(|| at.min(whole - 1 - at).min(corner.width as i32 - 1) as usize)
-            };
-            if let (Some(x), Some(y)) = (place(x, width), place(y - down, height)) {
-                let alpha = corner.data[(y * corner.width as usize + x) * 4 + 3];
-                clear *= 1.0 - alpha as f32 / 255.0 * *strength;
+        let line = &mut pixels[start..start + columns * 4];
+        for column in 0..ends {
+            let alpha = alpha(column as i32 - reach, y);
+            line[column * 4 + 3] = alpha;
+            line[(columns - 1 - column) * 4 + 3] = alpha;
+        }
+        if ends < columns - ends {
+            let alpha = alpha(ends as i32 - reach, y);
+            for column in ends..columns - ends {
+                line[column * 4 + 3] = alpha;
             }
         }
-        pixel[3] = ((1.0 - clear) * outside * 255.0).round() as u8;
+        before = is_same.then_some(start);
     }
 }
 
@@ -499,6 +615,40 @@ mod tests {
     }
 
     #[test]
+    fn places_on_no_screen_look_like_the_nearest_one() {
+        // A high screen, a low one beside it, and one to the right of a gap.
+        let screens = [area(0, 0, 4, 6), area(4, 1, 3, 2), area(8, 0, 2, 6)];
+        let whole = area(0, 0, 10, 6);
+        let is_on = |x: i32, y: i32| {
+            screens
+                .iter()
+                .any(|s| x >= s.left && x < s.right && y >= s.top && y < s.bottom)
+        };
+        let places = || (0..6).flat_map(|y| (0..10).map(move |x| (x, y)));
+        let color = |x: i32, y: i32| [x as u8 + 1, y as u8 + 1, 7, 255];
+        let data = places().flat_map(|(x, y)| if is_on(x, y) { color(x, y) } else { [0; 4] });
+        let mut pixels = Pixels {
+            width: 10,
+            height: 6,
+            data: data.collect(),
+        };
+        fill_gaps(&mut pixels, whole, &screens);
+        let at = |x: i32, y: i32| {
+            let at = ((y * 10 + x) * 4) as usize;
+            [0, 1, 2, 3].map(|channel| pixels.data[at + channel])
+        };
+        for (x, y) in places() {
+            if is_on(x, y) {
+                assert_eq!(at(x, y), color(x, y));
+            }
+        }
+        assert_eq!(at(5, 0), color(5, 1));
+        assert_eq!(at(5, 3), color(5, 2));
+        assert_eq!(at(4, 5), color(3, 5));
+        assert_eq!(at(7, 5), color(8, 5));
+    }
+
+    #[test]
     fn a_picture_is_enough_until_the_panel_moves_away_from_it() {
         let screen = area(0, 0, 1920, 1080);
         let panel = area(500, 300, 380, 560);
@@ -524,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shadow_leaves_the_panel_free_and_ends_before_its_window_does() {
+    fn the_shadow_begins_below_the_edges_of_the_panel_and_ends_before_its_window_does() {
         for scale in [1.0, 1.5] {
             let look = Look {
                 size: (300, 400),
@@ -542,9 +692,23 @@ mod tests {
                 pixels[(y * columns + x) * 4 + 3]
             };
             assert_eq!(alpha(150, 200), 0);
-            assert_eq!(alpha(150, 399), 0);
+            // No gap shows around a panel that is still a little smaller.
+            let gap = (400.0 * (1.0 - SMALLEST) / 2.0) as i32;
+            for inside in 0..=gap {
+                assert!(alpha(150, 399 - inside) > 40 && alpha(inside, 200) > 30);
+            }
+            assert_eq!((alpha(150, 380), alpha(20, 200)), (0, 0));
             assert!(alpha(150, 402) > 60, "{}", alpha(150, 402));
             assert!(alpha(1, 398) > 30);
+            // Both sides are the same, and nothing changes along the edges.
+            for y in [-10, 0, 200, 390, 410] {
+                for x in -reach..150 {
+                    assert_eq!(alpha(x, y), alpha(299 - x, y));
+                }
+            }
+            for x in [-20, -3, 0, 5] {
+                assert_eq!(alpha(x, 180), alpha(x, 220));
+            }
             for x in 0..columns as i32 {
                 assert!(alpha(x - reach, rows as i32 - reach - 1) <= 4);
                 assert!(alpha(x - reach, -reach) <= 1);

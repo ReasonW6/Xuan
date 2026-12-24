@@ -639,10 +639,15 @@ impl App {
         }
         let middle = |area: &Rect| area.x + area.width / 2.0;
         let (first, last) = (tabs.first()?, tabs.last()?);
-        let x = (x - canvas.offset().0).clamp(middle(&first.0), middle(&last.0));
-        let away = |index: &usize| (middle(&tabs[*index].0) - x).abs();
+        let x = x - canvas.offset().0;
+        // The one that the mouse is on, or the next one if it is beside them.
+        let away = |index: &usize| {
+            let area = tabs[*index].0;
+            (area.x - x).max(x - area.right()).max(0.0)
+        };
         let nearest = (0..tabs.len()).min_by(|a, b| away(a).total_cmp(&away(b)))?;
         let (area, action) = &tabs[nearest];
+        let x = x.clamp(middle(&first.0), middle(&last.0));
         self.tab_drag = Some(TabDrag {
             action: action.clone(),
             is_chosen: nearest == chosen,

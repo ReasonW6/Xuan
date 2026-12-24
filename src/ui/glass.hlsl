@@ -425,7 +425,8 @@ cbuffer Lean : register(b1) {
     float crestStrength;
     // Pixels at a scale of 100 %.
     float leanUnit;
-    float leanUnused;
+    // How round the corners of the panel are.
+    float leanCorner;
 
     float2 leanTexture;
     float2 leanUnused2;
@@ -451,6 +452,10 @@ float4 lean(float4 at : SV_Position) : SV_Target {
     float trough = exp(-t * t);
     move += dir * (trough * 8.0 - crest * 22.0) * leanUnit * crestStrength * leanScale;
     blur += exp(-(u + 0.4) * (u + 0.4) / 3.24) * 14.0 * leanUnit * crestStrength * leanScale;
+    // The rim of the panel stays where it is. Otherwise there would be nothing behind it to show.
+    float2 middle = bounds.zw * 0.5;
+    float inside = -roundRect(at.xy - middle, middle, leanCorner);
+    within *= smoothstep(0.0, 56.0 * leanUnit, inside);
     move *= within;
     blur *= within;
     float shown = smoothstep(0.2, 1.2, length(move) + blur);

@@ -179,6 +179,7 @@ pub fn run(arguments: Arguments) -> Result<()> {
             events.retain(|event| !matches!(event, Event::Deactivated | Event::Activated))
         });
         let _ = KillTimer(Some(window), TIMER_UNCOVERED);
+        app.appear();
 
         let mut message = MSG::default();
         loop {
@@ -364,8 +365,8 @@ fn work_area(monitor: HMONITOR) -> RECT {
     info.rcWork
 }
 
-/// All of the screens that a window is on.
-fn screen_around(area: RECT) -> RECT {
+/// All of the screens that show a part of `area`.
+fn screens_in(area: RECT) -> Vec<RECT> {
     unsafe extern "system" fn add(_: HMONITOR, _: HDC, screen: *mut RECT, screens: LPARAM) -> BOOL {
         unsafe { (*(screens.0 as *mut Vec<RECT>)).push(*screen) };
         true.into()
@@ -375,7 +376,12 @@ fn screen_around(area: RECT) -> RECT {
         let screens = LPARAM(&raw mut screens as isize);
         let _ = EnumDisplayMonitors(None, Some(&area), Some(add), screens);
     }
-    around_all(&screens).unwrap_or_else(|| {
+    screens
+}
+
+/// All of the screens that a window is on, and what may be between them.
+fn screen_around(area: RECT) -> RECT {
+    around_all(&screens_in(area)).unwrap_or_else(|| {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()

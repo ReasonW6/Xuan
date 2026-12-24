@@ -12,10 +12,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::canvas::{Align, Backdrop, Bitmap, Canvas, Rect, rect};
-use super::desktop::{Camera, Screen, Shadow};
+use super::desktop::{Camera, SMALLEST, Screen, Shadow};
 use super::edit::{Command, Editor, Opening};
 use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
+use super::glass::overlap;
 use super::icons::Icon;
 use super::liquid::{TabDrag, Touch};
 use super::list::file_name;
@@ -572,6 +573,11 @@ impl App {
 
     // ---- frame loop ----
 
+    /// The window is visible from now on, so its shadow can be as well.
+    pub fn appear(&mut self) {
+        self.dirty |= self.theme.glass;
+    }
+
     pub fn needs_frame(&self) -> bool {
         self.dirty || self.motion.is_moving()
     }
@@ -674,7 +680,12 @@ impl App {
         if (!is_enough || self.is_uncovered) && !self.camera.is_busy() {
             self.is_uncovered = false;
             // A panel that has moved once will move on.
-            let wanted = if is_enough { screen.area() } else { around };
+            let wanted = if is_enough {
+                // The screens may have become smaller.
+                overlap(screen.area(), around)
+            } else {
+                around
+            };
             let mut windows = vec![window];
             windows.extend(self.shadow.as_ref().map(|shadow| shadow.window));
             self.camera.take(wanted, &windows);
@@ -697,7 +708,7 @@ impl App {
         let open = self.openness();
         let goal = if is_open { 1.0 } else { 0.97 };
         let spring = Spring::new(16.0, 0.6);
-        let size = self.motion.swing("size", 0.94, goal, spring);
+        let size = self.motion.swing("size", SMALLEST, goal, spring);
         // The window ends where the panel does.
         canvas.set_stance(size.min(1.0), open)?;
         let is_visible = unsafe { IsWindowVisible(self.window) }.as_bool();
@@ -849,10 +860,9 @@ impl App {
                 self.mouse = Some((x, y));
                 self.finish_drag();
                 let pressed = self.pressed.take();
-                if let Some(tab) = self.tab_drag.take() {
-                    if !tab.is_chosen {
-                        self.perform(tab.action);
-                    }
+                // Back where it was, it was only a click.
+                if let Some(tab) = self.tab_drag.take().filter(|tab| !tab.is_chosen) {
+                    self.perform(tab.action);
                     return;
                 }
                 if let Some(action) =
@@ -1954,6 +1964,8 @@ pub fn is_down(key: VIRTUAL_KEY) -> bool {
 mod tests {
     use super::*;
     use crate::clipboard::picture_from_pixels;
+    use crate::settings::Material;
+    use crate::ui::create_window;
     use crate::ui::options::Page;
     use crate::win::{test_dir, with_private_clipboard};
 
@@ -1977,6 +1989,42 @@ mod tests {
             ..Default::default()
         };
         App::new(arguments, window, (380, 560), 1.0, store, settings).unwrap()
+    }
+
+    #[test]
+    fn a_dragged_tab_is_the_one_below_the_mouse() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-tabs", window, Some("NUL".to_owned()));
+            app.settings.material = Material::Glass;
+            app.theme = Theme::new(&app.settings);
+            let device = Canvas::create_device().unwrap();
+            let area = RECT {
+                right: 380,
+                bottom: 560,
+                ..Default::default()
+            };
+            let window = create_window(area).unwrap();
+            let canvas = Canvas::new(device, window, (380, 560), 1.0).unwrap();
+            let show = Action::Show(Filter::Favorites);
+            // A narrow tab, and a wide one that is chosen.
+            let tabs = [
+                (rect(10.0, 60.0, 40.0, 30.0), show.clone()),
+                (rect(50.0, 60.0, 120.0, 30.0), Action::GroupsMenu),
+            ];
+            let drop_at = |app: &mut App, x: f32| {
+                app.hits = tabs.to_vec();
+                app.handle(Event::MouseDown(56.0, 70.0));
+                app.handle(Event::MouseMove(x, 70.0));
+                app.dragged_tab(&canvas, &tabs, Some(1), 1);
+                app.handle(Event::MouseUp(x, 70.0));
+            };
+            // A click with a shaky hand still opens the menu.
+            drop_at(&mut app, 51.0);
+            assert!(app.menu.is_some() && app.filter == Filter::All);
+            app.menu = None;
+            drop_at(&mut app, 45.0);
+            assert!(app.menu.is_none() && app.filter == Filter::Favorites);
+        });
     }
 
     #[test]
