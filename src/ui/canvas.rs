@@ -1111,7 +1111,7 @@ impl Canvas {
         }
     }
 
-    fn color_range(&self, layout: &Layout, start: usize, length: usize, ink: Ink) {
+    pub fn color_range(&self, layout: &Layout, start: usize, length: usize, ink: Ink) {
         let range = DWRITE_TEXT_RANGE {
             startPosition: start as u32,
             length: length as u32,
@@ -1849,10 +1849,34 @@ impl Layout {
                 return;
             }
             let _ = self.inner.SetMaxWidth(width.max(1.0));
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            let _ = self.inner.GetMetrics(&mut metrics);
-            (self.width, self.height) = (metrics.width.min(width), metrics.height);
         }
+        self.measure();
+    }
+
+    /// Finds out its size after the text has got another look.
+    pub fn measure(&mut self) {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = self.inner.GetMetrics(&mut metrics);
+        }
+        self.width = metrics.width.min(metrics.layoutWidth);
+        self.height = metrics.height;
+    }
+
+    /// The lengths of all lines, and of the line breaks at their ends, which are a part of them.
+    pub fn lines(&self) -> Vec<(usize, usize)> {
+        let mut count = 0;
+        let mut lines = unsafe {
+            // Fails because there is no room for the result, but tells how much is needed.
+            let _ = self.inner.GetLineMetrics(None, &mut count);
+            vec![DWRITE_LINE_METRICS::default(); count as usize]
+        };
+        unsafe {
+            let _ = self.inner.GetLineMetrics(Some(&mut lines), &mut count);
+        }
+        let lengths =
+            |line: &DWRITE_LINE_METRICS| (line.length as usize, line.newlineLength as usize);
+        lines.iter().map(lengths).collect()
     }
 
     /// Position of a text boundary in pixels.
@@ -1889,18 +1913,11 @@ impl Layout {
 
     /// Whether a character ends its line and is not just the last one that fits.
     fn is_line_break(&self, unit: usize) -> bool {
-        let mut count = 0;
-        unsafe {
-            // Fails because there is no room for the result, but tells how much is needed.
-            let _ = self.inner.GetLineMetrics(None, &mut count);
-            let mut lines = vec![DWRITE_LINE_METRICS::default(); count as usize];
-            let _ = self.inner.GetLineMetrics(Some(&mut lines), &mut count);
-            let mut end = 0;
-            lines.iter().any(|line| {
-                end += line.length as usize;
-                (end - line.newlineLength as usize..end).contains(&unit)
-            })
-        }
+        let mut end = 0;
+        self.lines().iter().any(|(length, ending)| {
+            end += length;
+            (end - ending..end).contains(&unit)
+        })
     }
 
     pub fn place_at(&self, x: f32, y: f32) -> Place {

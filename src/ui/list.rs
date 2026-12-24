@@ -1044,7 +1044,7 @@ impl App {
         entry: &Entry,
         framing: &Framing,
     ) -> Option<ListPicture> {
-        use crate::image::{decode_premultiplied, resize};
+        use crate::image::{resize, size_of};
         use crate::store::Format;
         let thumbnail = self.store.payload(entry.id, Format::Thumbnail).ok()??;
         let mut bitmap = resize(&thumbnail, framing.size, framing.area).ok()?;
@@ -1054,28 +1054,21 @@ impl App {
         let bitmap = canvas.create_bitmap(&bitmap).ok()?;
         let mut awaits = None;
         // Thumbnails of long pictures are too narrow, so the original replaces them soon.
-        let width = decode_premultiplied(&thumbnail).map_or(0, |pixels| pixels.width);
+        let width = size_of(&thumbnail).map_or(0, |(width, _)| width);
         if width < framing.size.0.min(entry.width) * 9 / 10 {
             let original = match entry.kind {
-                Kind::Files => Some(Original::File(PathBuf::from(&entry.preview))),
-                _ => self
-                    .store
-                    .picture(entry.id)
-                    .ok()
-                    .flatten()
-                    .map(Original::Data),
+                Kind::Files => Original::File(PathBuf::from(&entry.preview)),
+                _ => Original::Stored(entry.id),
             };
-            if let Some(original) = original {
-                let ticket = self.ticket();
-                self.loader.request(Request::Picture {
-                    ticket,
-                    original,
-                    expected: (entry.width, entry.height),
-                    size: framing.size,
-                    area: framing.area,
-                });
-                awaits = Some(ticket);
-            }
+            let ticket = self.ticket();
+            self.loader.request(Request::Picture {
+                ticket,
+                original,
+                expected: (entry.width, entry.height),
+                size: framing.size,
+                area: framing.area,
+            });
+            awaits = Some(ticket);
         }
         Some(ListPicture {
             bitmap: Some(bitmap),

@@ -17,24 +17,6 @@ pub struct Document {
     pub runs: Runs,
 }
 
-impl Document {
-    /// The parts between empty lines, with what is emphasized in each.
-    pub fn paragraphs(&self) -> Vec<(&str, Runs)> {
-        let mut start = 0;
-        let parts = self.text.split("\n\n").map(|text| {
-            let end = start + text.encode_utf16().count();
-            let inside = self.runs.iter().filter_map(|(from, length, emphasis)| {
-                let (from, to) = ((*from).max(start), (from + length).min(end));
-                (from < to).then(|| (from - start, to - from, *emphasis))
-            });
-            let part = (text, inside.collect());
-            start = end + 2;
-            part
-        });
-        parts.collect()
-    }
-}
-
 /// Characters shown at most; longer texts would make the panel slow.
 pub const MAX_LENGTH: usize = 40_000;
 
@@ -103,7 +85,7 @@ impl Parser {
                 name.as_str(),
                 "style" | "script" | "head" | "title" | "template"
             ) {
-                html = skip_past(html, &format!("</{name}"));
+                html = skip_past(html, &name);
                 continue;
             }
             self.open(&name, tag);
@@ -315,14 +297,18 @@ fn tag_end(html: &str) -> usize {
     html.len()
 }
 
-fn skip_past<'a>(html: &'a str, marker: &str) -> &'a str {
-    let lower = html.to_ascii_lowercase();
-    let Some(start) = lower.find(marker) else {
+/// What follows the closing tag of the element with this name.
+fn skip_past<'a>(html: &'a str, name: &str) -> &'a str {
+    let is_name = |at: usize| {
+        let found = html.as_bytes().get(at..at + name.len());
+        found.is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes()))
+    };
+    let mut tags = html.match_indices("</").map(|(at, _)| at + 2);
+    let Some(start) = tags.find(|at| is_name(*at)) else {
         return "";
     };
-    lower[start..]
-        .find('>')
-        .map_or("", |end| &html[start + end + 1..])
+    let end = html[start..].find('>');
+    end.map_or("", |end| &html[start + end + 1..])
 }
 
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
@@ -424,16 +410,9 @@ mod tests {
     }
 
     #[test]
-    fn paragraphs_keep_what_is_emphasized_in_them() {
-        let document = parse("<p>一<b>二</b></p><p><b>三</b>四</p>".as_bytes());
-        let paragraphs = document.paragraphs();
-        assert_eq!(paragraphs.len(), 2);
-        for (index, (text, place)) in [("一二", 1), ("三四", 0)].into_iter().enumerate() {
-            let (found, runs) = &paragraphs[index];
-            assert_eq!(*found, text);
-            assert_eq!((runs[0].0, runs[0].1), (place, 1));
-            assert!(runs[0].2.bold);
-        }
+    fn what_is_in_styles_and_scripts_is_no_text() {
+        let html = "<STYLE>p > a {}</Style >一<script>'</p>' + a</b; 你</SCRIPT\n>二<style>rest";
+        assert_eq!(parse(html.as_bytes()).text, "一二");
     }
 
     #[test]

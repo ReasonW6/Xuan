@@ -8,6 +8,7 @@ use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -21,13 +22,14 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
 use super::LOADED;
+use super::preview::Text;
 use crate::clipboard::{
     Content, Refusal, exists, is_in_cloud, is_on_network, is_too_large, picture_from_pixels,
     read_picture,
 };
 use crate::crypt::Key;
 use crate::image::{self, Pixels};
-use crate::store::{Kind, Limit, NewEntry};
+use crate::store::{Entry, Kind, Limit, NewEntry, Store};
 use crate::win::{Result, initialize_com};
 
 const ICON_SIZE: i32 = 96;
@@ -36,10 +38,51 @@ const PICTURE_SIZE: i32 = 256;
 /// As wide as the small versions in the history.
 const THUMBNAIL_SIZE: i32 = 712;
 
+/// The history for other threads than that of the panel. Each of them opens it for itself, only for
+/// as long as it reads.
+#[derive(Clone)]
+pub struct Archive {
+    directory: Arc<RwLock<PathBuf>>,
+}
+
+impl Archive {
+    pub fn new(directory: &Path) -> Self {
+        Self {
+            directory: Arc::new(RwLock::new(directory.to_owned())),
+        }
+    }
+
+    pub fn read<T>(&self, work: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let directory = self.directory.read();
+        let directory = directory.unwrap_or_else(|error| error.into_inner());
+        work(&Store::open(&directory)?)
+    }
+
+    /// Waits until nobody reads the history, and keeps it like that while it moves.
+    pub fn stop(&self) -> RwLockWriteGuard<'_, PathBuf> {
+        let directory = self.directory.write();
+        directory.unwrap_or_else(|error| error.into_inner())
+    }
+}
+
 /// Where a complete picture is.
+#[derive(Clone)]
 pub enum Original {
     Data(Vec<u8>),
+    /// In the history, as this entry.
+    Stored(i64),
     File(PathBuf),
+}
+
+impl Original {
+    /// Reads what is in the history.
+    fn read(self, archive: &Archive) -> Result<Self> {
+        let Self::Stored(id) = self else {
+            return Ok(self);
+        };
+        let file = archive.read(|store| store.picture(id))?;
+        Ok(Self::Data(file.ok_or("这个条目已经不在了")?))
+    }
 }
 
 impl image::File for Original {
@@ -47,6 +90,7 @@ impl image::File for Original {
         unsafe {
             match self {
                 Self::Data(file) => file.stream(factory),
+                Self::Stored(_) => Err("图片还没有读取".into()),
                 Self::File(path) => path.as_path().stream(factory),
             }
         }
@@ -70,10 +114,12 @@ pub enum Request {
     },
     /// The picture file that an entry consists of, which is not in the history yet.
     PictureFile(u64, i64, PathBuf, Limit),
-    /// A picture file for the preview.
+    /// A text for the preview.
+    Text(u64, Entry),
+    /// A picture for the preview.
     View {
         ticket: u64,
-        path: PathBuf,
+        original: Original,
         /// The size that the picture is thought to have.
         expected: (u32, u32),
         /// The size to scale it to if that is right.
@@ -135,7 +181,7 @@ impl PictureFile {
     }
 }
 
-/// A picture file as it is now.
+/// A picture as it is now.
 pub struct View {
     pub size: (u32, u32),
     /// Length of the file.
@@ -145,30 +191,39 @@ pub struct View {
 }
 
 impl View {
-    fn read(path: &Path, expected: (u32, u32), (width, height): (u32, u32)) -> Result<Self> {
-        if is_in_cloud(path) {
-            return Err("尚未下载".into());
-        }
-        let size = image::size_of(path)?;
+    /// `original` is not in the history.
+    fn read(
+        original: &Original,
+        expected: (u32, u32),
+        (width, height): (u32, u32),
+    ) -> Result<Self> {
+        let length = match original {
+            Original::File(path) if is_in_cloud(path) => return Err("尚未下载".into()),
+            Original::File(path) => std::fs::metadata(path)?.len(),
+            Original::Data(file) => file.len() as u64,
+            Original::Stored(_) => 0,
+        };
+        let size = image::size_of(original)?;
         let area = (0, 0, width, height);
-        let pixels = (size == expected).then(|| image::resize(path, (width, height), area));
+        let pixels = (size == expected).then(|| image::resize(original, (width, height), area));
         Ok(Self {
             size,
-            length: std::fs::metadata(path)?.len(),
+            length,
             pixels: pixels.transpose()?,
         })
     }
 }
 
-fn open(original: &Original) -> std::result::Result<Pixels, &'static str> {
-    if let Original::File(path) = original
+fn open(original: Original, archive: &Archive) -> std::result::Result<Pixels, &'static str> {
+    if let Original::File(path) = &original
         && !exists(path)
     {
         return Err("原文件已移动或删除，无法修改");
     }
-    match image::size_of(original) {
+    let original = original.read(archive).map_err(|_| "无法打开这张图片")?;
+    match image::size_of(&original) {
         Ok(size) if is_too_large(size) => Err("图片太大，不能在这里修改"),
-        _ => image::decode(original).map_err(|_| "无法打开这张图片"),
+        _ => image::decode(&original).map_err(|_| "无法打开这张图片"),
     }
 }
 
@@ -178,6 +233,7 @@ pub enum Loaded {
     FileIcon(u64, PathBuf, Option<Pixels>),
     Picture(u64, Option<Pixels>),
     PictureFile(u64, i64, PictureFile),
+    Text(u64, Result<Text>),
     View(u64, Option<View>),
     Open(u64, std::result::Result<Pixels, &'static str>),
     Saved(u64, Result<NewEntry>),
@@ -194,7 +250,9 @@ const MANY: usize = 100;
 #[derive(Debug, PartialEq)]
 enum Lane {
     Quick,
-    /// Whole pictures. They need a lot of memory, so there is only one at a time.
+    /// Icons of files. Making a small version of a film can take seconds.
+    Icons,
+    /// Whole texts and pictures. They need a lot of memory, so there is only one at a time.
     Large,
     /// Nothing waits here, so this is also for many files at once. A drive that is gone can take minutes to say so, which must not hold up
     /// anything else, and nothing may hold up what the user saves.
@@ -204,7 +262,10 @@ enum Lane {
 impl Request {
     fn lane(&self) -> Lane {
         let files = match self {
-            Self::View { path, .. } | Self::Open(_, Original::File(path)) => slice::from_ref(path),
+            Self::View { original, .. } | Self::Open(_, original) => match original {
+                Original::File(path) => slice::from_ref(path),
+                _ => &[],
+            },
             Self::PictureFile(_, _, path, _) | Self::FileIcon(_, path) => slice::from_ref(path),
             Self::MissingFiles(_, _, files) | Self::Files(_, files) => files,
             _ => &[],
@@ -213,18 +274,16 @@ impl Request {
             _ if files.len() > MANY => Lane::Separate,
             _ if files.iter().any(|file| is_on_network(file)) => Lane::Separate,
             Self::Save(..) => Lane::Separate,
-            Self::View { .. }
-            | Self::Open(..)
-            | Self::Picture {
-                original: Original::File(_),
-                ..
-            } => Lane::Large,
+            Self::FileIcon(..) => Lane::Icons,
+            Self::Text(..) | Self::View { .. } | Self::Open(..) | Self::Picture { .. } => {
+                Lane::Large
+            }
             _ => Lane::Quick,
         }
     }
 
     /// `key` is that of the history.
-    fn perform(self, key: &Key) -> Loaded {
+    fn perform(self, archive: &Archive, key: &Key) -> Loaded {
         match self {
             Self::SourceIcon(id, path) => {
                 Loaded::SourceIcon(id, shell_image(&path, ICON_SIZE, SIIGBF_ICONONLY).ok())
@@ -246,7 +305,7 @@ impl Request {
                 area,
             } => {
                 let fits = match &original {
-                    Original::Data(_) => true,
+                    Original::Data(_) | Original::Stored(_) => true,
                     // The list is no reason to load a whole file from somewhere else, and one that
                     // was changed since does not belong to the entry any more.
                     Original::File(path) => {
@@ -255,19 +314,27 @@ impl Request {
                             && image::size_of(&original).is_ok_and(|size| size == expected)
                     }
                 };
-                let picture = fits.then(|| image::resize(&original, size, area).ok());
-                Loaded::Picture(ticket, picture.flatten())
+                let original = fits.then(|| original.read(archive).ok()).flatten();
+                let picture = original.and_then(|file| image::resize(&file, size, area).ok());
+                Loaded::Picture(ticket, picture)
+            }
+            Self::Text(ticket, entry) => {
+                Loaded::Text(ticket, archive.read(|store| Text::read(store, &entry)))
             }
             Self::PictureFile(ticket, id, path, limit) => {
                 Loaded::PictureFile(ticket, id, PictureFile::read(path, limit, key))
             }
             Self::View {
                 ticket,
-                path,
+                original,
                 expected,
                 size,
-            } => Loaded::View(ticket, View::read(&path, expected, size).ok()),
-            Self::Open(ticket, original) => Loaded::Open(ticket, open(&original)),
+            } => {
+                let view = original.read(archive);
+                let view = view.and_then(|original| View::read(&original, expected, size));
+                Loaded::View(ticket, view.ok())
+            }
+            Self::Open(ticket, original) => Loaded::Open(ticket, open(original, archive)),
             Self::Save(ticket, pixels) => Loaded::Saved(ticket, picture_from_pixels(pixels, key)),
             Self::MissingFiles(ticket, id, files) => {
                 Loaded::MissingFiles(ticket, id, !files.iter().all(|file| exists(file)))
@@ -286,6 +353,7 @@ impl Request {
 struct Clerk {
     results: Sender<Loaded>,
     window: isize,
+    archive: Archive,
     key: Key,
 }
 
@@ -294,7 +362,11 @@ impl Clerk {
         std::thread::spawn(move || {
             initialize_com();
             for request in requests {
-                if self.results.send(request.perform(&self.key)).is_err() {
+                if self
+                    .results
+                    .send(request.perform(&self.archive, &self.key))
+                    .is_err()
+                {
                     return;
                 }
                 let window = Some(HWND(self.window as *mut _));
@@ -313,25 +385,30 @@ impl Clerk {
 }
 
 pub struct Loader {
+    pub archive: Archive,
     requests: Sender<Request>,
     results: Receiver<Loaded>,
 }
 
 impl Loader {
-    pub fn start(window: HWND, key: Key) -> Self {
+    /// Reads from the history that `store` has open.
+    pub fn start(window: HWND, store: &Store) -> Self {
+        let archive = Archive::new(store.directory());
         let (sender, results) = channel();
         let clerk = Clerk {
             results: sender,
             window: window.0 as isize,
-            key,
+            archive: archive.clone(),
+            key: store.key().clone(),
         };
         let (requests, queue) = channel::<Request>();
         // Even asking what kind of drive a file is on may take a moment.
         std::thread::spawn(move || {
-            let (quick, large) = (clerk.queue(), clerk.queue());
+            let [quick, icons, large] = std::array::from_fn(|_| clerk.queue());
             for request in queue {
                 let _ = match request.lane() {
                     Lane::Quick => quick.send(request),
+                    Lane::Icons => icons.send(request),
                     Lane::Large => large.send(request),
                     Lane::Separate => {
                         clerk.clone().work([request]);
@@ -340,7 +417,11 @@ impl Loader {
                 };
             }
         });
-        Self { requests, results }
+        Self {
+            archive,
+            requests,
+            results,
+        }
     }
 
     pub fn request(&self, request: Request) {
@@ -385,6 +466,9 @@ mod tests {
         assert_eq!(missing(vec![local(), share()]), Lane::Separate);
         assert_eq!(missing(vec![local()]), Lane::Quick);
         assert_eq!(missing(vec![local(); MANY + 1]), Lane::Separate);
+        // A film does not hold up what is asked about other files.
+        assert_eq!(Request::FileIcon(1, local()).lane(), Lane::Icons);
+        assert_eq!(Request::FileIcon(1, share()).lane(), Lane::Separate);
         let pixels = Pixels {
             width: 1,
             height: 1,
@@ -403,12 +487,14 @@ mod tests {
             data: vec![255; 32],
         };
         std::fs::write(&file, image::encode_png(&pixels).unwrap()).unwrap();
-        let view = View::read(&file, (4, 2), (2, 1)).unwrap();
+        let original = Original::File(file.clone());
+        let view = View::read(&original, (4, 2), (2, 1)).unwrap();
         let pixels = view.pixels.unwrap();
         assert_eq!((view.size, pixels.width, pixels.height), ((4, 2), 2, 1));
-        let view = View::read(&file, (40, 40), (20, 20)).unwrap();
+        let view = View::read(&original, (40, 40), (20, 20)).unwrap();
         assert!(view.size == (4, 2) && view.pixels.is_none() && view.length > 0);
         // The list keeps the small version that it has.
+        let archive = Archive::new(&test_dir("loader-history"));
         let key = Key::for_tests();
         let picture = |expected| {
             let request = Request::Picture {
@@ -418,7 +504,7 @@ mod tests {
                 size: (2, 1),
                 area: (0, 0, 2, 1),
             };
-            matches!(request.perform(&key), Loaded::Picture(1, Some(_)))
+            matches!(request.perform(&archive, &key), Loaded::Picture(1, Some(_)))
         };
         assert!(picture((4, 2)) && !picture((40, 40)));
     }

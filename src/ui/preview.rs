@@ -3,11 +3,12 @@
 use std::fs::{Metadata, symlink_metadata};
 use std::mem::discriminant;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use super::app::{Action, App, Focus};
 use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Rect, Style, rect};
 use super::edit::can_change;
+use super::flow::{Flow, Script};
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
 use super::list::{
@@ -27,8 +28,6 @@ const PADDING: f32 = 14.0;
 pub const AROUND: f32 = 5.0;
 /// Height of each way to write a color.
 const VALUE: f32 = 50.0;
-/// Less than the empty line that separates them in the text.
-const BETWEEN_PARAGRAPHS: f32 = 11.0;
 /// Sentences up to this length are shown large.
 const SHORT: usize = 60;
 const FILE_ROW: f32 = 52.0;
@@ -38,18 +37,100 @@ const FILE_IN_FOLDER: f32 = 70.0;
 const FOLDER_ROW: f32 = 40.0;
 /// Direct2D draws nothing larger.
 const MAX_PICTURE: f32 = 16_000.0;
+/// What takes longer to read than a frame may take: bytes of text and pixels of a picture. The
+/// loader does that, and meanwhile the page shows the beginning or the small version.
+const LONG: usize = 1 << 20;
+const LARGE: u64 = 1 << 21;
+/// How long the lines that are not visible yet may hold up a frame.
+const AHEAD: Duration = Duration::from_millis(3);
 
 enum Body {
-    /// The layouts of its paragraphs, or of the whole text if that is shown exactly as it is.
-    Text(Document, Vec<Layout>),
+    Text(Flow),
     /// A sentence, or an address with the letter of its site. Its lines are balanced for a width.
     Short(String, Option<(f32, Layout)>),
-    Code(String, Option<Layout>),
+    Code(Flow),
     /// A color, and how it was written if that is none of the ways below it.
     Color(Color, Option<String>),
     Image(Picture),
     /// They are in this folder, if it is the same for all of them.
     Files(Vec<ListedFile>, Option<PathBuf>),
+}
+
+/// What the preview shows of a text. It can be read on another thread.
+pub struct Text {
+    page: Page,
+    details: String,
+}
+
+enum Page {
+    Text(Script),
+    Short(String),
+    Code(Script),
+    Color(Color, Option<String>),
+}
+
+impl From<Page> for Body {
+    fn from(page: Page) -> Self {
+        match page {
+            Page::Text(script) => Self::Text(Flow::new(script)),
+            Page::Short(text) => Self::Short(text, None),
+            Page::Code(script) => Self::Code(Flow::new(script)),
+            Page::Color(color, written) => Self::Color(color, written),
+        }
+    }
+}
+
+impl Text {
+    pub fn read(store: &Store, entry: &Entry) -> Result<Self> {
+        let plain = store.payload(entry.id, Format::Text)?.unwrap_or_default();
+        let plain = String::from_utf8(plain)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        let html = store.payload(entry.id, Format::Html)?;
+        Ok(Self::new(entry, &plain, html))
+    }
+
+    fn new(entry: &Entry, plain: &str, html: Option<Vec<u8>>) -> Self {
+        if let Look::Color(color, text) = Look::of(entry) {
+            let is_shown = notations(color).iter().any(|(_, value)| *value == text);
+            return Self {
+                page: Page::Color(color, (!is_shown).then_some(text)),
+                details: describe_contrast(color),
+            };
+        }
+        let mut details = format!("{} 个字符", entry.length);
+        // Browsers copy addresses with emphasis that says nothing.
+        if entry.kind == Kind::Link {
+            let page = Page::Short(plain.trim().to_owned());
+            return Self { page, details };
+        }
+        if entry.length > MAX_LENGTH {
+            details += " · 只显示开头";
+        }
+        // Editors copy code as HTML too, but the original keeps its indentation.
+        if is_code(plain) {
+            let code = plain.chars().take(MAX_LENGTH).collect();
+            let count = plain.trim_end().lines().count();
+            let details = format!("{count} 行 · {details}");
+            let page = Page::Code(Script::code(code));
+            return Self { page, details };
+        }
+        // Some programs provide HTML that contains nothing readable.
+        let document = html.map(|html| html::parse(&html));
+        let document = document.filter(|document| !document.text.trim().is_empty());
+        let document = document.unwrap_or_else(|| Document {
+            text: plain.chars().take(MAX_LENGTH).collect(),
+            runs: Vec::new(),
+        });
+        let is_short = document.runs.is_empty()
+            && entry.length <= SHORT
+            && !document.text.trim().contains('\n');
+        let page = if is_short {
+            Page::Short(document.text.trim().to_owned())
+        } else {
+            Page::Text(Script::text(document, entry.rich))
+        };
+        Self { page, details }
+    }
 }
 
 struct ListedFile {
@@ -124,7 +205,8 @@ pub struct Preview {
     pub height: f32,
     body: Body,
     details: String,
-    /// The files are too far away to look at them here. The loader has to.
+    /// The text is too long to read it here, or the files are too far away to look at them. The
+    /// loader has to.
     is_waiting: bool,
     /// The ticket of the request for that.
     asked: Option<u64>,
@@ -156,48 +238,41 @@ impl Preview {
         }
         let (body, details) = match entry.kind {
             Kind::Text | Kind::Link => {
-                let plain = payload(Format::Text)?.map(text).unwrap_or_default();
-                let rich = payload(Format::Html)?.map(|data| html::parse(&data));
-                if let Look::Color(color, text) = Look::of(entry) {
-                    let is_shown = notations(color).iter().any(|(_, value)| *value == text);
-                    let body = Body::Color(color, (!is_shown).then_some(text));
-                    return Ok(Self::new(entry.id, body, describe_contrast(color)));
-                }
-                // Some programs provide HTML that contains nothing readable.
-                let document = rich.filter(|document| !document.text.trim().is_empty());
-                let document = document.unwrap_or_else(|| Document {
-                    text: plain.chars().take(MAX_LENGTH).collect(),
-                    runs: Vec::new(),
-                });
-                let mut details = format!("{} 个字符", entry.length);
-                // Browsers copy addresses with emphasis that says nothing.
-                if entry.kind == Kind::Link {
-                    let body = Body::Short(plain.trim().to_owned(), None);
-                    return Ok(Self::new(entry.id, body, details));
-                }
-                if entry.length > MAX_LENGTH {
-                    details += " · 只显示开头";
-                }
-                // Editors copy code as HTML too, but the original keeps its indentation.
-                if is_code(&plain) {
-                    let code = plain.chars().take(MAX_LENGTH).collect();
-                    let count = plain.trim_end().lines().count();
-                    let details = format!("{count} 行 · {details}");
-                    (Body::Code(code, None), details)
-                } else if document.runs.is_empty()
-                    && entry.length <= SHORT
-                    && !document.text.trim().contains('\n')
-                {
-                    (Body::Short(document.text.trim().to_owned(), None), details)
+                let length = |format| Ok(store.length(entry.id, format)?.unwrap_or(0));
+                let length: Result<usize> =
+                    length(Format::Text).and_then(|text| Ok(text + length(Format::Html)?));
+                let is_long = length? > LONG;
+                let text = if is_long {
+                    Text::new(entry, &entry.preview, None)
                 } else {
-                    (Body::Text(document, Vec::new()), details)
-                }
+                    Text::read(store, entry)?
+                };
+                return Ok(Self {
+                    is_waiting: is_long,
+                    ..Self::new(entry.id, text.page.into(), text.details)
+                });
             }
             Kind::Image => {
-                let file = store.picture(entry.id)?;
-                let length = file.as_ref().map_or(0, Vec::len);
-                let details = format!("{dimensions} · {}", format_size(length as i64));
-                let picture = Picture::new(file.map(Original::Data), size, None);
+                let length = match store.length(entry.id, Format::Png)? {
+                    None => store.length(entry.id, Format::Original)?,
+                    length => length,
+                };
+                let details = format!("{dimensions} · {}", format_size(length.unwrap_or(0) as i64));
+                let small = if size.0 as u64 * size.1 as u64 > LARGE {
+                    payload(Format::Thumbnail)?
+                } else {
+                    None
+                };
+                let pixels = small.as_ref();
+                let pixels = pixels.and_then(|file| image::decode_premultiplied(file).ok());
+                let original = match &small {
+                    Some(_) => Some(Original::Stored(entry.id)),
+                    None => store.picture(entry.id)?.map(Original::Data),
+                };
+                let picture = Picture {
+                    small,
+                    ..Picture::new(original, size, pixels)
+                };
                 (Body::Image(picture), details)
             }
             Kind::Files => {
@@ -237,17 +312,26 @@ impl Preview {
         picture.loaded = view.pixels;
     }
 
-    /// What the loader has to find out for this.
-    pub fn request(&mut self, ticket: u64) -> Option<Request> {
-        let Body::Files(files, _) = &self.body else {
-            return None;
-        };
+    /// What the loader has to find out for this preview of an entry.
+    pub fn request(&mut self, entry: &Entry, ticket: u64) -> Option<Request> {
         if !std::mem::take(&mut self.is_waiting) {
             return None;
         }
         self.asked = Some(ticket);
-        let files = files.iter().map(|file| file.path.clone());
-        Some(Request::Files(ticket, files.collect()))
+        Some(match &self.body {
+            Body::Files(files, _) => {
+                let files = files.iter().map(|file| file.path.clone());
+                Request::Files(ticket, files.collect())
+            }
+            _ => Request::Text(ticket, entry.clone()),
+        })
+    }
+
+    /// The loader has read the text.
+    pub fn text_loaded(&mut self, ticket: u64, text: Text) {
+        if self.asked == Some(ticket) {
+            (self.body, self.details) = (text.page.into(), text.details);
+        }
     }
 
     /// The loader has looked at the files.
@@ -278,6 +362,14 @@ impl Preview {
         Some((unsafe { bitmap.GetPixelSize() }.width, picture.is_old))
     }
 
+    #[cfg(test)]
+    pub fn shown_text(&self) -> &str {
+        match &self.body {
+            Body::Text(flow) | Body::Code(flow) => flow.text(),
+            _ => "",
+        }
+    }
+
     /// Takes the place of an earlier preview of the same entry.
     pub fn go_on_from(&mut self, before: Self) {
         if discriminant(&self.body) == discriminant(&before.body) {
@@ -293,6 +385,13 @@ impl Preview {
                 // read.
                 (picture.bitmap, picture.is_old, picture.loaded) = (old.bitmap, true, None);
                 self.details = before.details;
+            }
+            // The same for the beginning of a text.
+            (Body::Text(_) | Body::Code(_), old @ (Body::Text(_) | Body::Code(_)))
+                if self.is_waiting =>
+            {
+                (self.body, self.details) = (old, before.details);
+                (self.scroll, self.height) = (before.scroll, before.height);
             }
             (Body::Files(files, _), Body::Files(old, folder))
                 if self.is_waiting
@@ -378,6 +477,7 @@ impl App {
         };
 
         let limit = (preview.height - self.frame.sheet().height).max(0.0);
+        let to_end = preview.scroll > limit;
         preview.scroll = preview.scroll.clamp(0.0, limit);
         // Something else begins at its top.
         let name = ("preview", entry.id, discriminant(&preview.body));
@@ -398,31 +498,20 @@ impl App {
             self.frame.sheet().y + PADDING - scroll,
         );
         match &mut preview.body {
-            Body::Text(document, layouts) => {
-                if layouts.is_empty() {
-                    let parts = if entry.rich {
-                        document.paragraphs()
-                    } else {
-                        vec![(document.text.as_str(), document.runs.clone())]
-                    };
-                    layouts.extend(parts.into_iter().map(|(text, runs)| {
-                        let layout = canvas.document(text, Style::Reading, width);
-                        canvas.format(&layout, &runs);
-                        layout
-                    }));
+            Body::Text(flow) | Body::Code(flow) => {
+                // Only the whole text tells where its end is.
+                let bottom = if to_end && preview.height > 0.0 {
+                    f32::MAX
+                } else {
+                    visible.bottom() - y
+                };
+                if !flow.go_on(canvas, width, bottom, AHEAD) {
+                    self.redraw();
                 }
-                let mut y = y;
+                preview.height = flow.height() + 2.0 * PADDING;
                 canvas.clip(visible, |canvas| {
-                    for layout in layouts.iter_mut() {
-                        layout.fit(width);
-                        if y < visible.bottom() && y + layout.height > visible.y {
-                            canvas.draw_layout(layout, x, y, theme.text);
-                        }
-                        y += layout.height + BETWEEN_PARAGRAPHS;
-                    }
+                    flow.draw(canvas, (x, y), visible, theme.text);
                 });
-                let top = self.frame.sheet().y + PADDING - scroll;
-                preview.height = y - BETWEEN_PARAGRAPHS - top + 2.0 * PADDING;
             }
             Body::Short(text, balanced) => {
                 let ends_wide = text.ends_with(|end| "，。、；：！？".contains(end));
@@ -466,14 +555,6 @@ impl App {
                     canvas.draw_layout(text, left, y + above, color)
                 });
             }
-            Body::Code(code, layout) => {
-                let layout = layout.get_or_insert_with(|| canvas.code_document(code, width));
-                layout.fit(width);
-                preview.height = layout.height + 2.0 * PADDING;
-                canvas.clip(visible, |canvas| {
-                    canvas.draw_layout(layout, x, y, theme.text)
-                });
-            }
             Body::Color(color, written) => {
                 preview.height = 0.0;
                 self.draw_color(canvas, *color, written.as_deref());
@@ -503,14 +584,14 @@ impl App {
                             picture.original = None;
                         }
                     }
-                    Some(Original::File(path))
+                    Some(original)
                         if !fits && picture.asked.is_none_or(|(asked, _)| asked != pixels) =>
                     {
                         let ticket = self.ticket();
                         picture.asked = Some((pixels, ticket));
                         self.loader.request(Request::View {
                             ticket,
-                            path: path.clone(),
+                            original: original.clone(),
                             expected: picture.size,
                             size: (width, height),
                         });

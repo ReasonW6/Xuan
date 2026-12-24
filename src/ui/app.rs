@@ -308,7 +308,7 @@ impl App {
             glass_at: None,
             shadow: None,
             motion: Motion::new(),
-            loader: Loader::start(window, store.key().clone()),
+            loader: Loader::start(window, &store),
             entries: Vec::new(),
             sources: HashMap::new(),
             groups: Vec::new(),
@@ -417,11 +417,15 @@ impl App {
 
     /// A file may be back or have changed since the last copy.
     fn forget_copied_again(&mut self, before: &[Entry]) {
-        let before: HashMap<i64, i64> = before.iter().map(|entry| (entry.id, entry.time)).collect();
+        // Its formatting can follow later.
+        let state = |entry: &Entry| (entry.time, entry.rich);
+        let before: HashMap<_, _> = before
+            .iter()
+            .map(|entry| (entry.id, state(entry)))
+            .collect();
         let is_new = |entry: &&Entry| {
-            before
-                .get(&entry.id)
-                .is_some_and(|time| *time != entry.time)
+            let before = before.get(&entry.id);
+            before.is_some_and(|before| *before != state(entry))
         };
         let copied: Vec<i64> = self
             .entries
@@ -516,7 +520,7 @@ impl App {
         if let Some(before) = self.preview.take_if(|open| open.entry == entry.id) {
             preview.go_on_from(before);
         }
-        if let Some(request) = preview.request(self.ticket()) {
+        if let Some(request) = preview.request(entry, self.ticket()) {
             self.loader.request(request);
         }
         self.preview = Some(preview);
@@ -2028,6 +2032,12 @@ impl App {
             Loaded::PictureFile(ticket, id, picture) => {
                 self.read_pictures.push((ticket, id, picture));
             }
+            Loaded::Text(ticket, Ok(text)) => {
+                if let Some(preview) = &mut self.preview {
+                    preview.text_loaded(ticket, text);
+                }
+            }
+            Loaded::Text(_, Err(error)) => self.notify(error.to_string()),
             Loaded::View(ticket, view) => {
                 if let (Some(preview), Some(view)) = (&mut self.preview, view) {
                     preview.picture_loaded(ticket, view);
@@ -2226,8 +2236,8 @@ pub mod tests {
     use super::*;
     use crate::clipboard::picture_from_pixels;
     use crate::settings::Material;
-    use crate::ui::create_window;
     use crate::ui::options::Page;
+    use crate::ui::{create_window, html};
     use crate::win::{test_dir, with_private_clipboard};
 
     /// A panel that shows a history with one picture. Its window never has the focus.
@@ -2698,6 +2708,75 @@ pub mod tests {
             app.load().unwrap();
             answer(&mut app, picture(30));
             assert_eq!(shown(&app), None);
+        });
+    }
+
+    #[test]
+    fn the_preview_shows_the_beginning_of_a_long_text_until_it_was_read() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-long-text", window, None);
+            let content = Content {
+                text: Some("一行文字\r\n".repeat(150_000)),
+                ..Default::default()
+            };
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            let shown = |app: &App| {
+                let text = app.preview.as_ref().unwrap().shown_text();
+                assert!(text.starts_with("一行文字\r\n"));
+                text.chars().count()
+            };
+            app.perform(Action::OpenPreview(id));
+            assert!(shown(&app) < 1000);
+            wait_until(&mut app, |app| shown(app) == html::MAX_LENGTH);
+
+            // It does not become shorter when it is copied again.
+            app.store.add(&entry, None, 3, limit).unwrap();
+            app.load().unwrap();
+            assert_eq!(shown(&app), html::MAX_LENGTH);
+            // The answer for another entry is not shown.
+            app.perform(Action::OpenPreview(id));
+            app.perform(Action::Back);
+            let other = app.entries.iter().find(|entry| entry.id != id).unwrap().id;
+            app.perform(Action::OpenPreview(other));
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(5));
+                app.handle(Event::Loaded);
+            }
+            assert!(app.preview.as_ref().unwrap().shows_picture());
+        });
+    }
+
+    #[test]
+    fn a_large_picture_is_small_until_it_was_read() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-large-picture", window, None);
+            let mut canvas = hidden_canvas();
+            let pixels = Pixels {
+                width: 2000,
+                height: 1200,
+                data: vec![255; 2000 * 1200 * 4],
+            };
+            let entry = picture_from_pixels(pixels, app.store.key()).unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            app.perform(Action::OpenPreview(id));
+            let mut draw = |app: &mut App| {
+                app.draw(&mut canvas).unwrap();
+                let preview = app.preview.as_ref();
+                preview.and_then(Preview::shown_picture).unwrap().0
+            };
+            let small = draw(&mut app);
+            let start = Instant::now();
+            // The panel is narrower than the small version, whose height is limited.
+            while draw(&mut app) == small {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+                app.handle(Event::Loaded);
+            }
         });
     }
 

@@ -7,6 +7,7 @@ mod canvas;
 mod desktop;
 mod edit;
 mod field;
+mod flow;
 mod frame;
 mod glass;
 mod html;
@@ -47,7 +48,7 @@ use windows::core::{BOOL, PCWSTR, w};
 
 use crate::arguments::Arguments;
 use crate::settings::{Material, PanelSize, Settings};
-use crate::store::Store;
+use crate::store::{self, Store};
 use crate::system::{OPEN_SETTINGS, PANEL_CLASS, REFRESH};
 use crate::win::{Lock, Result, initialize_com};
 use crate::{paste, recorder};
@@ -223,7 +224,10 @@ pub fn run(arguments: Arguments) -> Result<()> {
 }
 
 fn open_store(data: &Path) -> Result<Store> {
-    let _lock = Lock::acquire(recorder::STORE_LOCK)?;
+    // While the background process writes something large, it holds the lock for long. A history
+    // that is there can be read meanwhile, and only one process may make a new one.
+    let lock = || Lock::acquire(recorder::STORE_LOCK);
+    let _lock = (!store::is_ready(data)).then(lock).transpose()?;
     Store::open(data)
 }
 

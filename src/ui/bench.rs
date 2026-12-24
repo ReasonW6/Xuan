@@ -8,6 +8,7 @@ use super::Event;
 use super::app::tests::{hidden_canvas, plain_app};
 use super::app::{Action, App};
 use super::canvas::Canvas;
+use super::frame::Frame;
 use crate::bench::{Meter, long_text, put, screenshot, wide};
 use crate::clipboard::{Content, picture_from_pixels};
 use crate::crypt::Key;
@@ -98,11 +99,23 @@ fn preview(name: &'static str, content: impl FnOnce() -> Content + Send + 'stati
                 draw(&mut app, &mut canvas);
             });
         }
+        // Lines are wrapped anew for every width, also those above the visible ones.
+        app.handle(Event::Wheel(-100_000.0));
+        let settling = Duration::from_millis(100);
+        settle(&mut app, &mut canvas, &mut Steps::default(), settling);
+        let mut resize = Steps::default();
+        for step in 0..30 {
+            app.size = (380 + 4 * step, 560);
+            app.frame = Frame::new(app.size, 1.0);
+            resize.step(|| draw(&mut app, &mut canvas));
+        }
         println!(
-            "BENCH preview {name:<14} opens in {open:>9.1?}, longest step {:>9.1?}, scrolls in {:>7.1?} (at most {:.1?})",
+            "BENCH preview {name:<14} opens in {open:>9.1?}, longest step {:>9.1?}, scrolls in {:>7.1?} (at most {:.1?}), resizes in {:.1?} (at most {:.1?})",
             steps.longest,
             scroll.average(),
             scroll.longest,
+            resize.average(),
+            resize.longest,
         );
         meter.report(&format!("preview {name}"));
     });

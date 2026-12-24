@@ -17,6 +17,7 @@ pub const PREVIEW_LENGTH: usize = 400;
 /// Longer data is encrypted and stored in parts of this length, so that it never has to be in
 /// memory as a whole more than once, and its beginning can be read without the rest.
 const PART: usize = 1 << 20;
+const DAMAGED: &str = "历史中的数据不完整";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -158,6 +159,7 @@ pub struct Limit {
 }
 
 pub struct Store {
+    directory: PathBuf,
     database: Connection,
     key: Key,
 }
@@ -170,12 +172,23 @@ impl Store {
         // One that reads first and writes then fails at once if the other process is writing, and
         // a copy would be lost. This way it waits before it reads.
         database.set_transaction_behavior(TransactionBehavior::Immediate);
+        // Setting this writes to the database, even if nothing changes, and so would wait until the
+        // other process has written.
+        const INCREMENTAL: i64 = 2;
+        let vacuum = database.pragma_query_value(None, "auto_vacuum", |row| row.get(0));
+        if vacuum != Ok(INCREMENTAL) {
+            database.pragma_update(None, "auto_vacuum", INCREMENTAL)?;
+        }
         database.execute_batch(
-            "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024;",
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -1024;",
         )?;
         database.execute_batch(SCHEMA)?;
-        Ok(Self { database, key })
+        Ok(Self {
+            directory: directory.to_owned(),
+            database,
+            key,
+        })
     }
 
     /// The key of the history in `directory`, which other threads can use as well.
@@ -189,6 +202,10 @@ impl Store {
             }
             key => key,
         }
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     pub fn key(&self) -> &Key {
@@ -529,7 +546,6 @@ impl Store {
         format: Format,
         mut visit: impl FnMut(&[u8], usize) -> bool,
     ) -> Result<bool> {
-        const DAMAGED: &str = "历史中的数据不完整";
         // One statement sees one state, whatever the other process writes meanwhile.
         let mut statement = self.database.prepare_cached(
             "SELECT payload.data, part.data FROM payload LEFT JOIN part USING (entry, format)
@@ -545,8 +561,7 @@ impl Store {
                 return Ok(true);
             };
             if position == 0 {
-                let sealed = self.key.decrypt_as(HEAD, head)?;
-                length = u64::from_le_bytes(sealed.try_into().map_err(|_| DAMAGED)?) as usize;
+                length = self.whole_length(head)?;
             }
             let part = self.key.decrypt_as(&role(head, position), part)?;
             position += 1;
@@ -562,6 +577,29 @@ impl Store {
             return Err(DAMAGED.into());
         }
         Ok(position > 0)
+    }
+
+    /// The length of the data of a format, which is known without reading it.
+    pub fn length(&self, entry: i64, format: Format) -> Result<Option<usize>> {
+        let mut statement = self.database.prepare_cached(
+            "SELECT length(data), CASE WHEN EXISTS
+                 (SELECT 1 FROM part WHERE part.entry = ?1 AND part.format = ?2) THEN data END
+             FROM payload WHERE entry = ?1 AND format = ?2",
+        )?;
+        let found = statement.query_row(params![entry, format as i64], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+        });
+        Ok(match found.optional()? {
+            Some((_, Some(head))) => Some(self.whole_length(&head)?),
+            Some((length, None)) => Some(length as usize - OVERHEAD),
+            None => None,
+        })
+    }
+
+    /// The length of data that is stored in parts.
+    fn whole_length(&self, head: &[u8]) -> Result<usize> {
+        let length = self.key.decrypt_as(HEAD, head)?;
+        Ok(u64::from_le_bytes(length.try_into().map_err(|_| DAMAGED)?) as usize)
     }
 
     /// The complete picture of an entry as a file.
@@ -907,6 +945,12 @@ pub fn exists(directory: &Path) -> bool {
     directory.join(DATABASE).exists()
 }
 
+/// Whether that history can be read, so that opening it changes nothing.
+pub fn is_ready(directory: &Path) -> bool {
+    let key = directory.join(KEY);
+    exists(directory) && key.exists() && Key::load_or_create(&key).is_ok()
+}
+
 /// Deletes the files that make up a history.
 pub fn remove_files(directory: &Path) {
     for name in FILES {
@@ -1138,6 +1182,21 @@ mod tests {
         writes.recv().unwrap();
         assert!(store.add(&text("copy"), None, 1, LIMIT).unwrap().is_some());
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn the_history_opens_while_the_other_process_writes() {
+        let directory = test_dir("store-open-busy");
+        let mut other = Store::open(&directory).unwrap();
+        other.add(&text("before"), None, 1, LIMIT).unwrap();
+        let transaction = other.database.transaction().unwrap();
+        transaction.execute("DELETE FROM entry", []).unwrap();
+        let start = std::time::Instant::now();
+        let store = Store::open(&directory).unwrap();
+        assert_eq!(previews(&store), ["before"]);
+        // Otherwise it would wait for five seconds and then fail.
+        assert!(start.elapsed() < Duration::from_secs(2));
+        transaction.rollback().unwrap();
     }
 
     #[test]
@@ -1386,6 +1445,8 @@ mod tests {
             );
             let whole = store.payload(id, Format::Text).unwrap().unwrap();
             assert!(whole == content.as_bytes(), "{length}");
+            assert_eq!(store.length(id, Format::Text).unwrap(), Some(length));
+            assert_eq!(store.length(id, Format::Html).unwrap(), None);
             let mut first = Vec::new();
             let read = store.read_parts(id, Format::Text, |part, whole| {
                 assert_eq!(whole, length);

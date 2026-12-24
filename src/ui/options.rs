@@ -952,8 +952,11 @@ impl App {
         let home = self.arguments.home();
         let current = home.data();
         let _lock = Lock::acquire(recorder::STORE_LOCK)?;
+        // Files that are open cannot be deleted.
+        let mut directory = self.loader.archive.stop();
         self.store.copy_to(&current, &target)?;
         self.store = Store::open(&target)?;
+        directory.clone_from(&target);
         home.set_data(&target)?;
         store::remove_files(&current);
         Ok(())

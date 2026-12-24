@@ -615,10 +615,7 @@ impl App {
                     Err(error) => self.notify(error.to_string()),
                 };
             }
-            Kind::Image => match self.store.picture(id) {
-                Ok(file) => Original::Data(file.unwrap_or_default()),
-                Err(error) => return self.notify(error.to_string()),
-            },
+            Kind::Image => Original::Stored(id),
             Kind::Files => Original::File(entry.preview.into()),
         };
         // Reading a picture can take a while. The page opens when that is done.
