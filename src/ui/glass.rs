@@ -199,10 +199,18 @@ impl Lens {
         )
     }
 
+    /// What its rim shows lies further inside, and beyond the opposite edge if it is low.
+    fn beyond(&self) -> f32 {
+        let (across, down) = self.radial;
+        (across - self.area.width)
+            .max(down - self.area.height)
+            .max(0.0)
+    }
+
     /// Everything that can be seen in it.
     fn seen(&self) -> Rect {
         let around = (self.reach() * 1.2).max(self.frost_blur * 1.5).max(4.0);
-        self.extent().inset(-around)
+        self.extent().inset(-around - self.beyond())
     }
 }
 
@@ -778,7 +786,8 @@ impl Pipeline {
         let Some(levels) = self.below.take() else {
             return Ok(());
         };
-        let body = overlap(place.pixels(lens.extent().inset(-2.0)), all);
+        let body = lens.extent().inset(-2.0 - lens.beyond());
+        let body = overlap(place.pixels(body), all);
         let frost = self.draw_frost(lens, &levels, size, body, &mut constants);
         constants.below_scale = inverse(levels.size);
         let views = [Some(levels.all.clone()), self.frost_view()];
@@ -1338,6 +1347,52 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn low_glass_on_a_high_panel_shows_nothing_that_was_there_before() {
+        let device = Canvas::create_device().unwrap();
+        let size = (420, 1376);
+        let lens = |area: Rect| Lens {
+            radial: (0.065 * size.0 as f32, 0.065 * size.1 as f32),
+            frost_blur: 10.25,
+            frost_mix: 0.94,
+            bend_curve: 12.0,
+            bend_depth: 0.7,
+            unit: 1.0,
+            ..Lens {
+                area,
+                radius: 20.0,
+                ..pane(0.0)
+            }
+        };
+        let place = Mapping {
+            clip: whole(size),
+            ..place()
+        };
+        let draw = |is_used: bool| {
+            let mut pipeline = Pipeline::new(&device).unwrap();
+            let content = create_texture(&pipeline.device, size, 1).unwrap();
+            let fill = |pipeline: &Pipeline, color: [u8; 4]| unsafe {
+                let data = color.repeat((size.0 * size.1) as usize);
+                let data = data.as_ptr().cast();
+                let context = &pipeline.context;
+                context.UpdateSubresource(&content, 0, None, data, size.0 * 4, 0);
+            };
+            if is_used {
+                fill(&pipeline, [20, 120, 250, 255]);
+                let all = rect(0.0, 0.0, size.0 as f32, size.1 as f32);
+                pipeline.draw(&content, size, &lens(all), &place).unwrap();
+            }
+            fill(&pipeline, [90, 90, 90, 255]);
+            let low = rect(130.0, 1324.0, 160.0, 40.0);
+            pipeline.draw(&content, size, &lens(low), &place).unwrap();
+            read(&pipeline.device, &content).unwrap()
+        };
+        let (new, used) = (draw(false), draw(true));
+        let most = new.data.iter().zip(&used.data);
+        let most = most.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(most <= 1, "{most}");
     }
 
     #[test]

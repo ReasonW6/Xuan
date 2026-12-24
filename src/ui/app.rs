@@ -649,6 +649,8 @@ impl App {
     /// Makes the panel a piece of glass where it is now, if it should be one.
     fn make_glass(&mut self, canvas: &mut Canvas) -> win::Result<()> {
         if !self.theme.glass {
+            // A panel that becomes glass begins with a new picture anyway.
+            self.is_uncovered = false;
             if self.glass_at.take().is_some() {
                 canvas.set_panel(None)?;
                 (self.screen, self.shadow) = (None, None);
