@@ -14,6 +14,7 @@ mod round;
 mod settings;
 mod store;
 mod system;
+mod trail;
 mod ui;
 mod win;
 

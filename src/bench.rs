@@ -19,6 +19,7 @@ use crate::image::{self, Pixels};
 use crate::recorder::{Job, Program, Recorder, Source};
 use crate::settings::{Home, Settings};
 use crate::store::Store;
+use crate::trail::Place;
 use crate::win::{initialize_com, test_dir, with_private_clipboard};
 
 const TEXT: u32 = 13;
@@ -250,7 +251,7 @@ fn bench_small() {
             let program = Program {
                 path: "C:\\Windows\\explorer.exe".into(),
                 app: None,
-                is_behind: false,
+                place: Place::Front,
             };
             recorder.send(Job::Copied(Source::find(|| Some(program))));
             std::thread::sleep(Duration::from_millis(3));

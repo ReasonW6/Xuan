@@ -22,6 +22,7 @@ use crate::recorder::{Job, Program, Recorder, Source};
 use crate::settings::{Settings, Shortcut};
 use crate::store::Store;
 use crate::system::*;
+use crate::trail::{Mark, Place};
 use crate::win::{self, Lock, Result, is_same_path, process_id, process_path};
 
 const TRAY: u32 = WM_APP + 20;
@@ -92,6 +93,7 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
             HINT,
             SUSPEND,
             READ_FORMATS,
+            WRITTEN,
         ];
         for message in messages {
             let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
@@ -154,6 +156,10 @@ extern "system" fn window_proc(
         }
         SHOW_PANEL => {
             with(|daemon| daemon.show_panel(&["--at-cursor"]));
+        }
+        WRITTEN => {
+            let mark = Mark(wparam.0, lparam.0);
+            with(|daemon| daemon.recorder.send(Job::Written(mark)));
         }
         RELOAD => return LRESULT(with(Daemon::reload).unwrap_or_default() as isize),
         READ_FORMATS => {
@@ -424,20 +430,32 @@ fn source_program() -> Option<Program> {
     let owner = unsafe { GetClipboardOwner() }.ok();
     let owner = owner.filter(|window| !window.is_invalid()).map(process_id);
     let writer = owner.and_then(|id| Some((id, process_path(id)?)));
+    let is_known = writer.is_some();
     let foreground = foreground_program();
     let Some((id, path)) = writer.filter(|(_, path)| !is_helper(path)) else {
+        // Many programs that have no window for the clipboard are tools, but not all.
+        let place = if is_known {
+            Place::Front
+        } else {
+            Place::Unknown
+        };
         return foreground.map(|path| Program {
             path,
             app: None,
-            is_behind: false,
+            place,
         });
     };
-    let is_behind = !foreground.is_some_and(|foreground| is_same_path(&foreground, &path));
+    if foreground.is_some_and(|foreground| is_same_path(&foreground, &path)) {
+        return Some(Program {
+            path,
+            app: None,
+            place: Place::Front,
+        });
+    }
     Some(Program {
-        // What the user is in is an app of its own.
-        app: is_behind.then(|| win::app_of(id, &path)).flatten(),
+        app: win::app_of(id, &path),
         path,
-        is_behind,
+        place: Place::Behind,
     })
 }
 

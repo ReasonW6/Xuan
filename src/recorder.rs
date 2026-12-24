@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
 
-use crate::clipboard::{self, Content, Origin};
+use crate::clipboard::{self, Content, Draft, Origin};
 use crate::crypt::Fingerprint;
 use crate::hint::Hint;
 use crate::paste;
@@ -21,6 +21,7 @@ use crate::round::Round;
 use crate::settings::{Home, Settings};
 use crate::store::{Format, NewEntry, Store};
 use crate::system::{HINT, refresh_panel};
+use crate::trail::{Mark, Place, Seen, Trail};
 use crate::win::{self, Lock, Result, now_ms};
 
 /// How long the target gets to fetch a pasted entry before the last copy returns to the clipboard.
@@ -32,17 +33,13 @@ const REST: Duration = Duration::from_secs(2);
 /// How long a program gets to hand over its last copy when Xuan ends.
 const ENDING: Duration = Duration::from_secs(2);
 
-/// For how long a program that has copied something may put back what was there before.
-const PUTS_BACK: i64 = 5000;
-
 /// A program that has changed the clipboard.
 pub struct Program {
     pub path: PathBuf,
     /// The app that this is only a part of.
     pub app: Option<PathBuf>,
-    /// Whether the user was in another program. Then this may be one that has put something back
-    /// after using the clipboard for its own purposes, which is not a copy.
-    pub is_behind: bool,
+    /// If that is unknown, the path is that of the program that the user was in.
+    pub place: Place,
 }
 
 /// Who has changed the clipboard.
@@ -69,6 +66,8 @@ pub enum Job {
     Found(Origin),
     /// The clipboard changed.
     Copied(Source),
+    /// The panel has written this.
+    Written(Mark),
     /// The user has turned away from the program that copied. What it still has to provide can be
     /// asked for now, and may soon be gone.
     TurnedAway,
@@ -81,13 +80,14 @@ pub enum Job {
 struct Copied {
     /// Counts the copies.
     number: u64,
-    content: Content,
+    /// `None` if it could not be read, or if something else was there already.
+    content: Option<Content>,
     /// Formats that follow in tasks of their own.
     later: Vec<Format>,
     program: Option<Program>,
     /// Whether this may be what a program has left behind of the copy before when it ended.
     may_be_left: bool,
-    /// Whether this is not to be recorded, but only to be known when a program puts it back.
+    /// Whether this is not to be recorded, but only to be known when a tool puts it back.
     is_left_out: bool,
     time: i64,
 }
@@ -99,6 +99,7 @@ enum Task {
     Attach(u64, Format, Vec<u8>),
     /// Nothing more follows for the copy with this number.
     Complete(u64),
+    Written(Mark),
     PasteNext,
     Settings(Settings),
     Stop,
@@ -224,11 +225,6 @@ struct Listener {
     incomplete: Arc<AtomicU64>,
     /// The last copy.
     last: Option<Origin>,
-    /// The same, if it was not to be recorded.
-    left_out: Option<Origin>,
-    /// Whether nobody knows what a copy was that was not to be recorded. Then it may be what a
-    /// program puts back, until the user copies something else.
-    is_unknown: bool,
     /// For how long the user has not touched mouse and keyboard.
     rest: fn() -> Duration,
 }
@@ -243,8 +239,6 @@ impl Listener {
             complete: None,
             incomplete,
             last: None,
-            left_out: None,
-            is_unknown: false,
             rest: win::time_since_input,
         }
     }
@@ -257,10 +251,8 @@ impl Listener {
                 Some(time) => queue.recv_timeout(time),
             };
             let task = match job {
-                Ok(Job::Found(origin)) => match self.find(origin, now_ms()) {
-                    Some(copy) => Task::Record(copy.into()),
-                    None => continue,
-                },
+                Ok(Job::Found(origin)) => Task::Record(self.find(origin, now_ms()).into()),
+                Ok(Job::Written(mark)) => Task::Written(mark),
                 Ok(Job::Copied(source)) => {
                     let copy = self.take(source, now_ms());
                     // Whoever waits for the copy before should not wait for this one as well.
@@ -363,28 +355,25 @@ impl Listener {
     }
 
     /// What was there before Xuan has started. Nobody knows whether it was to be recorded.
-    fn find(&mut self, origin: Origin, time: i64) -> Option<Copied> {
-        clipboard::wait_for_owner();
-        // Something new is on its way like any other copy.
-        if !origin.is_unchanged() {
-            return None;
-        }
-        let copy = clipboard::read_copy(origin).ok().flatten()?;
-        self.taken.store(copy.state, Ordering::Release);
+    fn find(&mut self, origin: Origin, time: i64) -> Copied {
         self.last = Some(origin);
-        Some(Copied {
+        clipboard::wait_for_owner();
+        let copy = clipboard::read_state(origin.state).ok().flatten();
+        if let Some(copy) = &copy {
+            self.taken.store(copy.state, Ordering::Release);
+        }
+        Copied {
             number: self.copies,
-            content: copy.content,
+            content: copy.map(|copy| copy.content),
             later: Vec::new(),
             program: None,
             may_be_left: false,
             is_left_out: true,
             time,
-        })
+        }
     }
 
-    /// What was copied. `None` if there is nothing new, or if it may be something that was not to be
-    /// recorded.
+    /// What was copied, if there is something new that Xuan has not written.
     fn take(&mut self, source: Source, time: i64) -> Option<Copied> {
         let Source { program, origin } = source;
         let state = clipboard::state();
@@ -396,36 +385,32 @@ impl Listener {
             paths.any(|path| self.settings.excludes(path))
         };
         let is_left_out = self.settings.paused || program.as_ref().is_some_and(is_excluded);
-        // Rather miss a copy than record one that was left out before.
-        let may_be_left = |before| origin.may_be_left_from(before);
-        let is_behind = program.as_ref().is_some_and(|program| program.is_behind);
-        let is_rest = self.left_out.take().is_some_and(may_be_left);
-        let is_rest = is_rest || self.is_unknown && is_behind;
-        let may_be_left = self.last.replace(origin).is_some_and(may_be_left);
-        self.left_out = (is_left_out && !origin.is_final()).then_some(origin);
+        let last = self.last.replace(origin);
+        let mut copied = Copied {
+            number: self.copies,
+            content: None,
+            later: Vec::new(),
+            program,
+            may_be_left: last.is_some_and(|last| origin.may_be_left_from(last)),
+            is_left_out,
+            time,
+        };
         // What is there now comes from another program. It is taken when its turn comes.
         if origin.is_over() {
-            self.is_unknown |= is_left_out;
-            return None;
+            return Some(copied);
         }
         self.end_later();
-        let copy = if is_rest {
-            None
-        } else {
-            clipboard::wait_for_owner();
-            clipboard::read_copy(origin).ok().flatten()
-        };
+        clipboard::wait_for_owner();
+        let copy = clipboard::read_copy(origin).ok().flatten();
         let state = copy.as_ref().map_or(state, |copy| copy.state);
         self.taken.store(state, Ordering::Release);
-        if !is_rest {
-            self.is_unknown = is_left_out && copy.is_none();
-        }
-        let mut copy = copy?;
-        if is_left_out {
-            copy.later.clear();
-        }
+        let Some(copy) = copy else {
+            return Some(copied);
+        };
         self.copies += 1;
-        if !copy.later.is_empty() {
+        copied.number = self.copies;
+        copied.content = Some(copy.content);
+        if !is_left_out && !copy.later.is_empty() {
             self.incomplete.store(self.copies, Ordering::Release);
             self.later = Some(Later {
                 number: self.copies,
@@ -433,77 +418,17 @@ impl Listener {
                 state,
                 since: Instant::now(),
             });
+            copied.later = copy.later;
         }
-        Some(Copied {
-            number: self.copies,
-            content: copy.content,
-            later: copy.later,
-            program,
-            may_be_left,
-            is_left_out,
-            time,
-        })
-    }
-}
-
-/// What was copied last, and what was on the clipboard before that.
-#[derive(Default)]
-struct Trail {
-    last: Option<Known>,
-    /// What the app of the last copy has replaced.
-    before: Option<Known>,
-}
-
-struct Known {
-    app: Option<PathBuf>,
-    /// If the history has it.
-    entry: Option<i64>,
-    fingerprint: Fingerprint,
-    time: i64,
-}
-
-impl Known {
-    /// Whether `app` has copied this just now.
-    fn is_recent(&self, app: &Option<PathBuf>, now: i64) -> bool {
-        self.app == *app && now - self.time <= PUTS_BACK
-    }
-}
-
-impl Trail {
-    fn add(&mut self, copy: Known) {
-        let is_recent = |last: &Known| last.is_recent(&copy.app, copy.time);
-        // It may take several steps until an app puts back what was there.
-        if !self.last.as_ref().is_some_and(is_recent) {
-            self.before = self.last.take();
-        }
-        self.last = Some(copy);
-    }
-
-    /// What was copied before, if an app in the background has only put that back. Many tools paste
-    /// something by way of the clipboard and then restore what the user had copied.
-    fn put_back(
-        &mut self,
-        fingerprint: &Fingerprint,
-        app: &Option<PathBuf>,
-        now: i64,
-    ) -> Option<&Known> {
-        let is_same = |known: &Known| known.fingerprint == *fingerprint;
-        let is_recent = |last: &Known| last.is_recent(app, now);
-        if !self.last.as_ref().is_some_and(is_same) {
-            // The history may have what the tool has pasted, or not, if it asks to leave that out.
-            if !self.last.as_ref().is_some_and(is_recent) {
-                return None;
-            }
-            self.before.as_ref().filter(|before| is_same(before))?;
-            self.last = self.before.take();
-        }
-        self.last.as_ref()
+        Some(copied)
     }
 }
 
 /// The user's last copy, waiting to return to the clipboard after a sequential paste.
 struct Pending {
     content: Content,
+    /// The same, if the trail knows it.
+    seen: Option<Seen>,
     due: Instant,
     /// Clipboard state after the paste; anything newer must not be overwritten.
     state: u32,
@@ -575,6 +500,10 @@ impl Worker {
                     let _ = copy.compare_exchange(number, none, order, Ordering::Relaxed);
                     Ok(())
                 }
+                Task::Written(mark) => {
+                    self.trail.add(Seen::ours(mark, now_ms()));
+                    Ok(())
+                }
                 Task::PasteNext => self.paste_next(),
                 Task::Settings(settings) => self.apply(settings),
                 Task::Stop => {
@@ -604,33 +533,45 @@ impl Worker {
         // What was copied after the last paste is what Ctrl+V has to paste. But this copy may have
         // waited here since before that paste, and then it is what has to return.
         self.pending = self.pending.take().filter(Pending::is_there);
-        let (mut content, now) = (copy.content, copy.time);
-        let limit = self.settings.limit();
-        content.read_picture_file(limit);
-        let key = {
-            let _lock = Lock::acquire(STORE_LOCK)?;
-            Store::key_of(&self.home.data())?
+        let result = self.record_copy(copy);
+        if let Some(pending) = &mut self.pending {
+            pending.seen = self.trail.last().cloned();
+        }
+        result
+    }
+
+    fn record_copy(&mut self, copy: Copied) -> Result<()> {
+        let (now, limit) = (copy.time, self.settings.limit());
+        let place = copy.program.as_ref().map(|program| program.place);
+        let app = copy.program.map(|it| it.app.unwrap_or(it.path));
+        let mut seen = Seen {
+            app: app.clone(),
+            place: place.unwrap_or(Place::Unknown),
+            content: None,
+            files: None,
+            entry: None,
+            is_left_out: copy.is_left_out,
+            is_unread: copy.is_left_out,
+            time: now,
         };
-        let Some(mut draft) = content.into_draft(&key)? else {
-            return Ok(());
+        let draft = self.recognize(copy.content, &mut seen, copy.may_be_left);
+        let mut draft = match draft {
+            Ok(Some(draft)) => draft,
+            Ok(None) => return Ok(()),
+            // Something was there, whatever that was.
+            Err(error) => {
+                self.trail.add(seen);
+                return Err(error);
+            }
         };
         draft.entry.later = copy.later;
         let (fingerprint, awaits) = (draft.entry.fingerprint, !draft.entry.later.is_empty());
-        let is_behind = copy.program.as_ref().map(|program| program.is_behind);
-        let app = copy.program.map(|it| it.app.unwrap_or(it.path));
-        if (is_behind == Some(true) || copy.may_be_left)
-            && let Some(known) = self.trail.put_back(&fingerprint, &app, now)
-        {
+        if let Some(known) = self.trail.put_back(&seen, copy.may_be_left) {
             let entry = known.entry.filter(|_| !copy.is_left_out);
             return entry.map_or(Ok(()), |id| self.complete(copy.number, id, &draft.entry));
         }
+        self.trail.add(seen);
         if copy.is_left_out {
-            self.trail.add(Known {
-                app,
-                entry: None,
-                fingerprint,
-                time: now,
-            });
             return Ok(());
         }
         let last = self.program.take();
@@ -644,10 +585,9 @@ impl Worker {
         let add = |entry: &NewEntry| -> Result<Option<i64>> {
             let (_lock, mut store) = self.open()?;
             // Only an app that the user copies in becomes the new source of an entry.
-            let first = if is_behind == Some(false) {
-                None
-            } else {
-                store.source_of(&fingerprint)?
+            let first = match place {
+                Some(Place::Front | Place::Unknown) => None,
+                Some(Place::Behind) | None => store.source_of(&fingerprint)?,
             };
             let source = first.as_ref().or(program.as_ref());
             let source = source.map(|(path, name)| (&**path, &**name));
@@ -664,15 +604,45 @@ impl Worker {
                 self.awaits = Some((copy.number, id, fingerprint));
             }
         }
-        self.trail.add(Known {
-            app: program.as_ref().map(|(path, _)| path.clone()),
-            entry: id,
-            fingerprint,
-            time: now,
-        });
+        self.trail.set_entry(id);
         self.program = program;
         refresh_panel();
         Ok(())
+    }
+
+    /// Finds out what a copy is, as far as that is possible. `None` if there is nothing to record,
+    /// or if a tool has only put it back. Then the trail has it already.
+    fn recognize(
+        &mut self,
+        content: Option<Content>,
+        seen: &mut Seen,
+        may_be_left: bool,
+    ) -> Result<Option<Draft>> {
+        let Some(mut content) = content else {
+            self.trail.add(seen.clone());
+            return Ok(None);
+        };
+        let key = {
+            let _lock = Lock::acquire(STORE_LOCK)?;
+            Store::key_of(&self.home.data())?
+        };
+        if !content.files.is_empty() {
+            seen.files = Some(content.files_fingerprint(&key)?.into());
+            // They may be different by now, or gone.
+            if self.trail.put_back(seen, may_be_left).is_some() {
+                return Ok(None);
+            }
+        }
+        if !seen.is_left_out {
+            content.read_picture_file(self.settings.limit());
+        }
+        let draft = content.into_draft(&key)?;
+        seen.is_unread = false;
+        match &draft {
+            Some(draft) => seen.content = Some(draft.entry.fingerprint.into()),
+            None => self.trail.add(seen.clone()),
+        }
+        Ok(draft)
     }
 
     /// Gives an entry whose content was put back the formats that it does not have, because the
@@ -707,13 +677,15 @@ impl Worker {
     }
 
     /// The next entry of the round that can still be pasted, with its position.
-    fn next_content(&mut self) -> Result<Option<(Content, Hint)>> {
+    fn next_content(&mut self) -> Result<Option<(Content, Option<Mark>, Hint)>> {
         let (_lock, store) = self.open()?;
         let mut files_missing = false;
         while let Some(step) = self.round.advance(now_ms()) {
             match Content::load(&store, step.entry, false)? {
                 Some(content) if !content.has_missing_files() => {
-                    return Ok(Some((content, Hint::Progress(step.position, step.length))));
+                    let mark = store.fingerprint(step.entry)?.map(Mark::from);
+                    let progress = Hint::Progress(step.position, step.length);
+                    return Ok(Some((content, mark, progress)));
                 }
                 content => {
                     files_missing |= content.is_some();
@@ -728,7 +700,7 @@ impl Worker {
     }
 
     fn paste_next(&mut self) -> Result<()> {
-        let Some((content, progress)) = self.next_content()? else {
+        let Some((content, mark, progress)) = self.next_content()? else {
             return Ok(());
         };
         // If the last paste still is there, what it replaced has to return. Otherwise something
@@ -736,8 +708,14 @@ impl Worker {
         let known = self.pending.as_ref().map(|pending| pending.state);
         let is_taken = |state| state == self.taken.load(Ordering::Acquire);
         let newer = clipboard::exchange(&content, known, is_taken)?;
-        let pending = self.pending.take().map(|pending| pending.content);
-        let original = newer.or(pending).unwrap_or_default();
+        let pending = self.pending.take();
+        let (original, seen) = match (newer, pending) {
+            (None, Some(pending)) => (pending.content, pending.seen),
+            (newer, _) => (newer.unwrap_or_default(), self.trail.last().cloned()),
+        };
+        if let Some(mark) = mark {
+            self.trail.add(Seen::ours(mark, now_ms()));
+        }
         if !win::accepts_input_from_us(unsafe { GetForegroundWindow() }) {
             // The user pastes by hand, so the entry has to stay on the clipboard.
             self.hint(Hint::PasteManually);
@@ -745,6 +723,7 @@ impl Worker {
         }
         self.pending = clipboard::state_if_ours().map(|state| Pending {
             content: original,
+            seen,
             due: Instant::now() + RESTORE_DELAY,
             state,
         });
@@ -756,6 +735,9 @@ impl Worker {
     fn restore(&mut self) {
         if let Some(pending) = self.pending.take().filter(Pending::is_there) {
             let _ = clipboard::write_over(&pending.content, pending.state);
+            if let Some(seen) = pending.seen {
+                self.trail.add(seen);
+            }
         }
     }
 
@@ -827,7 +809,7 @@ mod tests {
             Some(Program {
                 path: path.into(),
                 app: None,
-                is_behind: false,
+                place: Place::Front,
             })
         })
     }
@@ -838,7 +820,18 @@ mod tests {
             Some(Program {
                 path: "C:\\typist\\helper.exe".into(),
                 app: Some("C:\\typist\\typist.exe".into()),
-                is_behind: true,
+                place: Place::Behind,
+            })
+        })
+    }
+
+    /// Windows does not know who it was, only that the user was in this program.
+    fn by_nobody() -> Source {
+        Source::find(|| {
+            Some(Program {
+                path: "C:\\reader.exe".into(),
+                app: None,
+                place: Place::Unknown,
             })
         })
     }
@@ -1066,14 +1059,241 @@ mod tests {
             note(&mut listener, &mut worker, by_tool(), 1400);
             assert_eq!(recorded(&worker), []);
             copy("next");
-            note(&mut listener, &mut worker, by_user("C:\\editor.exe"), 2000);
-            copy("typed");
-            note(&mut listener, &mut worker, by_tool(), 3000);
+            note(
+                &mut listener,
+                &mut worker,
+                by_user("C:\\editor.exe"),
+                60_000,
+            );
+            copy("more");
+            note(&mut listener, &mut worker, by_tool(), 90_000);
             let expected = [
-                entry("typed", "typist", 3000),
-                entry("next", "editor", 2000),
+                entry("more", "typist", 90_000),
+                entry("next", "editor", 60_000),
             ];
             assert_eq!(recorded(&worker), expected);
+        });
+    }
+
+    #[test]
+    fn a_tool_is_recognized_without_a_window_and_after_it_has_ended() {
+        with_private_clipboard(|window| {
+            for (is_secret, has_ended) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let name = format!("recorder-ended-{is_secret}-{has_ended}");
+                let (mut listener, mut worker) = (listener(), worker(&name, window));
+                listener.settings.excluded = vec!["C:\\secret.exe".into()];
+                let user = if is_secret { "secret" } else { "editor" };
+                copy_from(window, "user");
+                let source = by_user(&format!("C:\\{user}.exe"));
+                note(&mut listener, &mut worker, source, 1000);
+                let mut expected = Vec::new();
+                if has_ended {
+                    let tool = new_window();
+                    copy_from(tool, "typed");
+                    note(&mut listener, &mut worker, by_tool(), 60_000);
+                    copy_from(tool, "user");
+                    // Before Xuan hears of it.
+                    unsafe { DestroyWindow(tool).unwrap() };
+                    expected.push(entry("typed", "typist", 60_000));
+                } else {
+                    copy("typed");
+                    note(&mut listener, &mut worker, by_nobody(), 60_000);
+                    copy("user");
+                    expected.push(entry("typed", "reader", 60_000));
+                }
+                note(&mut listener, &mut worker, by_nobody(), 60_300);
+                expected.extend((!is_secret).then(|| entry("user", "editor", 1000)));
+                assert_eq!(recorded(&worker), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn what_the_panel_has_pasted_is_no_copy_when_a_tool_puts_it_back() {
+        with_private_clipboard(|window| {
+            initialize_com();
+            let home = Home::new(&test_dir("recorder-written"));
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
+            let entries = || {
+                let store = Store::open(&home.data()).unwrap();
+                let entries = store.entries().unwrap();
+                (store, entries)
+            };
+            let copy = |text: &str, source: fn() -> Source, count| {
+                copy_from(window, text);
+                recorder.send(Job::Copied(source()));
+                while entries().1.len() < count {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let editor = || by_user("C:\\editor.exe");
+            copy("old", editor, 1);
+            copy("new", editor, 2);
+            let (store, before) = entries();
+            let old = Content::load(&store, before[1].id, false).unwrap().unwrap();
+            clipboard::write(&old).unwrap();
+            let mark = store.fingerprint(before[1].id).unwrap().unwrap();
+            recorder.send(Job::Written(mark.into()));
+            copy("typed", by_tool, 3);
+            copy("old", by_tool, 3);
+            recorder.stop();
+            let previews = |entries: Vec<crate::store::Entry>| {
+                let describe = |it: crate::store::Entry| (it.preview, it.time);
+                entries.into_iter().map(describe).collect::<Vec<_>>()
+            };
+            let after = previews(entries().1);
+            assert_eq!(after[0].0, "typed");
+            assert_eq!(after[1..], previews(before));
+        });
+    }
+
+    #[test]
+    fn a_picture_file_that_has_changed_is_no_copy_when_a_tool_puts_it_back() {
+        with_private_clipboard(|window| {
+            for (change, is_secret) in [
+                ("none", false),
+                ("new", false),
+                ("gone", false),
+                ("gone", true),
+            ] {
+                let name = format!("recorder-file-{change}-{is_secret}");
+                let (mut listener, mut worker) = (listener(), worker(&name, window));
+                listener.settings.excluded = vec!["C:\\secret.exe".into()];
+                let file = test_dir(&format!("{name}-picture")).join("picture.png");
+                let png = |shade| {
+                    let data = (0..24).map(|part| if part % 4 == 3 { 255 } else { shade });
+                    let (width, height, data) = (3, 2, data.collect());
+                    image::encode_png(&Pixels {
+                        width,
+                        height,
+                        data,
+                    })
+                    .unwrap()
+                };
+                std::fs::write(&file, png(10)).unwrap();
+                // DROPFILES
+                let mut list = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+                list.extend(units(&file.to_string_lossy()));
+                list.extend([0, 0]);
+                let user = if is_secret { "secret" } else { "explorer" };
+                copy_all_from(window, &[(15, &list)]);
+                let source = by_user(&format!("C:\\{user}.exe"));
+                note(&mut listener, &mut worker, source, 1000);
+                match change {
+                    "new" => std::fs::write(&file, png(200)).unwrap(),
+                    "gone" => std::fs::remove_file(&file).unwrap(),
+                    _ => {}
+                }
+                copy("typed");
+                note(&mut listener, &mut worker, by_tool(), 60_000);
+                copy_all_from(window, &[(15, &list)]);
+                note(&mut listener, &mut worker, by_tool(), 60_300);
+                let mut expected = vec![entry("typed", "typist", 60_000)];
+                let path = file.to_string_lossy();
+                expected.extend((!is_secret).then(|| entry(&path, "explorer", 1000)));
+                assert_eq!(recorded(&worker), expected, "{name}");
+            }
+        });
+    }
+
+    /// Keeps the clipboard open for longer than Xuan tries to read it.
+    fn while_nobody_can_read<T>(action: impl FnOnce() -> T) -> T {
+        use windows::Win32::System::StationsAndDesktops::{
+            GetThreadDesktop, HDESK, SetThreadDesktop,
+        };
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()).unwrap() }.0 as isize;
+        let (opened, is_open) = channel();
+        let (done, is_done) = channel::<()>();
+        let holder = std::thread::spawn(move || unsafe {
+            SetThreadDesktop(HDESK(desktop as *mut _)).unwrap();
+            let window = new_window();
+            OpenClipboard(Some(window)).unwrap();
+            opened.send(()).unwrap();
+            let _ = is_done.recv();
+            CloseClipboard().unwrap();
+            DestroyWindow(window).unwrap();
+        });
+        is_open.recv().unwrap();
+        let result = action();
+        drop(done);
+        holder.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_not_recorded_later_if_it_may_be_secret() {
+        with_private_clipboard(|window| {
+            // The copy of the user, what was there at the start, or what the tool has put back.
+            for unread in ["copy", "start", "back"] {
+                let name = format!("recorder-unread-{unread}");
+                let (mut listener, mut worker) = (listener(), worker(&name, window));
+                listener.settings.excluded = vec!["C:\\secret.exe".into()];
+                let mut secret = || {
+                    if unread == "start" {
+                        let found = listener.find(Origin::now(), 1000);
+                        worker.record(found).unwrap();
+                    } else {
+                        note(&mut listener, &mut worker, by_user("C:\\secret.exe"), 1000);
+                    }
+                };
+                copy_from(window, "secret");
+                if unread == "back" {
+                    secret();
+                } else {
+                    while_nobody_can_read(secret);
+                }
+                copy_from(window, "typed");
+                note(&mut listener, &mut worker, by_tool(), 60_000);
+                let tool = promising_program();
+                let mut back = || note(&mut listener, &mut worker, by_tool(), 60_300);
+                if unread == "back" {
+                    while_nobody_can_read(back);
+                } else {
+                    back();
+                }
+                unsafe { DestroyWindow(tool).unwrap() };
+                assert_eq!(clipboard::read().unwrap().text.unwrap(), "secret");
+                note(&mut listener, &mut worker, by_nobody(), 70_000);
+                // What the tool has pasted may have been secret as well.
+                let mut expected = Vec::new();
+                expected.extend((unread == "back").then(|| entry("typed", "typist", 60_000)));
+                assert_eq!(recorded(&worker), expected, "{unread}");
+                copy_from(window, "next");
+                note(
+                    &mut listener,
+                    &mut worker,
+                    by_user("C:\\editor.exe"),
+                    80_000,
+                );
+                assert_eq!(recorded(&worker)[0], entry("next", "editor", 80_000));
+            }
+        });
+    }
+
+    #[test]
+    fn a_copy_that_is_made_while_xuan_starts_is_recorded() {
+        with_private_clipboard(|window| unsafe {
+            let (mut listener, mut worker) = (listener(), worker("recorder-early", window));
+            copy_from(window, "old");
+            let origin = Origin::now();
+            // The program is about to copy again.
+            OpenClipboard(Some(window)).unwrap();
+            let finder = std::thread::spawn(move || {
+                let found = listener.find(origin, 1000);
+                (listener, found)
+            });
+            std::thread::sleep(Duration::from_millis(150));
+            EmptyClipboard().unwrap();
+            give(13, &units("new"));
+            CloseClipboard().unwrap();
+            let (mut listener, found) = finder.join().unwrap();
+            assert_eq!(found.content, None);
+            worker.record(found).unwrap();
+            note(&mut listener, &mut worker, by_user("C:\\editor.exe"), 1100);
+            assert_eq!(recorded(&worker), [entry("new", "editor", 1100)]);
         });
     }
 
@@ -1091,9 +1311,7 @@ mod tests {
             // Xuan starts again.
             worker.trail = Trail::default();
             let mut listener = listener();
-            worker
-                .record(listener.find(Origin::now(), 5000).unwrap())
-                .unwrap();
+            worker.record(listener.find(Origin::now(), 5000)).unwrap();
             // Reading it was no copy.
             assert!(listener.take(nobody(), 5001).is_none());
             copy("user");
@@ -1102,17 +1320,17 @@ mod tests {
 
             // Neither is what a program leaves behind that ends after that.
             let program = promising_program();
-            let found = listener.find(Origin::now(), 9100).unwrap();
+            let found = listener.find(Origin::now(), 9100);
             worker.record(found).unwrap();
             unsafe { DestroyWindow(program).unwrap() };
             assert_eq!(clipboard::read().unwrap().text.unwrap(), "secret");
-            note(&mut listener, &mut worker, by_user("C:\\reader.exe"), 9200);
+            note(&mut listener, &mut worker, by_nobody(), 9200);
             assert_eq!(recorded(&worker).len(), 1);
 
             // A copy that comes first is not mistaken for what was there.
             let origin = Origin::now();
             copy("new");
-            assert!(listener.find(origin, 10_000).is_none());
+            assert_eq!(listener.find(origin, 10_000).content, None);
             note(
                 &mut listener,
                 &mut worker,
@@ -1224,7 +1442,8 @@ mod tests {
             let start = now_ms();
             for (index, content) in ["a", "b", "a", "c"].iter().enumerate() {
                 copy(content);
-                let copied = listener.take(nobody(), start + index as i64 * 1000);
+                let source = by_user("C:\\editor.exe");
+                let copied = listener.take(source, start + index as i64 * 1000);
                 worker.record(copied.unwrap()).unwrap();
             }
             let doomed = {
@@ -1255,6 +1474,7 @@ mod tests {
             clipboard::write(&text("pasted")).unwrap();
             worker.pending = Some(Pending {
                 content: text("last"),
+                seen: None,
                 due: Instant::now(),
                 state: clipboard::state(),
             });
@@ -1292,6 +1512,7 @@ mod tests {
                 clipboard::write(&text("pasted")).unwrap();
                 worker.pending = Some(Pending {
                     content: text("last"),
+                    seen: None,
                     due: Instant::now(),
                     state: clipboard::state(),
                 });
@@ -1469,6 +1690,7 @@ mod tests {
                     Task::Record(_) => "record",
                     Task::Attach(..) => "attach",
                     Task::Complete(_) => "complete",
+                    Task::Written(_) => "written",
                     Task::PasteNext => "paste",
                     Task::Settings(_) => "settings",
                     Task::Stop => "stop",
@@ -1517,7 +1739,7 @@ mod tests {
             listener.rest = || Duration::ZERO;
             // Short, but it took the program long enough to tell that the rest will as well.
             let copied = listener.take(nobody(), 1).unwrap();
-            assert_eq!(copied.content.text.as_deref(), Some("slow"));
+            assert_eq!(copied.content.unwrap().text.as_deref(), Some("slow"));
             let asked = || ASKED.with_borrow(Vec::clone);
             assert_eq!((asked(), copied.later.len()), (vec![13], 2));
             assert!(listener.read_later().is_none());
@@ -1563,7 +1785,7 @@ mod tests {
             jobs.send(Job::Stop).unwrap();
             taker.join().unwrap();
             let copies = work.try_iter().filter_map(|task| match task {
-                Task::Record(copy) => copy.content.text,
+                Task::Record(copy) => copy.content.unwrap().text,
                 _ => None,
             });
             assert_eq!(copies.collect::<Vec<_>>(), texts);
@@ -1670,7 +1892,7 @@ mod tests {
                 let is_taken = |state| state == taken.load(Ordering::Acquire);
                 clipboard::exchange(&text("pasted"), None, is_taken).unwrap();
                 let copied = taker.join().unwrap().expect("the copy is lost");
-                assert_eq!(copied.content.text.as_deref(), Some("copied"));
+                assert_eq!(copied.content.unwrap().text.as_deref(), Some("copied"));
             }
         });
     }
@@ -1697,15 +1919,19 @@ mod tests {
         unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
 
-    /// The window of a program that has promised "secret" in two formats. Nobody asks for the second
-    /// one until the program ends.
-    fn promising_program() -> HWND {
+    fn new_window() -> HWND {
         let (style, more) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
         let (class, none) = (w!("STATIC"), None);
         unsafe {
-            let window =
-                CreateWindowExW(more, class, none, style, 0, 0, 0, 0, None, None, None, None);
-            let window = window.unwrap();
+            CreateWindowExW(more, class, none, style, 0, 0, 0, 0, None, None, None, None).unwrap()
+        }
+    }
+
+    /// The window of a program that has promised "secret" in two formats. Nobody asks for the second
+    /// one until the program ends.
+    fn promising_program() -> HWND {
+        let window = new_window();
+        unsafe {
             SetWindowLongPtrW(window, GWLP_WNDPROC, ending_source as *const () as isize);
             OpenClipboard(Some(window)).unwrap();
             EmptyClipboard().unwrap();
@@ -1719,15 +1945,16 @@ mod tests {
 
     #[test]
     fn what_was_left_out_is_not_recorded_when_its_program_ends() {
-        with_private_clipboard(|_| unsafe {
-            let from = |name: &str| by_user(&format!("C:\\{name}.exe"));
+        with_private_clipboard(|window| unsafe {
             for was_paused in [false, true] {
-                let mut listener = listener();
+                let name = format!("recorder-left-{was_paused}");
+                let (mut listener, mut worker) = (listener(), worker(&name, window));
                 listener.settings.excluded = vec!["C:\\secret.exe".into()];
                 listener.settings.paused = was_paused;
                 let program = promising_program();
                 let name = if was_paused { "other" } else { "secret" };
-                assert!(listener.take(from(name), 1).unwrap().is_left_out);
+                let source = by_user(&format!("C:\\{name}.exe"));
+                note(&mut listener, &mut worker, source, 1000);
                 listener.settings.paused = false;
 
                 let before = clipboard::state();
@@ -1735,9 +1962,11 @@ mod tests {
                 assert_ne!(clipboard::state(), before);
                 assert_eq!(clipboard::read().unwrap().text.unwrap(), "secret");
                 // Now it looks like a copy of the program that the user has gone to.
-                assert!(listener.take(from("other"), 2).is_none());
+                note(&mut listener, &mut worker, by_nobody(), 9000);
+                assert_eq!(recorded(&worker), []);
                 copy("next");
-                assert!(listener.take(from("other"), 3).is_some());
+                note(&mut listener, &mut worker, by_nobody(), 9500);
+                assert_eq!(recorded(&worker), [entry("next", "reader", 9500)]);
             }
         });
     }
@@ -1753,7 +1982,7 @@ mod tests {
             assert_ne!(clipboard::state(), before);
             assert_eq!(clipboard::read().unwrap().text.unwrap(), "secret");
             // Now it looks like a copy of the program that the user has gone to.
-            note(&mut listener, &mut worker, by_user("C:\\reader.exe"), 9000);
+            note(&mut listener, &mut worker, by_nobody(), 9000);
             assert_eq!(recorded(&worker), [entry("secret", "editor", 1000)]);
         });
     }
@@ -1766,9 +1995,9 @@ mod tests {
             let first = nobody();
             copy("second");
             let second = nobody();
-            assert!(listener.take(first, 1).is_none());
+            assert_eq!(listener.take(first, 1).unwrap().content, None);
             let copied = listener.take(second, 2).unwrap();
-            assert_eq!(copied.content.text.as_deref(), Some("second"));
+            assert_eq!(copied.content.unwrap().text.as_deref(), Some("second"));
         });
     }
 
@@ -1776,22 +2005,7 @@ mod tests {
     fn what_another_program_copies_meanwhile_does_not_belong_to_the_first() {
         with_private_clipboard(|window| unsafe {
             let from = |name: &str| by_user(&format!("C:\\{name}.exe"));
-            let (style, more) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
-            let other = CreateWindowExW(
-                more,
-                w!("STATIC"),
-                None,
-                style,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                None,
-                None,
-            );
-            let other = other.unwrap();
+            let other = new_window();
             for has_waited in [false, true] {
                 let mut listener = listener();
                 listener.settings.excluded = vec!["C:\\secret.exe".into()];
@@ -1803,7 +2017,7 @@ mod tests {
                 // The first one is busy, so the listener waits for it.
                 let taker = std::thread::spawn(move || {
                     let copied = listener.take(first, 1);
-                    (listener, copied.map(|copied| copied.content.text))
+                    (listener, copied.unwrap().content)
                 });
                 if has_waited {
                     std::thread::sleep(Duration::from_millis(30));
@@ -1868,7 +2082,8 @@ mod tests {
                 CloseClipboard()
             };
             copy("first").unwrap();
-            let taker = std::thread::spawn(|| listener().take(nobody(), 1).unwrap().content.text);
+            let taker =
+                std::thread::spawn(|| listener().take(nobody(), 1).unwrap().content.unwrap().text);
             // Busy with the rest of its copy, it does not handle messages.
             for _ in 0..2 {
                 std::thread::sleep(Duration::from_millis(5));

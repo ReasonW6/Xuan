@@ -38,6 +38,7 @@ use crate::hint::Hint;
 use crate::image::Pixels;
 use crate::settings::Settings;
 use crate::store::{Entry, Format, Group, Kind, Source, Store, Usage};
+use crate::trail::Mark;
 use crate::{image, paste, system, win};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1740,7 +1741,7 @@ impl App {
                         ..Default::default()
                     };
                     system::complete_last_copy();
-                    let _ = clipboard::write(&content);
+                    let _ = self.write(&content, None);
                     if key == VK_X {
                         self.edit(|field| field.key(Key::Delete, false, false));
                     }
@@ -1779,7 +1780,7 @@ impl App {
                     ..Default::default()
                 };
                 system::complete_last_copy();
-                match clipboard::write(&content) {
+                match self.write(&content, None) {
                     Ok(()) => self.notify(format!("已复制 {text}")),
                     Err(error) => self.notify(format!("无法写入剪贴板：{error}")),
                 }
@@ -1932,6 +1933,21 @@ impl App {
         }
     }
 
+    /// Writes to the clipboard, and tells the background process what that is. It has to know when a
+    /// tool puts it back after a paste of its own. If it is all of an `entry`, that is known.
+    fn write(&self, content: &Content, entry: Option<i64>) -> win::Result<()> {
+        clipboard::write(content)?;
+        let fingerprint = match (entry, &content.text) {
+            (Some(entry), _) => self.store.fingerprint(entry),
+            (None, Some(text)) => Content::text_fingerprint(text, self.store.key()).map(Some),
+            (None, None) => Ok(None),
+        };
+        if let Ok(Some(Mark(wparam, lparam))) = fingerprint.map(|it| it.map(Mark::from)) {
+            system::tell_daemon(system::WRITTEN, wparam, lparam);
+        }
+        Ok(())
+    }
+
     fn paste(&mut self, id: i64, plain: bool) {
         // Something large takes a while to read and to decode, and the target needs the focus
         // anyway. Only files are looked for before that, because they often are not there.
@@ -1966,7 +1982,11 @@ impl App {
         if has_files {
             system::complete_last_copy();
         }
-        if let Err(error) = clipboard::write(&content) {
+        // The paths of files are something else than their entry.
+        let is_file = |it: &Entry| matches!(it.kind, Kind::Image | Kind::Files);
+        let is_paths = content.text.is_some() && self.entry(id).is_some_and(is_file);
+        let entry = (!is_paths).then_some(id);
+        if let Err(error) = self.write(&content, entry) {
             return self.stay(format!("无法写入剪贴板：{error}"));
         }
         self.finished = !self.is_pinned;

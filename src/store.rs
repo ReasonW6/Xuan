@@ -660,6 +660,15 @@ impl Store {
         Ok(self.database.last_insert_rowid())
     }
 
+    /// The fingerprint of what is in an entry.
+    pub fn fingerprint(&self, entry: i64) -> Result<Option<Fingerprint>> {
+        let mut statement = self
+            .database
+            .prepare("SELECT hash FROM entry WHERE id = ?1")?;
+        let found = statement.query_row([entry], |row| row.get(0));
+        Ok(found.optional()?)
+    }
+
     /// Path and name of the source of the entry with this content.
     pub fn source_of(&self, fingerprint: &Fingerprint) -> Result<Option<(PathBuf, String)>> {
         let mut statement = self.database.prepare(

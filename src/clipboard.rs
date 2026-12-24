@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 
-use crate::crypt::Key;
+use crate::crypt::{Fingerprint, Key};
 use crate::image::{self, Pixels};
 use crate::store::{Format, Kind, Limit, NewEntry, PREVIEW_LENGTH, Store};
 use crate::win::{self, Result};
@@ -356,7 +356,7 @@ pub struct Copied {
 pub struct Origin {
     /// Zero without a window, or if that is gone.
     window: isize,
-    state: u32,
+    pub state: u32,
 }
 
 impl Origin {
@@ -368,23 +368,11 @@ impl Origin {
         }
     }
 
-    /// Whether the clipboard has not changed since, not even by the same program.
-    pub fn is_unchanged(self) -> bool {
-        self.state == state()
-    }
-
     /// Whether another program has filled the clipboard since. Windows tells about that as well.
     pub fn is_over(self) -> bool {
         let now = Self::now();
         // The same program may add to its copy, but nobody can tell who had no window.
         now.state != self.state && (now.window != self.window || now.window == 0)
-    }
-
-    /// Whether nothing more can come from the program without copying again: a window that is gone
-    /// has left behind what it had promised.
-    pub fn is_final(self) -> bool {
-        let now = Self::now();
-        now.window == 0 && now.state == self.state
     }
 
     /// Whether this may be what a program has left behind of its copy `before` when it ended.
@@ -398,9 +386,19 @@ impl Origin {
 /// What was copied by `origin`. `None` for what Xuan wrote, perhaps while this waited for the
 /// clipboard, and for what another program has copied meanwhile.
 pub fn read_copy(origin: Origin) -> Result<Option<Copied>> {
+    read_if(|| !is_ours() && !origin.is_over())
+}
+
+/// What is on the clipboard, whoever has put it there. `None` if it is not in this state any more.
+pub fn read_state(expected: u32) -> Result<Option<Copied>> {
+    read_if(|| state() == expected)
+}
+
+/// Asks when nothing can change any more.
+fn read_if(is_right: impl FnOnce() -> bool) -> Result<Option<Copied>> {
     let (raw, state, later) = {
         let clipboard = OpenedClipboard::to_read()?;
-        if is_ours() || origin.is_over() {
+        if !is_right() {
             return Ok(None);
         }
         let (raw, later) = raw_contents(&clipboard, true);
@@ -683,15 +681,26 @@ impl Content {
     }
 
     /// The same, but for what takes long and the history may have already.
+    pub fn text_fingerprint(text: &str, key: &Key) -> Result<Fingerprint> {
+        key.fingerprint(&[text.as_bytes(), b"text"])
+    }
+
+    /// Tells which files these are, whatever is in them.
+    pub fn files_fingerprint(&self, key: &Key) -> Result<Fingerprint> {
+        let list = self.file_names().join("\n");
+        key.fingerprint(&[list.to_lowercase().as_bytes(), b"files"])
+    }
+
+    fn file_names(&self) -> Vec<Cow<'_, str>> {
+        let files = self.files.iter();
+        files.map(|path| path.to_string_lossy()).collect()
+    }
+
     pub fn into_draft(self, key: &Key) -> Result<Option<Draft>> {
         if !self.files.is_empty() {
-            let lines: Vec<_> = self
-                .files
-                .iter()
-                .map(|path| path.to_string_lossy())
-                .collect();
-            let list = lines.join("\n");
-            let preview = listed(&lines).join("\n");
+            let fingerprint = self.files_fingerprint(key)?;
+            let names = self.file_names();
+            let (list, preview) = (names.join("\n"), listed(&names).join("\n"));
             let picture = match self.original {
                 Some(file) => original_entry(file, key).map(|entry| Some(entry.into())),
                 None => picture_draft(self.png, self.dib, key),
@@ -707,7 +716,7 @@ impl Content {
             }
             let entry = NewEntry {
                 kind: Kind::Files,
-                fingerprint: key.fingerprint(&[list.to_lowercase().as_bytes(), b"files"])?,
+                fingerprint,
                 preview,
                 length: self.files.len(),
                 width: 0,
@@ -726,8 +735,8 @@ impl Content {
             };
             let preview = text.trim_start().chars().take(PREVIEW_LENGTH).collect();
             let length = text.chars().count();
+            let fingerprint = Self::text_fingerprint(&text, key)?;
             let mut payloads = vec![(Format::Text, text.into_bytes())];
-            let fingerprint = key.fingerprint(&[&payloads[0].1, b"text"])?;
             payloads.extend(self.html.map(|html| (Format::Html, html)));
             payloads.extend(self.rtf.map(|rtf| (Format::Rtf, rtf)));
             let entry = NewEntry {
