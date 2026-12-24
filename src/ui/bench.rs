@@ -12,7 +12,7 @@ use super::frame::Frame;
 use crate::bench::{Meter, long_text, put, screenshot, wide};
 use crate::clipboard::{Content, picture_from_pixels};
 use crate::crypt::Key;
-use crate::recorder::{Job, Recorder};
+use crate::recorder::{Job, Recorder, Source};
 use crate::settings::{Home, Settings};
 use crate::store::Limit;
 use crate::win::{initialize_com, test_dir, with_private_clipboard};
@@ -336,7 +336,7 @@ fn bench_open_while_recording() {
         let mut opened = Steps::default();
         let alone = opened.step(|| drop(super::open_store(&home.data()).unwrap()));
         put(&[(13, &wide(&long_text(100 << 20)))]);
-        recorder.send(Job::Copied(None));
+        recorder.send(Job::Copied(Source::find(|| None)));
         let start = Instant::now();
         let mut steps = Steps::default();
         while start.elapsed() < Duration::from_millis(2500) {

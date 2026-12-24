@@ -1586,9 +1586,12 @@ impl App {
             ..
         } = press;
         let acts_on_entry = match key {
-            VK_RETURN | VK_TAB | VK_DELETE | VK_APPS => true,
+            VK_RETURN | VK_TAB | VK_APPS => true,
+            // Otherwise it changes what is searched for.
+            VK_DELETE => !self.search.can_delete_forward(),
             VK_F10 => shift,
-            VK_E | VK_D | VK_P | VIRTUAL_KEY(0x31..=0x39) => control,
+            // Numbers are for the entries that have them on the screen, whatever is found later.
+            VK_E | VK_D | VK_P => control,
             _ => false,
         };
         if acts_on_entry {
@@ -1712,6 +1715,7 @@ impl App {
                         text,
                         ..Default::default()
                     };
+                    system::complete_last_copy();
                     let _ = clipboard::write(&content);
                     if key == VK_X {
                         self.edit(|field| field.key(Key::Delete, false, false));
@@ -1750,6 +1754,7 @@ impl App {
                     text: Some(text.clone()),
                     ..Default::default()
                 };
+                system::complete_last_copy();
                 match clipboard::write(&content) {
                     Ok(()) => self.notify(format!("已复制 {text}")),
                     Err(error) => self.notify(format!("无法写入剪贴板：{error}")),
@@ -1907,8 +1912,12 @@ impl App {
         // Something large takes a while to read and to decode, and the target needs the focus
         // anyway. Only files are looked for before that, because they often are not there.
         let has_files = self.entry(id).is_some_and(|it| it.kind == Kind::Files);
-        if !has_files && !self.is_pinned {
-            self.hide();
+        if !has_files {
+            if !self.is_pinned {
+                self.hide();
+            }
+            // This may be the last copy, of which the history has only the text so far.
+            system::complete_last_copy();
         }
         let content = match Content::load(&self.store, id, plain) {
             Ok(Some(content)) => content,
@@ -1918,7 +1927,7 @@ impl App {
         if content.has_missing_files() {
             self.missing.insert(id, true);
             self.refresh_preview(id);
-            return self.notify("原文件已移动或删除，无法粘贴");
+            return self.stay("原文件已移动或删除，无法粘贴");
         }
         // Their paths can be pasted as text whether they are there or not.
         if !content.files.is_empty() && self.seems_missing(id) {
@@ -1929,6 +1938,9 @@ impl App {
         }
         if !self.is_pinned {
             self.hide();
+        }
+        if has_files {
+            system::complete_last_copy();
         }
         if let Err(error) = clipboard::write(&content) {
             return self.stay(format!("无法写入剪贴板：{error}"));
@@ -2361,7 +2373,11 @@ pub mod tests {
     use crate::ui::options::Page;
     use crate::ui::{create_window, html};
     use crate::win::{test_dir, with_private_clipboard};
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_VISIBLE};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongW, RegisterClassW,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_VISIBLE,
+    };
 
     /// A panel that shows a history with one picture. Its window never has the focus.
     fn app(name: &str, window: HWND, trace: Option<String>) -> App {
@@ -2607,6 +2623,78 @@ pub mod tests {
             app.store.delete(&[id]).unwrap();
             app.perform(Action::Paste(id));
             assert!(is_visible() && app.toast.is_some() && !app.is_finished());
+        });
+    }
+
+    thread_local! {
+        /// What a background process still has to do before it answers that a copy is complete.
+        static LEFT: std::cell::RefCell<Vec<Box<dyn FnOnce()>>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    extern "system" fn daemon_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == system::READ_FORMATS {
+            let next = LEFT.with_borrow_mut(Vec::pop);
+            let is_missing = next.is_some();
+            next.into_iter().for_each(|work| work());
+            return LRESULT(is_missing as isize);
+        }
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn what_was_just_copied_is_pasted_with_its_formatting() {
+        with_private_clipboard(|window| unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(daemon_proc),
+                lpszClassName: system::DAEMON_CLASS,
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let (style, more) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
+            let daemon = CreateWindowExW(
+                more,
+                system::DAEMON_CLASS,
+                None,
+                style,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            );
+            let daemon = daemon.unwrap();
+            for is_pinned in [false, true] {
+                let mut app = app("app-formats", window, None);
+                app.is_pinned = is_pinned;
+                let content = Content {
+                    text: Some("just copied".to_owned()),
+                    ..Default::default()
+                };
+                let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+                let limit = app.settings.limit();
+                let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+                app.load().unwrap();
+                let directory = app.store.directory().to_owned();
+                let attach = move || {
+                    let mut store = Store::open(&directory).unwrap();
+                    let html = (Format::Html, b"<b>1</b>".as_slice());
+                    store.attach((id, &entry.fingerprint), html, limit).unwrap();
+                };
+                LEFT.set(vec![Box::new(attach), Box::new(|| {})]);
+                app.perform(Action::Paste(id));
+                assert_eq!(clipboard::read().unwrap().html.unwrap(), b"<b>1</b>");
+            }
+            DestroyWindow(daemon).unwrap();
         });
     }
 
@@ -2913,6 +3001,60 @@ pub mod tests {
             assert_eq!(first == short, app.awaited.is_some());
             press(&mut app, VK_TAB);
             assert_eq!(previewed(&app), Some(long));
+        });
+    }
+
+    #[test]
+    fn keys_for_something_else_do_not_wait_for_the_first_entry() {
+        with_private_clipboard(|window| {
+            let press = |app: &mut App, key, control| {
+                app.handle(Event::Key(KeyPress {
+                    key,
+                    repeated: false,
+                    shift: false,
+                    control,
+                    alt: false,
+                }));
+            };
+            for deletes in [false, true] {
+                let mut app = app("app-not-first", window, None);
+                let limit = app.settings.limit();
+                let mut add = |text: String, time| {
+                    let content = Content {
+                        text: Some(text),
+                        ..Default::default()
+                    };
+                    let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+                    app.store.add(&entry, None, time, limit).unwrap().unwrap()
+                };
+                for time in 2..5 {
+                    add(format!("needle {time}"), time);
+                }
+                let long = add("一行文字\n".repeat(200) + "needle", 5);
+                app.load().unwrap();
+                // Nobody can read the long text for a while.
+                let archive = app.loader.archive.clone();
+                let (stopped, is_stopped) = std::sync::mpsc::channel();
+                let holder = std::thread::spawn(move || {
+                    let _directory = archive.stop();
+                    stopped.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(400));
+                });
+                is_stopped.recv().unwrap();
+                app.handle(Event::Committed("needle".to_owned()));
+                assert!(app.awaited.is_some());
+                if deletes {
+                    press(&mut app, VK_HOME, false);
+                    press(&mut app, VK_DELETE, false);
+                    assert_eq!(app.search.text(), "eedle");
+                    assert!(!app.found.contains_key(&long));
+                } else {
+                    let second = app.entries[app.shown[1]].preview.clone();
+                    press(&mut app, VIRTUAL_KEY(0x32), true);
+                    assert_eq!(clipboard::read().unwrap().text, Some(second));
+                }
+                holder.join().unwrap();
+            }
         });
     }
 

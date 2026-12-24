@@ -17,7 +17,7 @@ use windows::core::w;
 
 use crate::clipboard::{self, Content};
 use crate::image::{self, Pixels};
-use crate::recorder::{Job, Recorder};
+use crate::recorder::{Job, Recorder, Source};
 use crate::settings::{Home, Settings};
 use crate::store::Store;
 use crate::win::{initialize_com, test_dir, with_private_clipboard};
@@ -183,7 +183,7 @@ fn record(name: &'static str, times: usize, copy: impl Fn(usize) + Send + 'stati
             copy(turn);
             let meter = Meter::start();
             let recorder = Recorder::start(home.clone(), Settings::default(), window);
-            recorder.send(Job::Copied(None));
+            recorder.send(Job::Copied(Source::find(|| None)));
             recorder.stop();
             meter.report(&format!("{name} {}", turn + 1));
         }
@@ -249,7 +249,7 @@ fn bench_small() {
         for index in 0..100 {
             put(&[(TEXT, &wide(&format!("copy {index}")))]);
             let program = PathBuf::from("C:\\Windows\\explorer.exe");
-            recorder.send(Job::Copied(Some(program)));
+            recorder.send(Job::Copied(Source::find(|| Some(program))));
             std::thread::sleep(Duration::from_millis(3));
         }
         recorder.stop();
@@ -336,7 +336,7 @@ fn bench_slow_source() {
             let _ = SetClipboardData(format, None);
         }
         CloseClipboard().unwrap();
-        recorder.send(Job::Copied(None));
+        recorder.send(Job::Copied(Source::find(|| None)));
         // The longest time in which the program did not get to its messages.
         let (start, mut last, mut longest) = (Instant::now(), Instant::now(), Duration::ZERO);
         while start.elapsed() < Duration::from_millis(1800) {
@@ -380,7 +380,7 @@ fn bench_eager_source() {
             EmptyClipboard().unwrap();
             let _ = SetClipboardData(TEXT, None);
             CloseClipboard().unwrap();
-            recorder.send(Job::Copied(None));
+            recorder.send(Job::Copied(Source::find(|| None)));
             // What happens in the program until it goes on.
             std::thread::sleep(Duration::from_millis(5));
             let opens = (0..10).any(|_| {

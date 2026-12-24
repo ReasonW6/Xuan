@@ -42,8 +42,9 @@ const MUCH: usize = 1 << 20;
 /// make, is read later. Programs make it when it is read, and can do nothing else meanwhile.
 const LONG: usize = 200_000;
 const SLOW: Duration = Duration::from_millis(100);
-/// How long a program gets to finish what it does while it copies.
-const FINISHING: Duration = Duration::from_millis(500);
+/// How long a program gets to finish what it does while it copies. One that is busy for longer may
+/// already make its next copy, and this one would be lost.
+const FINISHING: Duration = Duration::from_millis(100);
 
 /// Bytes this process has read from the clipboard since it last opened it. Windows keeps a copy of
 /// them in the memory of this process until it opens the clipboard again.
@@ -347,12 +348,37 @@ pub struct Copied {
     pub later: Vec<Format>,
 }
 
-/// What another program has copied. `None` for what Xuan wrote, perhaps while this waited for the
-/// clipboard.
-pub fn read_copy() -> Result<Option<Copied>> {
+/// Who has filled the clipboard.
+#[derive(Clone, Copy)]
+pub struct Origin {
+    /// Zero without a window, or if that is gone.
+    window: isize,
+    state: u32,
+}
+
+impl Origin {
+    pub fn now() -> Self {
+        let window = unsafe { GetClipboardOwner() };
+        Self {
+            window: window.map_or(0, |window| window.0 as isize),
+            state: state(),
+        }
+    }
+
+    /// Whether another program has filled the clipboard since. Windows tells about that as well.
+    pub fn is_over(self) -> bool {
+        let now = Self::now();
+        // A program may add to its copy, and may end after it.
+        now.window != self.window && now.state != self.state
+    }
+}
+
+/// What was copied by `origin`. `None` for what Xuan wrote, perhaps while this waited for the
+/// clipboard, and for what another program has copied meanwhile.
+pub fn read_copy(origin: Origin) -> Result<Option<Copied>> {
     let (raw, state, later) = {
         let clipboard = OpenedClipboard::to_read()?;
-        if is_ours() {
+        if is_ours() || origin.is_over() {
             return Ok(None);
         }
         let (raw, later) = raw_contents(&clipboard, true);

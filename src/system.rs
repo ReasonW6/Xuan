@@ -3,7 +3,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
@@ -34,6 +34,10 @@ pub const RESTART: u32 = WM_APP + 4;
 pub const SUSPEND: u32 = WM_APP + 6;
 /// Show a hint next to the caret, see `hint::Hint`.
 pub const HINT: u32 = WM_APP + 5;
+/// Read what the last copy still has to get. The answer is 1 until the history has all of it.
+pub const READ_FORMATS: u32 = WM_APP + 7;
+/// How long a program gets to make the formats of its copy when somebody waits for them.
+const MAKING: Duration = Duration::from_secs(5);
 
 pub const DAEMON_CLASS: PCWSTR = w!("XuanDaemon");
 pub const PANEL_CLASS: PCWSTR = w!("XuanPanel");
@@ -73,6 +77,26 @@ pub fn tell_daemon(message: u32, wparam: usize, lparam: isize) {
         unsafe {
             let _ = PostMessageW(Some(window), message, WPARAM(wparam), LPARAM(lparam));
         }
+    }
+}
+
+/// Waits until the last copy is in the history with all of its formats, which can take long to make.
+/// Whatever is written to the clipboard takes their place, and could not even be written while the
+/// background process reads them.
+pub fn complete_last_copy() {
+    let start = Instant::now();
+    let is_missing = || {
+        let window = daemon_window()?;
+        let mut answer = 0;
+        let (flags, time) = (SMTO_ABORTIFHUNG, 1000);
+        let (none, answered) = (LPARAM(0), Some(&raw mut answer));
+        unsafe {
+            SendMessageTimeoutW(window, READ_FORMATS, WPARAM(0), none, flags, time, answered)
+        };
+        (answer != 0).then_some(())
+    };
+    while start.elapsed() < MAKING && is_missing().is_some() {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

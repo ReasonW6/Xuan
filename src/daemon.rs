@@ -17,7 +17,7 @@ use windows::core::{PCSTR, PCWSTR, Result as WinResult, w};
 use crate::arguments::Arguments;
 use crate::hint::{self, Hint};
 use crate::paste;
-use crate::recorder::{Job, Recorder};
+use crate::recorder::{Job, Recorder, Source};
 use crate::settings::{Settings, Shortcut};
 use crate::store::Store;
 use crate::system::*;
@@ -137,12 +137,17 @@ extern "system" fn window_proc(
             });
         }
         WM_CLIPBOARDUPDATE => {
-            with(|daemon| daemon.recorder.send(Job::Copied(source_program())));
+            let source = Source::find(source_program);
+            with(|daemon| daemon.recorder.send(Job::Copied(source)));
         }
         SHOW_PANEL => {
             with(|daemon| daemon.show_panel(&["--at-cursor"]));
         }
         RELOAD => return LRESULT(with(Daemon::reload).unwrap_or_default() as isize),
+        READ_FORMATS => {
+            let is_missing = with(|daemon| daemon.recorder.completes_last_copy());
+            return LRESULT(is_missing.unwrap_or_default() as isize);
+        }
         SUSPEND => {
             for id in [KEY_PANEL, KEY_WIN_V, KEY_SEQUENCE] {
                 unsafe {

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
 
-use crate::clipboard::{self, Content};
+use crate::clipboard::{self, Content, Origin};
 use crate::crypt::Fingerprint;
 use crate::hint::Hint;
 use crate::paste;
@@ -30,9 +30,28 @@ pub const STORE_LOCK: &str = "Local\\XuanStore";
 /// How long the user has to rest after a copy before a program is asked for what takes it long.
 const REST: Duration = Duration::from_secs(2);
 
+/// Who has changed the clipboard.
+pub struct Source {
+    /// If that is known.
+    program: Option<PathBuf>,
+    origin: Origin,
+}
+
+impl Source {
+    pub fn find(program: impl FnOnce() -> Option<PathBuf>) -> Self {
+        // In this order. If another program copies in between, both do not belong together, and
+        // that is noticed.
+        let origin = Origin::now();
+        Self {
+            program: program(),
+            origin,
+        }
+    }
+}
+
 pub enum Job {
-    /// The clipboard changed; the program that did it, if known.
-    Copied(Option<PathBuf>),
+    /// The clipboard changed.
+    Copied(Source),
     /// The user has turned away from the program that copied. What it still has to provide can be
     /// asked for now, and may soon be gone.
     TurnedAway,
@@ -57,6 +76,8 @@ enum Task {
     Record(Copied),
     /// One of the formats that a copy with this number was recorded without.
     Attach(u64, Format, Vec<u8>),
+    /// Nothing more follows for the copy with this number.
+    Complete(u64),
     PasteNext,
     Settings(Settings),
     Stop,
@@ -64,6 +85,8 @@ enum Task {
 
 pub struct Recorder {
     jobs: Sender<Job>,
+    /// The number of the last copy as long as the history does not have all of its formats, or zero.
+    incomplete: Arc<AtomicU64>,
     threads: [JoinHandle<()>; 2],
 }
 
@@ -73,9 +96,11 @@ impl Recorder {
         let (jobs, queue) = channel();
         let (tasks, work) = channel();
         let taken = Arc::new(AtomicU32::new(0));
-        let listener = Listener::new(settings.clone(), taken.clone());
+        let incomplete = Arc::new(AtomicU64::new(0));
+        let listener = Listener::new(settings.clone(), taken.clone(), incomplete.clone());
         let listener = std::thread::spawn(move || listener.run(&queue, &tasks));
         let window = window.0 as isize;
+        let is_incomplete = incomplete.clone();
         let worker = std::thread::spawn(move || {
             win::initialize_com();
             let window = HWND(window as *mut _);
@@ -88,17 +113,29 @@ impl Recorder {
                 awaits: None,
                 program: None,
                 taken,
+                incomplete: is_incomplete,
             }
             .run(&work);
         });
         Self {
             jobs,
+            incomplete,
             threads: [listener, worker],
         }
     }
 
     pub fn send(&self, job: Job) {
         let _ = self.jobs.send(job);
+    }
+
+    /// Whether the history does not have all formats of the last copy yet. Then somebody waits for
+    /// them, so they are read now.
+    pub fn completes_last_copy(&self) -> bool {
+        let is_incomplete = self.incomplete.load(Ordering::Acquire) != 0;
+        if is_incomplete {
+            self.send(Job::TurnedAway);
+        }
+        is_incomplete
     }
 
     pub fn stop(self) {
@@ -126,29 +163,38 @@ struct Listener {
     /// Number of the last copy.
     copies: u64,
     later: Option<Later>,
+    /// The copy for which nothing more follows, until the worker was told.
+    complete: Option<u64>,
+    /// The same as in the [`Recorder`].
+    incomplete: Arc<AtomicU64>,
     /// For how long the user has not touched mouse and keyboard.
     rest: fn() -> Duration,
 }
 
 impl Listener {
-    fn new(settings: Settings, taken: Arc<AtomicU32>) -> Self {
+    fn new(settings: Settings, taken: Arc<AtomicU32>, incomplete: Arc<AtomicU64>) -> Self {
         Self {
             settings,
             taken,
             copies: 0,
             later: None,
+            complete: None,
+            incomplete,
             rest: win::time_since_input,
         }
     }
 
     fn run(mut self, queue: &Receiver<Job>, tasks: &Sender<Task>) {
         loop {
+            if let Some(number) = self.complete.take() {
+                let _ = tasks.send(Task::Complete(number));
+            }
             let job = match self.time_to_wait() {
                 None => queue.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(time) => queue.recv_timeout(time),
             };
             let task = match job {
-                Ok(Job::Copied(program)) => match self.take(program, now_ms()) {
+                Ok(Job::Copied(source)) => match self.take(source, now_ms()) {
                     Some(copy) => Task::Record(copy),
                     None => continue,
                 },
@@ -202,7 +248,7 @@ impl Listener {
     fn read_next_format(&mut self) -> Option<Task> {
         let later = self.later.as_mut()?;
         let Some(format) = later.formats.first().copied() else {
-            self.later = None;
+            self.end_later();
             return None;
         };
         match clipboard::read_later(format, later.state) {
@@ -212,13 +258,13 @@ impl Listener {
                 let number = later.number;
                 self.taken.store(state, Ordering::Release);
                 if later.formats.is_empty() {
-                    self.later = None;
+                    self.end_later();
                 }
                 Some(Task::Attach(number, format, data))
             }
             // Something else was copied.
             Ok(None) => {
-                self.later = None;
+                self.end_later();
                 None
             }
             // Another program uses the clipboard.
@@ -229,25 +275,36 @@ impl Listener {
         }
     }
 
+    fn end_later(&mut self) {
+        let ended = self.later.take().map(|later| later.number);
+        self.complete = ended.or(self.complete);
+    }
+
     /// What was copied, unless it is not to be recorded.
-    fn take(&mut self, program: Option<PathBuf>, time: i64) -> Option<Copied> {
+    fn take(&mut self, source: Source, time: i64) -> Option<Copied> {
+        let Source { program, origin } = source;
         let state = clipboard::state();
         if state == self.taken.load(Ordering::Acquire) || clipboard::is_ours() {
             return None;
         }
-        self.later = None;
+        // What is there now comes from another program. It is taken when its turn comes.
+        if origin.is_over() {
+            return None;
+        }
+        self.end_later();
         let is_excluded = |path: &PathBuf| self.settings.excludes(path);
         let copy = if self.settings.paused || program.as_ref().is_some_and(is_excluded) {
             None
         } else {
             clipboard::wait_for_owner();
-            clipboard::read_copy().ok().flatten()
+            clipboard::read_copy(origin).ok().flatten()
         };
         let state = copy.as_ref().map_or(state, |copy| copy.state);
         self.taken.store(state, Ordering::Release);
         let copy = copy?;
         self.copies += 1;
         if !copy.later.is_empty() {
+            self.incomplete.store(self.copies, Ordering::Release);
             self.later = Some(Later {
                 number: self.copies,
                 formats: copy.later.clone(),
@@ -299,6 +356,8 @@ struct Worker {
     program: Option<(PathBuf, String)>,
     /// The same as in the [`Listener`].
     taken: Arc<AtomicU32>,
+    /// The same as in the [`Recorder`].
+    incomplete: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -326,6 +385,13 @@ impl Worker {
             let _ = match task {
                 Task::Record(copy) => self.record(copy),
                 Task::Attach(number, format, data) => self.attach(number, format, &data),
+                Task::Complete(number) => {
+                    // Unless there is a newer copy, whose formats are missing now.
+                    let (none, order) = (0, Ordering::AcqRel);
+                    let copy = &self.incomplete;
+                    let _ = copy.compare_exchange(number, none, order, Ordering::Relaxed);
+                    Ok(())
+                }
                 Task::PasteNext => self.paste_next(),
                 Task::Settings(settings) => self.apply(settings),
                 Task::Stop => {
@@ -507,11 +573,17 @@ mod tests {
             awaits: None,
             program: None,
             taken: Arc::default(),
+            incomplete: Arc::default(),
         }
     }
 
     fn listener() -> Listener {
-        Listener::new(Settings::default(), Arc::default())
+        Listener::new(Settings::default(), Arc::default(), Arc::default())
+    }
+
+    /// A program that is not known.
+    fn nobody() -> Source {
+        Source::find(|| None)
     }
 
     #[test]
@@ -519,18 +591,18 @@ mod tests {
         with_private_clipboard(|window| {
             let (mut listener, mut worker) = (listener(), worker("recorder", window));
             listener.settings.excluded = vec!["C:\\secret.exe".into()];
-            let notepad = || Some("C:\\Windows\\notepad.exe".into());
+            let notepad = || Source::find(|| Some("C:\\Windows\\notepad.exe".into()));
             copy("one");
             let copied = listener.take(notepad(), 1000).unwrap();
             // Announced twice.
             assert!(listener.take(notepad(), 1001).is_none());
             worker.record(copied).unwrap();
             clipboard::write(&text("ours")).unwrap();
-            assert!(listener.take(None, 2000).is_none());
+            assert!(listener.take(nobody(), 2000).is_none());
             // The same if that happened after the listener had looked.
-            assert!(clipboard::read_copy().unwrap().is_none());
+            assert!(clipboard::read_copy(Origin::now()).unwrap().is_none());
             copy("hidden");
-            let secret = Some("c:\\SECRET.exe".into());
+            let secret = Source::find(|| Some("c:\\SECRET.exe".into()));
             assert!(listener.take(secret, 3000).is_none());
             listener.settings.paused = true;
             copy("paused");
@@ -552,7 +624,7 @@ mod tests {
             let mut waiting = Vec::new();
             for (index, name) in ["one", "two"].iter().enumerate() {
                 copy(name);
-                let program = Some(format!("C:\\{name}.exe").into());
+                let program = Source::find(|| Some(format!("C:\\{name}.exe").into()));
                 waiting.extend(listener.take(program, now_ms() + index as i64));
             }
             for copied in waiting {
@@ -580,7 +652,7 @@ mod tests {
             let home = Home::new(&test_dir("recorder-threads"));
             let recorder = Recorder::start(home.clone(), Settings::default(), window);
             copy("last");
-            recorder.send(Job::Copied(None));
+            recorder.send(Job::Copied(nobody()));
             recorder.stop();
             let store = Store::open(&home.data()).unwrap();
             assert_eq!(store.entries().unwrap()[0].preview, "last");
@@ -594,7 +666,7 @@ mod tests {
             let home = Home::new(&test_dir("recorder-large"));
             let recorder = Recorder::start(home.clone(), Settings::default(), window);
             copy(&"large".repeat(1 << 20));
-            recorder.send(Job::Copied(None));
+            recorder.send(Job::Copied(nobody()));
             recorder.stop();
             assert!(!clipboard::holds_much());
             let store = Store::open(&home.data()).unwrap();
@@ -609,7 +681,7 @@ mod tests {
             let start = now_ms();
             for (index, content) in ["a", "b", "a", "c"].iter().enumerate() {
                 copy(content);
-                let copied = listener.take(None, start + index as i64 * 1000);
+                let copied = listener.take(nobody(), start + index as i64 * 1000);
                 worker.record(copied.unwrap()).unwrap();
             }
             let doomed = {
@@ -635,7 +707,7 @@ mod tests {
         with_private_clipboard(|window| {
             let (mut listener, mut worker) = (listener(), worker("recorder-waiting", window));
             copy("last");
-            let waiting = listener.take(None, now_ms()).unwrap();
+            let waiting = listener.take(nobody(), now_ms()).unwrap();
             // The paste was asked for before the copy, so it comes first.
             clipboard::write(&text("pasted")).unwrap();
             worker.pending = Some(Pending {
@@ -663,7 +735,7 @@ mod tests {
             let before = clipboard::exchange(&text("pasted"), None, is_taken).unwrap();
             assert_eq!((before, asked.get()), (Some(text("last")), 3));
             // Once Xuan has written something, there is nothing to take.
-            assert!(listener.take(None, now_ms()).is_none());
+            assert!(listener.take(nobody(), now_ms()).is_none());
             let never = |_| -> bool { unreachable!() };
             clipboard::exchange(&text("next"), None, never).unwrap();
         });
@@ -757,7 +829,7 @@ mod tests {
             let some = |text: &str| Some(text.to_owned());
 
             copy_with_formatting(&long, "<b>1</b>", "{1}");
-            let copied = listener.take(None, 1).unwrap();
+            let copied = listener.take(nobody(), 1).unwrap();
             assert_eq!(copied.later, [Format::Html, Format::Rtf]);
             pass(&mut worker, Task::Record(copied));
             let (data, rich, small) = payloads(&worker);
@@ -779,11 +851,14 @@ mod tests {
             }
             assert_eq!(listener.time_to_wait(), None);
             // Reading them is no copy.
-            assert!(listener.take(None, 2).is_none());
+            assert!(listener.take(nobody(), 2).is_none());
 
             // The same text again: what was known stays until the new formats are there.
             copy_with_formatting(&long, "<i>2</i>", "{2}");
-            pass(&mut worker, Task::Record(listener.take(None, 3).unwrap()));
+            pass(
+                &mut worker,
+                Task::Record(listener.take(nobody(), 3).unwrap()),
+            );
             assert_eq!(payloads(&worker).0, [some("<b>1</b>"), some("{1}")]);
             assert!(payloads(&worker).1);
             rest(&mut listener);
@@ -793,7 +868,7 @@ mod tests {
             copy("other");
             assert!(listener.read_later().is_none());
             assert_eq!(listener.time_to_wait(), None);
-            assert!(listener.take(None, 4).is_some());
+            assert!(listener.take(nobody(), 4).is_some());
         });
     }
 
@@ -814,7 +889,9 @@ mod tests {
                     give(8, &dib);
                     CloseClipboard().unwrap();
                 }
-                worker.record(listener.take(None, time).unwrap()).unwrap();
+                worker
+                    .record(listener.take(nobody(), time).unwrap())
+                    .unwrap();
                 let (_lock, store) = worker.open().unwrap();
                 let entry = store.entries().unwrap().remove(0);
                 let formats = [Format::Png, Format::Thumbnail];
@@ -839,7 +916,7 @@ mod tests {
             copy_with_formatting(&"long".repeat(100_000), "<b>1</b>", "{1}");
             let (jobs, queue) = channel();
             let (tasks, work) = channel();
-            for job in [Job::Copied(None), Job::PasteNext, Job::Stop] {
+            for job in [Job::Copied(nobody()), Job::PasteNext, Job::Stop] {
                 jobs.send(job).unwrap();
             }
             listener.run(&queue, &tasks);
@@ -848,12 +925,14 @@ mod tests {
                 .map(|task| match task {
                     Task::Record(_) => "record",
                     Task::Attach(..) => "attach",
+                    Task::Complete(_) => "complete",
                     Task::PasteNext => "paste",
                     Task::Settings(_) => "settings",
                     Task::Stop => "stop",
                 })
                 .collect();
-            assert_eq!(order, ["record", "attach", "attach", "paste", "stop"]);
+            let expected = ["record", "attach", "attach", "paste", "complete", "stop"];
+            assert_eq!(order, expected);
         });
     }
 
@@ -894,7 +973,7 @@ mod tests {
             let mut listener = listener();
             listener.rest = || Duration::ZERO;
             // Short, but it took the program long enough to tell that the rest will as well.
-            let copied = listener.take(None, 1).unwrap();
+            let copied = listener.take(nobody(), 1).unwrap();
             assert_eq!(copied.content.text.as_deref(), Some("slow"));
             let asked = || ASKED.with_borrow(Vec::clone);
             assert_eq!((asked(), copied.later.len()), (vec![13], 2));
@@ -903,6 +982,138 @@ mod tests {
             rest(&mut listener);
             assert!(listener.read_later().is_some());
             assert_eq!(asked(), [13, html]);
+        });
+    }
+
+    /// Copies as the program with this window, also while the threads of a recorder run. Without a
+    /// window, two threads of a process can have the clipboard open at the same time.
+    fn copy_from(window: HWND, text: &str) {
+        copy_all_from(window, &[(13, &units(text))]);
+    }
+
+    fn copy_all_from(window: HWND, formats: &[(u32, &[u8])]) {
+        unsafe {
+            while OpenClipboard(Some(window)).is_err() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            EmptyClipboard().unwrap();
+            for (format, data) in formats {
+                give(*format, data);
+            }
+            CloseClipboard().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_busy_program_can_copy_several_things_in_a_row() {
+        with_private_clipboard(|window| {
+            let (jobs, queue) = channel();
+            let (tasks, work) = channel();
+            let taker = std::thread::spawn(move || listener().run(&queue, &tasks));
+            // It does not handle messages all the time.
+            let texts = ["one", "two", "three"];
+            for text in texts {
+                copy_from(window, text);
+                jobs.send(Job::Copied(nobody())).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            jobs.send(Job::Stop).unwrap();
+            taker.join().unwrap();
+            let copies = work.try_iter().filter_map(|task| match task {
+                Task::Record(copy) => copy.content.text,
+                _ => None,
+            });
+            assert_eq!(copies.collect::<Vec<_>>(), texts);
+        });
+    }
+
+    #[test]
+    fn what_another_program_copies_meanwhile_does_not_belong_to_the_first() {
+        with_private_clipboard(|window| unsafe {
+            let from = |name: &str| Source::find(|| Some(format!("C:\\{name}.exe").into()));
+            let (style, more) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
+            let other = CreateWindowExW(
+                more,
+                w!("STATIC"),
+                None,
+                style,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            );
+            let other = other.unwrap();
+            for has_waited in [false, true] {
+                let mut listener = listener();
+                listener.settings.excluded = vec!["C:\\secret.exe".into()];
+                copy_from(window, "first");
+                let first = from("first");
+                if !has_waited {
+                    copy_from(other, "secret");
+                }
+                // The first one is busy, so the listener waits for it.
+                let taker = std::thread::spawn(move || {
+                    let copied = listener.take(first, 1);
+                    (listener, copied.map(|copied| copied.content.text))
+                });
+                if has_waited {
+                    std::thread::sleep(Duration::from_millis(30));
+                    copy_from(other, "secret");
+                }
+                let (mut listener, copied) = taker.join().unwrap();
+                assert_eq!(copied, None);
+                assert!(listener.take(from("secret"), 2).is_none());
+                // Its own message still has what others copy.
+                copy_from(other, "more");
+                assert!(listener.take(from("other"), 3).is_some());
+            }
+            DestroyWindow(other).unwrap();
+        });
+    }
+
+    #[test]
+    fn whoever_waits_for_the_formats_of_a_copy_gets_them() {
+        with_private_clipboard(|window| {
+            initialize_com();
+            let home = Home::new(&test_dir("recorder-await"));
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
+            assert!(!recorder.completes_last_copy());
+            let copy = |text: &str| {
+                let text = units(&text.repeat(100_000));
+                let [html, rtf] = formatting();
+                copy_all_from(window, &[(13, &text), (html, b"<b>1</b>"), (rtf, b"{1}")]);
+                recorder.send(Job::Copied(nobody()));
+            };
+            for text in ["long", "text"] {
+                copy(text);
+                let entry = || {
+                    let store = Store::open(&home.data()).unwrap();
+                    let entry = store.entries().unwrap().into_iter().next();
+                    let entry = entry.filter(|entry| entry.preview.starts_with(text))?;
+                    let formats = [Format::Html, Format::Rtf];
+                    Some(formats.map(|format| store.payload(entry.id, format).unwrap().is_some()))
+                };
+                while entry().is_none() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let start = Instant::now();
+                while recorder.completes_last_copy() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(start.elapsed() < REST);
+                assert_eq!(entry(), Some([true, true]));
+            }
+            // Something else on the clipboard ends the wait as well.
+            copy("last");
+            copy_from(window, "other");
+            recorder.send(Job::Copied(nobody()));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!recorder.completes_last_copy());
+            recorder.stop();
         });
     }
 
@@ -916,10 +1127,10 @@ mod tests {
                 CloseClipboard()
             };
             copy("first").unwrap();
-            let taker = std::thread::spawn(|| listener().take(None, 1).unwrap().content.text);
+            let taker = std::thread::spawn(|| listener().take(nobody(), 1).unwrap().content.text);
             // Busy with the rest of its copy, it does not handle messages.
-            for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(10));
+            for _ in 0..2 {
+                std::thread::sleep(Duration::from_millis(5));
                 copy("second").unwrap();
             }
             while !taker.is_finished() {
