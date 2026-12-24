@@ -51,7 +51,7 @@ use windows::core::{BOOL, PCWSTR, w};
 use crate::arguments::Arguments;
 use crate::settings::{Material, PanelSize, Settings};
 use crate::store::{self, Store};
-use crate::system::{OPEN_SETTINGS, PANEL_CLASS, REFRESH};
+use crate::system::{OPEN_SETTINGS, PANEL_CLASS, READ_FORMATS, REFRESH, tell_daemon};
 use crate::win::{Lock, Result, initialize_com};
 use crate::{paste, recorder};
 use app::App;
@@ -187,6 +187,9 @@ pub fn run(arguments: Arguments) -> Result<()> {
         });
         let _ = KillTimer(Some(window), TIMER_UNCOVERED);
         app.appear();
+        // What is pasted takes the place of what is on the clipboard. The program that has copied
+        // it may be busy with that for long, and could not tell where its caret is before.
+        tell_daemon(READ_FORMATS, 0, 0);
         // Some pages stay open meanwhile, and so does a pinned panel.
         let _follower = Follower::new();
 
@@ -200,7 +203,7 @@ pub fn run(arguments: Arguments) -> Result<()> {
                 DispatchMessageW(&message);
             }
             while let Some(event) = EVENTS.with_borrow_mut(VecDeque::pop_front) {
-                if app.needs_lines_for(&event) {
+                if app.needs_frame_for(&event) {
                     app.draw(&mut canvas)?;
                 }
                 app.handle(event);

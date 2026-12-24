@@ -21,7 +21,7 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, IsWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL,
 };
 use windows::core::{HSTRING, w};
@@ -45,6 +45,9 @@ const SLOW: Duration = Duration::from_millis(100);
 /// How long a program gets to finish what it does while it copies. One that is busy for longer may
 /// already make its next copy, and this one would be lost.
 const FINISHING: Duration = Duration::from_millis(100);
+/// How long a copy that was not read yet stays there before a paste replaces it. Reading it can
+/// begin only after [`FINISHING`].
+const UNSEEN: Duration = Duration::from_millis(300);
 
 /// Bytes this process has read from the clipboard since it last opened it. Windows keeps a copy of
 /// them in the memory of this process until it opens the clipboard again.
@@ -368,8 +371,22 @@ impl Origin {
     /// Whether another program has filled the clipboard since. Windows tells about that as well.
     pub fn is_over(self) -> bool {
         let now = Self::now();
-        // A program may add to its copy, and may end after it.
-        now.window != self.window && now.state != self.state
+        // The same program may add to its copy, but nobody can tell who had no window.
+        now.state != self.state && (now.window != self.window || now.window == 0)
+    }
+
+    /// Whether nothing more can come from the program without copying again: a window that is gone
+    /// has left behind what it had promised.
+    pub fn is_final(self) -> bool {
+        let now = Self::now();
+        now.window == 0 && now.state == self.state
+    }
+
+    /// Whether this may be what a program has left behind of its copy `before` when it ended.
+    /// Windows announces that like a new copy, but does not tell any more whose it is.
+    pub fn may_be_left_from(self, before: Self) -> bool {
+        let is_there = |window: isize| unsafe { IsWindow(Some(HWND(window as *mut _))) }.as_bool();
+        self.window == 0 && before.window != 0 && !is_there(before.window)
     }
 }
 
@@ -562,10 +579,8 @@ pub fn exchange(
 ) -> Result<Option<Content>> {
     let data = prepare(content)?;
     let mut clipboard = OpenedClipboard::to_write()?;
-    for _ in 0..5 {
-        if is_ours() || seen(state()) {
-            break;
-        }
+    let start = Instant::now();
+    while !is_ours() && !seen(state()) && start.elapsed() < UNSEEN {
         drop(clipboard);
         std::thread::sleep(Duration::from_millis(20));
         clipboard = OpenedClipboard::to_write()?;

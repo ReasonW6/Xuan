@@ -332,7 +332,7 @@ fn bench_open_while_recording() {
     with_private_clipboard(|window| {
         initialize_com();
         let home = Home::new(&test_dir("bench-open"));
-        let recorder = Recorder::start(home.clone(), Settings::default(), window);
+        let mut recorder = Recorder::start(home.clone(), Settings::default(), window);
         let mut opened = Steps::default();
         let alone = opened.step(|| drop(super::open_store(&home.data()).unwrap()));
         put(&[(13, &wide(&long_text(100 << 20)))]);

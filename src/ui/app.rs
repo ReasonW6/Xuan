@@ -179,6 +179,8 @@ pub struct App {
     pub scroll: f32,
     /// Places of the shown entries, measured as far as needed.
     pub rows: Vec<Row>,
+    /// The entries that had a number when they were drawn. Empty after the user has changed the list.
+    pub numbered: Vec<i64>,
     /// Entry that keeps its distance to the top once the rows are measured again.
     pub anchor: Option<(usize, f32)>,
     /// Counts list changes that should appear with an animation.
@@ -329,6 +331,7 @@ impl App {
             selected: 0,
             scroll: 0.0,
             rows: Vec::new(),
+            numbered: Vec::new(),
             anchor: None,
             entrance: 0,
             arrangement: 0,
@@ -737,6 +740,14 @@ impl App {
         self.locate_found();
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
         self.rows.clear();
+        self.numbered.clear();
+    }
+
+    /// Changes the list without the user, for whom the numbers stay those on the screen.
+    fn change_unasked(&mut self, change: impl FnOnce(&mut Self)) {
+        let numbered = std::mem::take(&mut self.numbered);
+        change(self);
+        self.numbered = numbered;
     }
 
     /// Notes which of several files was found, so that the list can show it.
@@ -1049,8 +1060,9 @@ impl App {
 
     // ---- input ----
 
-    /// Whether an event means the lines of a text that was changed after they were drawn.
-    pub fn needs_lines_for(&self, event: &Event) -> bool {
+    /// Whether an event means something that was changed after it was drawn: the lines of a text or
+    /// the numbers of the entries.
+    pub fn needs_frame_for(&self, event: &Event) -> bool {
         let moves = match event {
             Event::Key(press) => matches!(
                 press.key,
@@ -1059,7 +1071,16 @@ impl App {
             Event::MouseDown(..) => true,
             _ => false,
         };
-        moves && self.view == View::Edit && self.editor.as_ref().is_some_and(Editor::lacks_lines)
+        let is_number =
+            |press: &KeyPress| press.control && matches!(press.key, VIRTUAL_KEY(0x31..=0x39));
+        match self.view {
+            View::Edit => moves && self.editor.as_ref().is_some_and(Editor::lacks_lines),
+            View::List => {
+                let counts = matches!(event, Event::Key(press) if is_number(press));
+                counts && self.numbered.is_empty()
+            }
+            _ => false,
+        }
     }
 
     pub fn handle(&mut self, event: Event) {
@@ -1154,8 +1175,10 @@ impl App {
                     self.settings.paused = settings.paused;
                     self.stored.paused = settings.paused;
                 }
-                let result = self.load();
-                self.report(result);
+                self.change_unasked(|app| {
+                    let result = app.load();
+                    app.report(result);
+                });
             }
             Event::OpenSettings => {
                 // What is being changed or asked comes first.
@@ -1164,10 +1187,10 @@ impl App {
                     self.perform(Action::OpenSettings);
                 }
             }
-            Event::Loaded => {
-                self.take_loaded();
-                self.take_found();
-            }
+            Event::Loaded => self.change_unasked(|app| {
+                app.take_loaded();
+                app.take_found();
+            }),
             Event::ThemeChanged => self.apply_appearance(),
             Event::CaretBlink => {
                 self.dirty = was_dirty;
@@ -1662,9 +1685,8 @@ impl App {
                 }
             }
             VIRTUAL_KEY(0x31..=0x39) if control => {
-                let index = self.first_numbered() + (key.0 - 0x31) as usize;
-                if let Some(index) = self.shown.get(index) {
-                    self.perform(Action::Paste(self.entries[*index].id));
+                if let Some(id) = self.numbered.get((key.0 - 0x31) as usize) {
+                    self.perform(Action::Paste(*id));
                 }
             }
             _ => return false,
@@ -1688,6 +1710,8 @@ impl App {
             VK_DELETE => Key::Delete,
             VK_A if control => Key::SelectAll,
             VK_V if control => {
+                // Nobody else can read the clipboard while the background process does.
+                system::complete_last_copy();
                 if let Ok(Content {
                     text: Some(text), ..
                 }) = clipboard::read()
@@ -2648,31 +2672,99 @@ pub mod tests {
         unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
 
+    /// The window of a background process that does what is [`LEFT`].
+    fn daemon() -> HWND {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(daemon_proc),
+            lpszClassName: system::DAEMON_CLASS,
+            ..Default::default()
+        };
+        let (name, style, more) = (class.lpszClassName, WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
+        let window = unsafe {
+            RegisterClassW(&class);
+            CreateWindowExW(more, name, None, style, 0, 0, 0, 0, None, None, None, None)
+        };
+        window.unwrap()
+    }
+
+    #[test]
+    fn what_is_on_the_clipboard_is_inserted_after_the_background_process_has_read_it() {
+        with_private_clipboard(|window| unsafe {
+            let daemon = daemon();
+            let mut app = app("app-insert", window, None);
+            // Until then, nobody else can read it.
+            let finish = || {
+                let content = Content {
+                    text: Some("copied".to_owned()),
+                    ..Default::default()
+                };
+                clipboard::write(&content).unwrap();
+            };
+            LEFT.set(vec![Box::new(finish)]);
+            app.handle(Event::Key(KeyPress {
+                key: VK_V,
+                repeated: false,
+                shift: false,
+                control: true,
+                alt: false,
+            }));
+            assert_eq!(app.search.text(), "copied");
+            DestroyWindow(daemon).unwrap();
+        });
+    }
+
+    #[test]
+    fn numbers_stand_for_the_entries_that_showed_them() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-numbers", window, None);
+            let mut canvas = hidden_canvas();
+            let limit = app.settings.limit();
+            let add = |app: &mut App, text: &str, time| {
+                let content = Content {
+                    text: Some(text.to_owned()),
+                    ..Default::default()
+                };
+                let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+                app.store.add(&entry, None, time, limit).unwrap();
+            };
+            let first = |app: &mut App| {
+                let number = || {
+                    Event::Key(KeyPress {
+                        key: VIRTUAL_KEY(0x31),
+                        repeated: false,
+                        shift: false,
+                        control: true,
+                        alt: false,
+                    })
+                };
+                let needs_frame = app.needs_frame_for(&number());
+                app.handle(number());
+                let pasted = clipboard::read().ok().and_then(|content| content.text);
+                (needs_frame, pasted.unwrap_or_default())
+            };
+            app.is_pinned = true;
+            add(&mut app, "seen", 2);
+            app.load().unwrap();
+            app.draw(&mut canvas).unwrap();
+            // Another program copies before the key is pressed.
+            add(&mut app, "new", 3);
+            app.handle(Event::Refresh);
+            assert_eq!(app.entries[app.shown[0]].preview, "new");
+            assert_eq!(first(&mut app), (false, "seen".to_owned()));
+            app.draw(&mut canvas).unwrap();
+            assert_eq!(first(&mut app), (false, "new".to_owned()));
+            // What the user has changed has to be drawn first.
+            app.handle(Event::Committed("seen".to_owned()));
+            assert_eq!(first(&mut app), (true, "new".to_owned()));
+            app.draw(&mut canvas).unwrap();
+            assert_eq!(first(&mut app), (false, "seen".to_owned()));
+        });
+    }
+
     #[test]
     fn what_was_just_copied_is_pasted_with_its_formatting() {
         with_private_clipboard(|window| unsafe {
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(daemon_proc),
-                lpszClassName: system::DAEMON_CLASS,
-                ..Default::default()
-            };
-            RegisterClassW(&class);
-            let (style, more) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
-            let daemon = CreateWindowExW(
-                more,
-                system::DAEMON_CLASS,
-                None,
-                style,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                None,
-                None,
-            );
-            let daemon = daemon.unwrap();
+            let daemon = daemon();
             for is_pinned in [false, true] {
                 let mut app = app("app-formats", window, None);
                 app.is_pinned = is_pinned;
@@ -3050,6 +3142,7 @@ pub mod tests {
                     assert!(!app.found.contains_key(&long));
                 } else {
                     let second = app.entries[app.shown[1]].preview.clone();
+                    app.draw(&mut hidden_canvas()).unwrap();
                     press(&mut app, VIRTUAL_KEY(0x32), true);
                     assert_eq!(clipboard::read().unwrap().text, Some(second));
                 }

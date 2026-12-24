@@ -407,7 +407,7 @@ impl App {
     }
 
     /// Index of the entry that Ctrl+1 pastes: the first one that is completely visible.
-    pub fn first_numbered(&self) -> usize {
+    fn first_numbered(&self) -> usize {
         self.rows
             .iter()
             .position(|row| row.top >= self.scroll - 4.0)
@@ -631,7 +631,10 @@ impl App {
     fn draw_visible_entries(&mut self, canvas: &mut Canvas, scroll: f32) {
         // Without the focus, the panel does not hear when the key is released.
         let has_numbers = is_down(VK_CONTROL) && self.has_focus();
-        let numbers = has_numbers.then(|| self.first_numbered());
+        let first_numbered = self.first_numbered();
+        let numbers = has_numbers.then_some(first_numbered);
+        let numbered = self.shown.iter().skip(first_numbered).take(9);
+        self.numbered = numbered.map(|index| self.entries[*index].id).collect();
         let settled = self
             .motion
             .approach(("entrance", self.entrance), 0.0, 1.0, SMOOTH);

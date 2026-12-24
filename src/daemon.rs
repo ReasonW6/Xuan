@@ -83,7 +83,16 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
         )?;
         drop(starting);
         // Lets Xuan without administrator rights talk to Xuan with them.
-        for message in [SHOW_PANEL, RELOAD, QUIT, RESTART, HINT, SUSPEND] {
+        let messages = [
+            SHOW_PANEL,
+            RELOAD,
+            QUIT,
+            RESTART,
+            HINT,
+            SUSPEND,
+            READ_FORMATS,
+        ];
+        for message in messages {
             let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
         }
         let first_run = !settings.welcomed;
@@ -115,7 +124,6 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
     let Some(daemon) = DAEMON.take() else {
         return Ok(());
     };
-    daemon.recorder.stop();
     if daemon.restart && !(daemon.settings.run_as_admin && run_admin_task()) {
         // Through Explorer, so administrator rights are not passed on.
         open(&daemon.arguments.install.join("xuan.exe").to_string_lossy());
@@ -175,6 +183,10 @@ extern "system" fn window_proc(
             close_panel();
             unsafe {
                 let _ = RemoveClipboardFormatListener(window);
+            }
+            // As long as there is a window, whoever replaces the files of Xuan waits.
+            with(|daemon| daemon.recorder.stop());
+            unsafe {
                 PostQuitMessage(0);
             }
         }
@@ -254,8 +266,6 @@ impl Daemon {
         let Ok(program) = std::env::current_exe() else {
             return;
         };
-        // What is pasted from the panel takes the place of what is on the clipboard.
-        self.recorder.send(Job::TurnedAway);
         let child = Command::new(program)
             .arg("--panel")
             .arg(format!("--install={}", self.arguments.install.display()))

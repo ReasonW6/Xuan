@@ -182,7 +182,7 @@ fn record(name: &'static str, times: usize, copy: impl Fn(usize) + Send + 'stati
         for turn in 0..times {
             copy(turn);
             let meter = Meter::start();
-            let recorder = Recorder::start(home.clone(), Settings::default(), window);
+            let mut recorder = Recorder::start(home.clone(), Settings::default(), window);
             recorder.send(Job::Copied(Source::find(|| None)));
             recorder.stop();
             meter.report(&format!("{name} {}", turn + 1));
@@ -244,7 +244,7 @@ fn bench_small() {
     with_private_clipboard(|window| {
         initialize_com();
         let home = Home::new(&test_dir("bench-many"));
-        let recorder = Recorder::start(home, Settings::default(), window);
+        let mut recorder = Recorder::start(home, Settings::default(), window);
         let meter = Meter::start();
         for index in 0..100 {
             put(&[(TEXT, &wide(&format!("copy {index}")))]);
@@ -328,7 +328,7 @@ fn bench_slow_source() {
         initialize_com();
         SetWindowLongPtrW(window, GWLP_WNDPROC, source_proc as *const () as isize);
         let home = Home::new(&test_dir("bench-slow-source"));
-        let recorder = Recorder::start(home, Settings::default(), window);
+        let mut recorder = Recorder::start(home, Settings::default(), window);
         let rtf = RegisterClipboardFormatW(w!("Rich Text Format"));
         OpenClipboard(Some(window)).unwrap();
         EmptyClipboard().unwrap();
@@ -370,7 +370,7 @@ fn bench_eager_source() {
         initialize_com();
         SetWindowLongPtrW(window, GWLP_WNDPROC, source_proc as *const () as isize);
         let home = Home::new(&test_dir("bench-eager-source"));
-        let recorder = Recorder::start(home, Settings::default(), window);
+        let mut recorder = Recorder::start(home, Settings::default(), window);
         let (mut longest, mut failed) = (Duration::ZERO, 0);
         for _ in 0..5 {
             let start = Instant::now();
