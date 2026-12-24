@@ -1,7 +1,7 @@
 //! Small helpers shared by both processes.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -12,7 +12,9 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
 };
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -101,6 +103,19 @@ pub fn accepts_input_from_us(window: HWND) -> bool {
             Ok(process) => !token_is_elevated(Handle(process).0).unwrap_or(true),
             Err(_) => false,
         }
+    }
+}
+
+/// For how long the user has not touched mouse and keyboard.
+pub fn time_since_input() -> Duration {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetLastInputInfo(&mut last);
+        // Both start again at zero after 49 days.
+        Duration::from_millis(GetTickCount().wrapping_sub(last.dwTime).into())
     }
 }
 
@@ -301,9 +316,11 @@ pub fn with_private_clipboard<T: Send + 'static>(
         CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
     };
     use windows::core::w;
-    // The window station belongs to the process, so these tests run one at a time.
+    // Windows names the window station after the session, so these tests run one at a time, also
+    // those of other processes.
     static STATION: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     let mut created = STATION.lock().unwrap_or_else(|error| error.into_inner());
+    let _lock = Lock::acquire("Local\\XuanTestClipboard").unwrap();
     unsafe {
         if !*created {
             const ALL_ACCESS: u32 = 0x37f;

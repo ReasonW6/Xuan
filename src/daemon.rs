@@ -249,6 +249,8 @@ impl Daemon {
         let Ok(program) = std::env::current_exe() else {
             return;
         };
+        // What is pasted from the panel takes the place of what is on the clipboard.
+        self.recorder.send(Job::TurnedAway);
         let child = Command::new(program)
             .arg("--panel")
             .arg(format!("--install={}", self.arguments.install.display()))

@@ -94,6 +94,8 @@ pub struct NewEntry {
     pub width: u32,
     pub height: u32,
     pub payloads: Vec<(Format, Vec<u8>)>,
+    /// Formats that follow with [`Store::attach`]. Until then those of an earlier copy stay.
+    pub later: Vec<Format>,
 }
 
 #[derive(Clone, Debug)]
@@ -223,10 +225,46 @@ impl Store {
             ],
             |row| row.get(0),
         )?;
-        write_payloads(&transaction, id, &sealed.payloads)?;
+        write_payloads(&transaction, id, &sealed.payloads, &entry.later)?;
+        if !entry.later.is_empty() {
+            count_formats(&transaction, id)?;
+        }
         transaction.commit()?;
         self.enforce(limit)?;
         Ok(Some(id))
+    }
+
+    /// Tells whether an entry still has the content it has now.
+    pub fn fingerprint(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        let sql = "SELECT hash FROM entry WHERE id = ?1";
+        let hash = self.database.query_row(sql, [id], |row| row.get(0));
+        Ok(hash.optional()?)
+    }
+
+    /// Adds a format that was read later than the rest of a copy. Nothing happens if the entry has
+    /// other content now, or if there is no room for that much.
+    pub fn attach(
+        &mut self,
+        (id, fingerprint): (i64, &[u8]),
+        (format, data): (Format, &[u8]),
+        limit: Limit,
+    ) -> Result<()> {
+        let data = self.key.encrypt(data)?;
+        let transaction = self.database.transaction()?;
+        let size: Option<i64> = transaction
+            .query_row(
+                "SELECT size FROM entry WHERE id = ?1 AND hash = ?2",
+                params![id, fingerprint],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if size.is_none_or(|size| size + data.len() as i64 > limit.bytes) {
+            return Ok(());
+        }
+        write_payload(&transaction, id, format, &data)?;
+        count_formats(&transaction, id)?;
+        transaction.commit()?;
+        self.enforce_but_keep(Some(id), limit)
     }
 
     /// Gives an entry new content. It keeps its place, source, star, pin and groups. If another
@@ -359,10 +397,7 @@ impl Store {
             ],
         )?;
         if changed > 0 {
-            transaction.execute(
-                "INSERT OR REPLACE INTO payload (entry, format, data) VALUES (?1, ?2, ?3)",
-                params![id, Format::Thumbnail as i64, data],
-            )?;
+            write_payload(&transaction, id, Format::Thumbnail, &data)?;
         }
         Ok(transaction.commit()?)
     }
@@ -728,23 +763,47 @@ fn update(transaction: &Transaction, id: i64, entry: &NewEntry, sealed: &Sealed)
         ],
     )?;
     if changed > 0 {
-        write_payloads(transaction, id, &sealed.payloads)?;
+        write_payloads(transaction, id, &sealed.payloads, &[])?;
     }
     Ok(changed > 0)
 }
 
+/// Replaces what an entry consists of, but for the formats that are `kept`.
 fn write_payloads(
     transaction: &Transaction,
     entry: i64,
     payloads: &[(Format, Vec<u8>)],
+    kept: &[Format],
 ) -> Result<()> {
-    transaction.execute("DELETE FROM payload WHERE entry = ?1", [entry])?;
+    // Only formatting can be read later, so there are two at most.
+    let kept = |index| kept.get(index).map_or(-1, |format: &Format| *format as i64);
+    transaction.execute(
+        "DELETE FROM payload WHERE entry = ?1 AND format NOT IN (?2, ?3)",
+        [entry, kept(0), kept(1)],
+    )?;
     for (format, data) in payloads {
-        transaction.execute(
-            "INSERT INTO payload (entry, format, data) VALUES (?1, ?2, ?3)",
-            params![entry, *format as i64, data],
-        )?;
+        write_payload(transaction, entry, *format, data)?;
     }
+    Ok(())
+}
+
+fn write_payload(transaction: &Transaction, entry: i64, format: Format, data: &[u8]) -> Result<()> {
+    transaction.execute(
+        "INSERT OR REPLACE INTO payload (entry, format, data) VALUES (?1, ?2, ?3)",
+        params![entry, format as i64, data],
+    )?;
+    Ok(())
+}
+
+/// Notes how much space an entry takes and whether it has formatting, from what is there.
+fn count_formats(transaction: &Transaction, entry: i64) -> Result<()> {
+    transaction.execute(
+        "UPDATE entry SET (size, rich) =
+             (SELECT coalesce(sum(length(data)), 0), coalesce(max(format IN (?2, ?3)), 0)
+              FROM payload WHERE entry = ?1)
+         WHERE id = ?1",
+        params![entry, Format::Html as i64, Format::Rtf as i64],
+    )?;
     Ok(())
 }
 
@@ -790,6 +849,7 @@ mod tests {
             width: 0,
             height: 0,
             payloads: vec![(Format::Text, content.as_bytes().to_vec())],
+            later: Vec::new(),
         }
     }
 
@@ -907,6 +967,30 @@ mod tests {
         let left: Vec<_> = store.entries().unwrap().iter().map(|e| e.id).collect();
         assert!(left.contains(&old) && left.len() == 1, "{left:?}");
         assert!(store.usage().unwrap().bytes <= limit.bytes);
+    }
+
+    #[test]
+    fn formats_that_come_later_are_not_added_to_other_content() {
+        let mut store = Store::open(&test_dir("store-attach")).unwrap();
+        let id = store.add(&text("a"), None, 1, LIMIT).unwrap().unwrap();
+        let known = store.fingerprint(id).unwrap().unwrap();
+        let html = |store: &Store| store.payload(id, Format::Html).unwrap();
+        let limit = Limit {
+            count: 1,
+            bytes: 100,
+        };
+        let large = (Format::Html, [1; 90].as_slice());
+        store.attach((id, &known), large, limit).unwrap();
+        assert!(html(&store).is_none(), "no room for that much");
+        store.replace(id, &text("b"), LIMIT).unwrap();
+        store.attach((id, &known), large, LIMIT).unwrap();
+        assert!(html(&store).is_none());
+        let known = store.fingerprint(id).unwrap().unwrap();
+        store.attach((id, &known), large, LIMIT).unwrap();
+        assert!(html(&store).is_some() && store.entries().unwrap()[0].rich);
+        store.delete(&[id]).unwrap();
+        assert!(store.fingerprint(id).unwrap().is_none());
+        store.attach((id, &known), large, LIMIT).unwrap();
     }
 
     fn file(path: &str) -> NewEntry {

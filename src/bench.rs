@@ -339,16 +339,13 @@ fn bench_slow_source() {
         recorder.send(Job::Copied(None));
         // The longest time in which the program did not get to its messages.
         let (start, mut last, mut longest) = (Instant::now(), Instant::now(), Duration::ZERO);
-        while start.elapsed() < Duration::from_millis(1800) || longest > SLOW * 9 / 10 {
+        while start.elapsed() < Duration::from_millis(1800) {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&message);
             }
             longest = longest.max(last.elapsed());
             last = Instant::now();
-            if start.elapsed() > Duration::from_millis(3600) {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(1));
         }
         println!("BENCH source is stuck for at most {longest:?}");

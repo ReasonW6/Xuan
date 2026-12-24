@@ -6,9 +6,11 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{
+    ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_SHARE_DELETE, FILE_SHARE_READ, GetDriveTypeW,
@@ -18,7 +20,8 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL,
 };
 use windows::core::{HSTRING, w};
 
@@ -33,6 +36,12 @@ const MAX_PIXELS: u64 = 64 << 20;
 const LISTED_FILES: usize = 20;
 /// Less than this is not worth keeping other programs from the clipboard for another moment.
 const MUCH: usize = 1 << 20;
+/// The formatting of a text with more units than this, or of one that took the program longer to
+/// make, is read later. Programs make it when it is read, and can do nothing else meanwhile.
+const LONG: usize = 200_000;
+const SLOW: Duration = Duration::from_millis(100);
+/// How long a program gets to finish what it does while it copies.
+const FINISHING: Duration = Duration::from_millis(500);
 
 /// Bytes this process has read from the clipboard since it last opened it. Windows keeps a copy of
 /// them in the memory of this process until it opens the clipboard again.
@@ -152,7 +161,7 @@ impl Drop for Owner {
 /// These go in this order after the clipboard was closed.
 struct OpenedClipboard {
     #[cfg(test)]
-    since: std::time::Instant,
+    since: Instant,
     _owner: Option<Owner>,
     _turn: MutexGuard<'static, ()>,
 }
@@ -180,7 +189,7 @@ impl OpenedClipboard {
                 HELD.store(0, Ordering::Relaxed);
                 return Ok(Self {
                     #[cfg(test)]
-                    since: std::time::Instant::now(),
+                    since: Instant::now(),
                     _owner: owner,
                     _turn: turn,
                 });
@@ -190,7 +199,8 @@ impl OpenedClipboard {
         Err(result.unwrap_err().into())
     }
 
-    fn data(&self, format: u32) -> Option<Vec<u8>> {
+    /// `T` is a number.
+    fn data<T: Copy>(&self, format: u32) -> Option<Vec<T>> {
         unsafe {
             IsClipboardFormatAvailable(format).ok()?;
             let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
@@ -198,9 +208,12 @@ impl OpenedClipboard {
             if start.is_null() {
                 return None;
             }
-            let data = std::slice::from_raw_parts(start.cast::<u8>(), GlobalSize(memory)).to_vec();
+            let bytes = GlobalSize(memory);
+            let mut data: Vec<T> = Vec::with_capacity(bytes / size_of::<T>());
+            std::ptr::copy_nonoverlapping(start.cast(), data.as_mut_ptr(), data.capacity());
+            data.set_len(bytes / size_of::<T>());
             let _ = GlobalUnlock(memory);
-            HELD.fetch_add(data.len(), Ordering::Relaxed);
+            HELD.fetch_add(bytes, Ordering::Relaxed);
             Some(data)
         }
     }
@@ -257,22 +270,113 @@ pub fn is_ours() -> bool {
 }
 
 pub fn read() -> Result<Content> {
-    Ok(contents(&OpenedClipboard::to_read()?))
+    let (raw, _) = raw_contents(&OpenedClipboard::to_read()?, false);
+    Ok(raw.into())
 }
 
-/// What another program has copied, with the state of the clipboard. `None` for what Xuan wrote,
-/// perhaps while this waited for the clipboard.
-pub fn read_copy() -> Result<Option<(Content, u32)>> {
-    let clipboard = OpenedClipboard::to_read()?;
-    if is_ours() {
-        return Ok(None);
+/// What another program has copied.
+pub struct Copied {
+    pub content: Content,
+    /// The state of the clipboard.
+    pub state: u32,
+    /// Formats that [`read_later`] has to read.
+    pub later: Vec<Format>,
+}
+
+/// What another program has copied. `None` for what Xuan wrote, perhaps while this waited for the
+/// clipboard.
+pub fn read_copy() -> Result<Option<Copied>> {
+    let (raw, state, later) = {
+        let clipboard = OpenedClipboard::to_read()?;
+        if is_ours() {
+            return Ok(None);
+        }
+        let (raw, later) = raw_contents(&clipboard, true);
+        // Some programs provide a format only when it is read, which can change the state.
+        (raw, state(), later)
+    };
+    // Together with what follows, the copy that Windows keeps would be too much.
+    release_memory();
+    Ok(Some(Copied {
+        content: raw.into(),
+        state,
+        later,
+    }))
+}
+
+/// A format that [`read_copy`] has left out, with the state of the clipboard after that. `None` if
+/// it is not in the state `expected` any more.
+pub fn read_later(format: Format, expected: u32) -> Result<Option<(Vec<u8>, u32)>> {
+    let read = {
+        let clipboard = OpenedClipboard::to_read()?;
+        if state() != expected {
+            return Ok(None);
+        }
+        let id = match format {
+            Format::Html => formats().html,
+            _ => formats().rtf,
+        };
+        (clipboard.data(id).unwrap_or_default(), state())
+    };
+    release_memory();
+    Ok(Some((until_zero(read.0), read.1)))
+}
+
+/// Waits until the program that owns the clipboard handles messages again. Some put their data
+/// there in several steps without doing that, and fail if the clipboard is open in between. They
+/// would be asked for the data meanwhile, too, and everybody would wait for everybody.
+pub fn wait_for_owner() {
+    unsafe {
+        if let Ok(owner) = GetClipboardOwner() {
+            let (time, flags) = (FINISHING.as_millis() as u32, SMTO_ABORTIFHUNG);
+            SendMessageTimeoutW(owner, WM_NULL, WPARAM(0), LPARAM(0), flags, time, None);
+        }
     }
-    let content = contents(&clipboard);
-    // Some programs provide a format only when it is read, which changes the state.
-    Ok(Some((content, state())))
 }
 
-fn contents(clipboard: &OpenedClipboard) -> Content {
+/// What was read from the clipboard. The rest of the work can wait until it is closed.
+struct Raw {
+    text: Option<Vec<u16>>,
+    /// Everything else.
+    others: Content,
+}
+
+impl From<Raw> for Content {
+    fn from(raw: Raw) -> Self {
+        Self {
+            text: raw.text.map(|units| text_of(&units)),
+            html: raw.others.html.map(until_zero),
+            rtf: raw.others.rtf.map(until_zero),
+            ..raw.others
+        }
+    }
+}
+
+fn is_blank(units: &[u16]) -> bool {
+    let units = units.iter().copied().take_while(|unit| *unit != 0);
+    let mut characters = char::decode_utf16(units);
+    characters.all(|character| character.is_ok_and(char::is_whitespace))
+}
+
+/// The text before the first zero.
+fn text_of(units: &[u16]) -> String {
+    let end = units.iter().position(|unit| *unit == 0);
+    let units = &units[..end.unwrap_or(units.len())];
+    // Without its length, the text would be moved several times while it grows.
+    let length = units.iter().map(|unit| match unit {
+        ..0x80 => 1,
+        ..0x800 | 0xd800..0xe000 => 2,
+        _ => 3,
+    });
+    let mut text = String::with_capacity(length.sum());
+    let characters = char::decode_utf16(units.iter().copied());
+    text.extend(characters.map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    text
+}
+
+/// Everything on the clipboard. If it `may_wait`, formatting that takes long is left out, and
+/// returned is what that was.
+fn raw_contents(clipboard: &OpenedClipboard, may_wait: bool) -> (Raw, Vec<Format>) {
     let formats = formats();
     let mut content = Content::default();
     unsafe {
@@ -288,39 +392,40 @@ fn contents(clipboard: &OpenedClipboard) -> Content {
                     .push(String::from_utf16_lossy(&path[..length]).into());
             }
             const DROPEFFECT_MOVE: u8 = 2;
-            content.cut = clipboard.data(formats.drop_effect).is_some_and(|effect| {
+            let effect = clipboard.data::<u8>(formats.drop_effect);
+            content.cut = effect.is_some_and(|effect| {
                 effect
                     .first()
                     .is_some_and(|bits| bits & DROPEFFECT_MOVE != 0)
             });
         }
     }
+    let mut later = Vec::new();
     if !content.files.is_empty() {
         // Some programs provide the picture together with its file.
         if content.picture_file().is_some() {
             (content.png, content.dib) = picture(clipboard);
         }
-        return content;
+        let others = content;
+        return (Raw { text: None, others }, later);
     }
-    content.text = clipboard.data(CF_UNICODETEXT.0 as u32).map(|data| {
-        let units: Vec<u16> = data
-            .chunks_exact(2)
-            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-            .take_while(|unit| *unit != 0)
-            .collect();
-        String::from_utf16_lossy(&units)
-    });
-    if content
-        .text
-        .as_ref()
-        .is_some_and(|text| !text.trim().is_empty())
-    {
-        content.html = clipboard.data(formats.html).map(until_zero);
-        content.rtf = clipboard.data(formats.rtf).map(until_zero);
-        return content;
+    let start = Instant::now();
+    let text = clipboard.data::<u16>(CF_UNICODETEXT.0 as u32);
+    if text.as_ref().is_some_and(|text| !is_blank(text)) {
+        let is_long = text.as_ref().is_some_and(|text| text.len() > LONG);
+        if may_wait && (is_long || start.elapsed() > SLOW) {
+            let is_there = |id| unsafe { IsClipboardFormatAvailable(id) }.is_ok();
+            later.extend(is_there(formats.html).then_some(Format::Html));
+            later.extend(is_there(formats.rtf).then_some(Format::Rtf));
+        } else {
+            content.html = clipboard.data(formats.html);
+            content.rtf = clipboard.data(formats.rtf);
+        }
+    } else {
+        (content.png, content.dib) = picture(clipboard);
     }
-    (content.png, content.dib) = picture(clipboard);
-    content
+    let others = content;
+    (Raw { text, others }, later)
 }
 
 /// A picture as PNG or, if there is none, as a bitmap.
@@ -385,9 +490,10 @@ pub fn exchange(
         std::thread::sleep(Duration::from_millis(20));
         clipboard = OpenedClipboard::to_write()?;
     }
-    let before = (known != Some(state())).then(|| contents(&clipboard));
+    let before = (known != Some(state())).then(|| raw_contents(&clipboard, false).0);
     fill(&clipboard, content, dib)?;
-    Ok(before)
+    drop(clipboard);
+    Ok(before.map(Content::from))
 }
 
 /// The bitmap that belongs to a picture. Decoding takes a while, so this comes before the
@@ -508,6 +614,7 @@ impl Content {
                 width: 0,
                 height: 0,
                 payloads: vec![(Format::Files, list.into_bytes())],
+                later: Vec::new(),
             }));
         }
         if let Some(text) = self.text.filter(|text| !text.trim().is_empty()) {
@@ -527,6 +634,7 @@ impl Content {
                 width: 0,
                 height: 0,
                 payloads,
+                later: Vec::new(),
             }));
         }
         picture_entry(self.png, self.dib)
@@ -660,6 +768,7 @@ fn entry_of_pixels(pixels: Pixels, file: (Format, Vec<u8>)) -> Result<NewEntry> 
         width,
         height,
         payloads: vec![file, (Format::Thumbnail, thumbnail)],
+        later: Vec::new(),
     })
 }
 
@@ -1100,7 +1209,7 @@ pub mod tests {
             write(&content).unwrap();
             let (start, before) = {
                 let clipboard = OpenedClipboard::to_read().unwrap();
-                clipboard.data(CF_UNICODETEXT.0 as u32).unwrap();
+                clipboard.data::<u8>(CF_UNICODETEXT.0 as u32).unwrap();
                 let start = unsafe {
                     let memory = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).unwrap().0);
                     let start = GlobalLock(memory) as usize;
@@ -1121,6 +1230,18 @@ pub mod tests {
             assert_eq!(state(), before);
             assert_eq!(read().unwrap(), content);
         });
+    }
+
+    #[test]
+    fn text_ends_at_its_first_zero_and_survives_broken_characters() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        for text in ["", "plain", "中文 ñ 🎉\r\n", " \t"] {
+            assert_eq!(text_of(&units(text)), text);
+            let more = [units(text), vec![0, 65]].concat();
+            assert_eq!(text_of(&more), text);
+            assert_eq!(is_blank(&more), text.trim().is_empty(), "{text}");
+        }
+        assert_eq!(text_of(&[0x61, 0xd83c, 0x62]), "a\u{fffd}b");
     }
 
     #[test]
