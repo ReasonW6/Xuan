@@ -2361,6 +2361,7 @@ pub mod tests {
     use crate::ui::options::Page;
     use crate::ui::{create_window, html};
     use crate::win::{test_dir, with_private_clipboard};
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_VISIBLE};
 
     /// A panel that shows a history with one picture. Its window never has the focus.
     fn app(name: &str, window: HWND, trace: Option<String>) -> App {
@@ -2582,6 +2583,30 @@ pub mod tests {
             app.perform(Action::PinPanel);
             app.handle(Event::Deactivated);
             assert!(app.closing);
+        });
+    }
+
+    #[test]
+    fn a_panel_that_cannot_paste_comes_back() {
+        with_private_clipboard(|_| {
+            let area = RECT {
+                right: 380,
+                bottom: 560,
+                ..Default::default()
+            };
+            let window = create_window(area).unwrap();
+            // Nothing on this desktop is visible for the system.
+            let is_visible = || {
+                let style = unsafe { GetWindowLongW(window, GWL_STYLE) };
+                style as u32 & WS_VISIBLE.0 != 0
+            };
+            let mut app = app("app-paste-gone", window, None);
+            let id = app.entries[0].id;
+            app.hide();
+            assert!(!is_visible());
+            app.store.delete(&[id]).unwrap();
+            app.perform(Action::Paste(id));
+            assert!(is_visible() && app.toast.is_some() && !app.is_finished());
         });
     }
 
