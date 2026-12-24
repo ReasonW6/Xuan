@@ -121,10 +121,11 @@ pub fn reload_daemon() -> Option<usize> {
 /// Asks the background process and an open panel to end and waits until they have. Their files
 /// can be replaced or deleted then.
 pub fn stop() {
-    let panel = panel_window().and_then(|panel| unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, process_id(panel));
+    let process = |window: Option<HWND>| unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, process_id(window?));
         process.ok().map(Handle)
-    });
+    };
+    let (daemon, panel) = (process(daemon_window()), process(panel_window()));
     if daemon_window().is_none() {
         close_panel();
     }
@@ -137,9 +138,14 @@ pub fn stop() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if let Some(panel) = panel.filter(|_| panel_window().is_none()) {
-        // Its window is gone a little earlier than its hold on the files.
-        unsafe { WaitForSingleObject(panel.0, 2000) };
+    // Their windows are gone earlier than their hold on the files. The background process may still
+    // have to write a large copy to the history.
+    let daemon = daemon.filter(|_| daemon_window().is_none());
+    let panel = panel.filter(|_| panel_window().is_none());
+    for (process, time) in [(daemon, 10_000), (panel, 2000)] {
+        if let Some(process) = process {
+            unsafe { WaitForSingleObject(process.0, time) };
+        }
     }
 }
 

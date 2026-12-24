@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ const RESTORE_DELAY: Duration = Duration::from_millis(700);
 pub const STORE_LOCK: &str = "Local\\XuanStore";
 /// How long the user has to rest after a copy before a program is asked for what takes it long.
 const REST: Duration = Duration::from_secs(2);
-/// How long a program gets for the formats of its last copy when Xuan ends.
+/// How long a program gets to hand over its last copy when Xuan ends.
 const ENDING: Duration = Duration::from_secs(2);
 
 /// Who has changed the clipboard.
@@ -87,11 +87,12 @@ enum Task {
 
 pub struct Recorder {
     jobs: Sender<Job>,
-    tasks: Sender<Task>,
     /// The number of the last copy as long as the history does not have all of its formats, or zero.
     incomplete: Arc<AtomicU64>,
-    /// Until they were stopped: the listener and the worker.
-    threads: Option<[JoinHandle<()>; 2]>,
+    /// Whether the worker writes to the history.
+    records: Arc<AtomicBool>,
+    /// The listener and the worker.
+    threads: [JoinHandle<()>; 2],
 }
 
 impl Recorder {
@@ -102,10 +103,11 @@ impl Recorder {
         let taken = Arc::new(AtomicU32::new(0));
         let incomplete = Arc::new(AtomicU64::new(0));
         let listener = Listener::new(settings.clone(), taken.clone(), incomplete.clone());
-        let found = tasks.clone();
-        let listener = std::thread::spawn(move || listener.run(&queue, &found));
+        let listener = std::thread::spawn(move || listener.run(&queue, &tasks));
         let window = window.0 as isize;
         let is_incomplete = incomplete.clone();
+        let records = Arc::new(AtomicBool::new(false));
+        let is_recording = records.clone();
         let worker = std::thread::spawn(move || {
             win::initialize_com();
             let window = HWND(window as *mut _);
@@ -119,14 +121,15 @@ impl Recorder {
                 program: None,
                 taken,
                 incomplete: is_incomplete,
+                records: is_recording,
             }
             .run(&work);
         });
         Self {
             jobs,
-            tasks,
             incomplete,
-            threads: Some([listener, worker]),
+            records,
+            threads: [listener, worker],
         }
     }
 
@@ -144,23 +147,29 @@ impl Recorder {
         is_incomplete
     }
 
-    /// Ends the threads after they have done what is left.
-    pub fn stop(&mut self) {
-        let Some([listener, worker]) = self.threads.take() else {
-            return;
-        };
+    /// Lets the threads do what is left and end.
+    pub fn stop(self) {
         self.send(Job::Stop);
-        let start = Instant::now();
-        while !listener.is_finished() {
-            let waits_for_formats = self.incomplete.load(Ordering::Acquire) != 0;
-            if waits_for_formats && start.elapsed() > ENDING {
-                // A program can take long to make them. The listener ends with the process.
-                let _ = self.tasks.send(Task::Stop);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        await_end(&self.threads, &self.records, ENDING);
+    }
+}
+
+/// Waits for the threads, but no longer than `limit` for a program that does not hand over what it
+/// has copied. They end with the process then. What they have read already gets into the history,
+/// however long that takes.
+fn await_end(threads: &[JoinHandle<()>], records: &AtomicBool, limit: Duration) {
+    /// Longer than from one task to the next.
+    const PAUSE: Duration = Duration::from_millis(100);
+    let start = Instant::now();
+    let mut recorded = start;
+    while !threads.iter().all(JoinHandle::is_finished) {
+        if records.load(Ordering::Acquire) {
+            recorded = Instant::now();
         }
-        let _ = worker.join();
+        if start.elapsed() > limit && recorded.elapsed() > PAUSE {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -397,6 +406,7 @@ struct Worker {
     taken: Arc<AtomicU32>,
     /// The same as in the [`Recorder`].
     incomplete: Arc<AtomicU64>,
+    records: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -420,6 +430,8 @@ impl Worker {
                     Err(_) => return,
                 },
             };
+            let records = matches!(task, Task::Record(_) | Task::Attach(..));
+            self.records.store(records, Ordering::Release);
             // A failed copy or paste must not stop later ones.
             let _ = match task {
                 Task::Record(copy) => self.record(copy),
@@ -438,6 +450,7 @@ impl Worker {
                     return;
                 }
             };
+            self.records.store(false, Ordering::Release);
             if self.pending.is_none() {
                 release_memory();
             }
@@ -613,6 +626,7 @@ mod tests {
             program: None,
             taken: Arc::default(),
             incomplete: Arc::default(),
+            records: Arc::default(),
         }
     }
 
@@ -689,7 +703,7 @@ mod tests {
         with_private_clipboard(|window| {
             initialize_com();
             let home = Home::new(&test_dir("recorder-threads"));
-            let mut recorder = Recorder::start(home.clone(), Settings::default(), window);
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
             copy("last");
             recorder.send(Job::Copied(nobody()));
             recorder.stop();
@@ -703,7 +717,7 @@ mod tests {
         with_private_clipboard(|window| {
             initialize_com();
             let home = Home::new(&test_dir("recorder-large"));
-            let mut recorder = Recorder::start(home.clone(), Settings::default(), window);
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
             copy(&"large".repeat(1 << 20));
             recorder.send(Job::Copied(nobody()));
             recorder.stop();
@@ -1078,7 +1092,7 @@ mod tests {
         with_private_clipboard(|window| {
             initialize_com();
             let home = Home::new(&test_dir("recorder-ends"));
-            let mut recorder = Recorder::start(home.clone(), Settings::default(), window);
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
             copy_long_from(window, "last");
             recorder.send(Job::Copied(nobody()));
             recorder.stop();
@@ -1092,23 +1106,47 @@ mod tests {
 
     #[test]
     fn a_program_that_does_not_answer_cannot_keep_the_recorder_from_ending() {
-        with_private_clipboard(|window| unsafe {
-            initialize_com();
-            let home = Home::new(&test_dir("recorder-ends-anyway"));
-            let mut recorder = Recorder::start(home.clone(), Settings::default(), window);
-            // This thread would have to make the formatting, but waits for the recorder.
-            OpenClipboard(Some(window)).unwrap();
-            EmptyClipboard().unwrap();
-            give(13, &units(&"last".repeat(100_000)));
-            let _ = SetClipboardData(formatting()[0], None);
-            CloseClipboard().unwrap();
-            recorder.send(Job::Copied(nobody()));
-            let start = Instant::now();
-            recorder.stop();
-            assert!(start.elapsed() < ENDING + Duration::from_secs(2));
-            let store = Store::open(&home.data()).unwrap();
-            assert_eq!(store.entries().unwrap()[0].length, 400_000);
-        });
+        for has_text in [true, false] {
+            with_private_clipboard(move |window| unsafe {
+                initialize_com();
+                let home = Home::new(&test_dir("recorder-ends-anyway"));
+                let recorder = Recorder::start(home.clone(), Settings::default(), window);
+                // This thread would have to make the rest, but waits for the recorder.
+                OpenClipboard(Some(window)).unwrap();
+                EmptyClipboard().unwrap();
+                if has_text {
+                    give(13, &units(&"last".repeat(100_000)));
+                } else {
+                    let _ = SetClipboardData(13, None);
+                }
+                let _ = SetClipboardData(formatting()[0], None);
+                CloseClipboard().unwrap();
+                recorder.send(Job::Copied(nobody()));
+                let start = Instant::now();
+                recorder.stop();
+                assert!(start.elapsed() < ENDING + Duration::from_secs(1));
+                if has_text {
+                    let store = Store::open(&home.data()).unwrap();
+                    assert_eq!(store.entries().unwrap()[0].length, 400_000);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn what_was_read_is_recorded_before_the_end_however_long_that_takes() {
+        let limit = Duration::from_millis(20);
+        for is_recording in [true, false] {
+            let records = Arc::new(AtomicBool::new(is_recording));
+            let recording = records.clone();
+            let worker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                recording.store(false, Ordering::Release);
+            });
+            let threads = [worker];
+            await_end(&threads, &records, limit);
+            assert_eq!(threads[0].is_finished(), is_recording);
+        }
     }
 
     #[test]
@@ -1277,7 +1315,7 @@ mod tests {
         with_private_clipboard(|window| {
             initialize_com();
             let home = Home::new(&test_dir("recorder-await"));
-            let mut recorder = Recorder::start(home.clone(), Settings::default(), window);
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
             assert!(!recorder.completes_last_copy());
             let copy = |text: &str| {
                 copy_long_from(window, text);

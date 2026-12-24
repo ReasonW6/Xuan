@@ -124,6 +124,8 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
     let Some(daemon) = DAEMON.take() else {
         return Ok(());
     };
+    // Without its window, Xuan can already be started again.
+    daemon.recorder.stop();
     if daemon.restart && !(daemon.settings.run_as_admin && run_admin_task()) {
         // Through Explorer, so administrator rights are not passed on.
         open(&daemon.arguments.install.join("xuan.exe").to_string_lossy());
@@ -183,10 +185,6 @@ extern "system" fn window_proc(
             close_panel();
             unsafe {
                 let _ = RemoveClipboardFormatListener(window);
-            }
-            // As long as there is a window, whoever replaces the files of Xuan waits.
-            with(|daemon| daemon.recorder.stop());
-            unsafe {
                 PostQuitMessage(0);
             }
         }
