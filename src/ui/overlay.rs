@@ -105,6 +105,9 @@ impl MenuItem {
 pub struct Menu {
     /// What the menu belongs to, in window coordinates. It never covers that.
     anchor: Rect,
+    /// The button that opened it, from which it grows and into which it goes back. The anchor can
+    /// be larger, to put the menu in line with something else.
+    pub button: Rect,
     /// Which sides of menu and anchor are in line.
     align: Align,
     pub items: Vec<MenuItem>,
@@ -389,7 +392,7 @@ impl App {
 
     pub fn open_menu(
         &mut self,
-        anchor: Rect,
+        (anchor, button): (Rect, Rect),
         align: Align,
         owner: Option<i64>,
         items: Vec<MenuItem>,
@@ -398,6 +401,7 @@ impl App {
         self.menus += 1;
         self.menu = Some(Menu {
             anchor,
+            button,
             align,
             items,
             selected: None,
@@ -489,7 +493,7 @@ impl App {
         }
         let far = open.clamp(0.0, 1.0);
 
-        let from = menu.anchor;
+        let from = menu.button;
         let apart = |start: f32, end: f32, other: f32, other_end: f32| {
             start >= other_end - 0.5 || end <= other + 0.5
         };
@@ -604,8 +608,8 @@ impl App {
         // It grows out of what it belongs to.
         let middle = |start: f32, length: f32| start + length / 2.0;
         let origin = (
-            middle(menu.anchor.x, menu.anchor.width).clamp(area.x, area.right()),
-            middle(menu.anchor.y, menu.anchor.height).clamp(area.y, area.bottom()),
+            middle(menu.button.x, menu.button.width).clamp(area.x, area.right()),
+            middle(menu.button.y, menu.button.height).clamp(area.y, area.bottom()),
         );
         canvas.zoom(0.9 + 0.1 * shown, origin, |canvas| {
             canvas.shadow(area.offset(0.0, 8.0), MENU_ROUND, 24.0, theme.shade * 1.15);

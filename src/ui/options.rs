@@ -51,7 +51,7 @@ const PAGES: [(&str, Page); 4] = [
 ];
 
 /// Keys that work in the panel and what they do.
-const KEYS: [(&[&str], &str); 9] = [
+const KEYS: [(&[&str], &str); 10] = [
     (&["↑", "↓"], "选择"),
     (&["←", "→"], "切换类型和分组"),
     (&["Enter"], "粘贴"),
@@ -60,6 +60,7 @@ const KEYS: [(&[&str], &str); 9] = [
     (&["Tab"], "预览"),
     (&["Ctrl", "E"], "修改"),
     (&["Ctrl", "D"], "收藏"),
+    (&["Ctrl", "P"], "置顶"),
     (&["Delete"], "删除"),
 ];
 
@@ -516,7 +517,7 @@ impl App {
             canvas.fill(filled, 2.0, theme.primary);
         }
         let kept = format!(
-            "收藏和分组里还有 {} 条，共 {}，会一直保留",
+            "收藏、置顶和分组里的 {} 条一直保留，共 {}",
             usage.kept_count,
             format_size(usage.kept_bytes)
         );
@@ -685,7 +686,7 @@ impl App {
                 let (count, kept) = (self.usage.count, self.usage.kept_count);
                 let mut message = format!("{count} 条会永久删除，无法恢复。");
                 if kept > 0 {
-                    message += &format!("\n收藏和分组里的 {kept} 条会保留。");
+                    message += &format!("\n收藏、置顶和分组里的 {kept} 条会保留。");
                 }
                 let kind = DialogKind::ClearHistory;
                 let dialog = Dialog::confirm(kind, "清空历史？", &message, "清空");
@@ -712,7 +713,7 @@ impl App {
                 let browse = Action::Option(Choice::BrowseExcluded);
                 items.push(MenuItem::new("选择其他程序…", browse));
                 let anchor = self.anchor_of(&Action::Option(Choice::AddExcluded));
-                self.open_menu(anchor, Align::End, None, items);
+                self.open_menu((anchor, anchor), Align::End, None, items);
             }
             Choice::Exclude(path) => {
                 self.settings.excluded.push(path);

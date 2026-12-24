@@ -19,6 +19,7 @@ pub enum Icon {
     Preview,
     More,
     Star,
+    Pin,
     Check,
     Image,
     File,
@@ -67,6 +68,9 @@ impl Icon {
             }
             Self::Star => {
                 "M12.00 3.60 L14.56 9.08 L20.56 9.82 L16.14 13.94 L17.29 19.88 L12.00 16.95 L6.71 19.88 L7.86 13.94 L3.44 9.82 L9.44 9.08 Z"
+            }
+            Self::Pin => {
+                "M9.4 3.8 H14.6 V9.6 L17.8 13.2 V15.2 H6.2 V13.2 L9.4 9.6 Z M7.6 3.8 H16.4 M12 15.2 V20.6"
             }
             Self::Check => "M5.2 12.6 L10 17.4 L18.8 7.4",
             // Hills and a sun in a frame.
@@ -118,6 +122,11 @@ impl Icon {
                 "M4 4 H9.333 V9.333 H4 Z M14.667 4 H20 V9.333 H14.667 Z M9.333 9.333 H14.667 V14.667 H9.333 Z M4 14.667 H9.333 V20 H4 Z M14.667 14.667 H20 V20 H14.667 Z"
             }
         }
+    }
+
+    /// How far it leans to the right while it is off, in degrees.
+    pub fn tilt(self) -> f32 {
+        if self == Self::Pin { 45.0 } else { 0.0 }
     }
 
     /// Whether it is a filled shape instead of a line.

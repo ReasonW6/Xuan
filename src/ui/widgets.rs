@@ -16,6 +16,8 @@ pub const MARGIN: f32 = 12.0;
 pub const KNOB: f32 = 8.0;
 /// Space for the arrow of a tab that opens a menu.
 pub const OPENS: f32 = 17.0;
+/// How far the groove of glass tabs reaches around them.
+pub const GROOVE: f32 = 3.0;
 /// Width of the line where text is typed.
 pub const CARET: f32 = 1.0;
 /// Height of the buttons at the bottom of pages and dialogs.
@@ -270,41 +272,92 @@ impl App {
         tip: &'static str,
         action: Action,
     ) {
+        self.draw_header_switch(canvas, area, (icon, 20.0), tip, false, action);
+    }
+
+    /// Keeps the panel open next to other windows.
+    pub fn draw_panel_pin(&mut self, canvas: &mut Canvas, area: Rect) {
+        let on = self.is_pinned;
+        let tip = if on { "取消固定" } else { "固定面板" };
+        let icon = (Icon::Pin, 18.0);
+        self.draw_header_switch(canvas, area, icon, tip, on, Action::PinPanel);
+    }
+
+    /// A button in the header that stays lit while it is `on`.
+    fn draw_header_switch(
+        &mut self,
+        canvas: &mut Canvas,
+        area: Rect,
+        (icon, size): (Icon, f32),
+        tip: &'static str,
+        on: bool,
+        action: Action,
+    ) {
         let theme = self.theme;
         let hover = self.hover(canvas, ("header", icon), area);
+        let filled = self.motion.toggle(("header on", icon), on, SMOOTH);
         self.explain(canvas, area, tip);
-        let color = theme.icon.mix(theme.accent, hover);
+        let lit = hover.max(filled);
+        let color = theme.icon.mix(theme.accent, lit);
+        let draw = |canvas: &mut Canvas| {
+            canvas.switch_icon(icon, size, area, [color, theme.accent], filled);
+        };
         if theme.glass {
             let glass = Glass::Clear(0.6);
             let place = (area, true);
             let pose = self.glass_button(canvas, ("header", icon), place, glass, &action);
-            pose.draw(canvas, |canvas| canvas.icon(icon, 20.0, area, color));
+            pose.draw(canvas, draw);
         } else {
-            canvas.fill(area, theme.round, theme.tinted.fade(hover));
-            canvas.icon(icon, 20.0, area, color);
+            canvas.fill(area, theme.round, theme.tinted.fade(lit));
+            draw(canvas);
         }
         self.on_click(canvas, area, action);
     }
 
     /// The star of an entry, filled for favorites.
     pub fn draw_star(&mut self, canvas: &mut Canvas, area: Rect, id: i64, favorite: bool) {
+        let tip = if favorite {
+            "取消收藏\tCtrl+D"
+        } else {
+            "收藏\tCtrl+D"
+        };
+        let action = Action::ToggleFavorite(id);
+        let look = (Icon::Star, self.theme.star);
+        self.draw_entry_switch(canvas, area, id, look, (favorite, tip), action);
+    }
+
+    /// The pin of an entry, filled for those that stay on top.
+    pub fn draw_pin(&mut self, canvas: &mut Canvas, area: Rect, id: i64, pinned: bool) {
+        let tip = if pinned {
+            "取消置顶\tCtrl+P"
+        } else {
+            "置顶\tCtrl+P"
+        };
+        let look = (Icon::Pin, self.theme.accent);
+        self.draw_entry_switch(canvas, area, id, look, (pinned, tip), Action::TogglePin(id));
+    }
+
+    /// Something about an entry that is on or off, and the tip for that case.
+    fn draw_entry_switch(
+        &mut self,
+        canvas: &mut Canvas,
+        area: Rect,
+        id: i64,
+        (icon, color): (Icon, Color),
+        (on, tip): (bool, &'static str),
+        action: Action,
+    ) {
         let theme = self.theme;
-        let hover = self.hover(canvas, ("star", id), area);
-        let filled = self.motion.toggle(
-            ("filled", id, area.y < self.frame.header().bottom()),
-            favorite,
-            SMOOTH,
-        );
+        let hover = self.hover(canvas, ("switch", icon, id), area);
+        let is_in_header = area.y < self.frame.header().bottom();
+        let filled = self
+            .motion
+            .toggle(("filled", icon, id, is_in_header), on, SMOOTH);
         // The key only works in the list, for the entry that is chosen.
         let has_key =
             self.view == View::List && self.selected_entry().is_some_and(|entry| entry.id == id);
-        let tip = match (favorite, has_key) {
-            (true, true) => "取消收藏\tCtrl+D",
-            (true, false) => "取消收藏",
-            (false, true) => "收藏\tCtrl+D",
-            (false, false) => "收藏",
-        };
-        self.explain(canvas, area, tip);
+        let (name, _) = tip.split_once('\t').unwrap_or((tip, ""));
+        self.explain(canvas, area, if has_key { tip } else { name });
         let is_small = area.width < 30.0;
         let lit = area.inset(if is_small { 1.5 } else { 0.0 });
         let radius = match (theme.glass, is_small) {
@@ -313,12 +366,9 @@ impl App {
             _ => 6.0,
         };
         canvas.fill(lit, radius, theme.tinted.fade(hover));
-        let line = theme.icon.mix(theme.accent, hover).mix(theme.star, filled);
-        canvas.icon(Icon::Star, 16.0, area, line);
-        if filled > 0.0 {
-            canvas.filled_icon(Icon::Star, 16.0, area, theme.star.fade(filled));
-        }
-        self.on_click(canvas, area, Action::ToggleFavorite(id));
+        let line = theme.icon.mix(theme.accent, hover).mix(color, filled);
+        canvas.switch_icon(icon, 16.0, area, [line, color], filled);
+        self.on_click(canvas, area, action);
     }
 
     /// Tabs with a pale blue slip behind the chosen one that glides along.
@@ -371,7 +421,7 @@ impl App {
         }
     }
 
-    /// Tabs in a groove, with a slip that becomes clear glass while it slides or is dragged.
+    /// Tabs in a groove, apart from those that open a menu, which have their own, with a slip that becomes clear glass while it slides or is dragged.
     fn draw_glass_tabs(
         &mut self,
         canvas: &mut Canvas,
@@ -380,9 +430,11 @@ impl App {
         chosen: usize,
     ) {
         let theme = self.theme;
-        let (first, last) = (tabs[0].area, tabs[tabs.len() - 1].area);
-        let groove = rect(first.x, first.y, last.right() - first.x, first.height);
-        canvas.fill(groove.inset(-3.0), theme.round, theme.control);
+        for part in tabs.chunk_by(|tab, next| tab.opens == next.opens) {
+            let (first, last) = (part[0].area, part[part.len() - 1].area);
+            let groove = rect(first.x, first.y, last.right() - first.x, first.height);
+            canvas.fill(groove.inset(-GROOVE), theme.round, theme.control);
+        }
 
         let is_held = |tab: &Tab| self.pressed.as_ref() == Some(&tab.action);
         let held = tabs.iter().position(is_held).filter(|_| self.interactive);

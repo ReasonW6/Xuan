@@ -1340,15 +1340,34 @@ impl Canvas {
     }
 
     pub fn icon(&mut self, icon: Icon, size: f32, area: Rect, color: Color) {
-        self.draw_icon(icon, size, area, color, false);
+        self.draw_icon(icon, size, area, color, (false, 0.0));
     }
 
-    /// The same icon with its inside filled.
-    pub fn filled_icon(&mut self, icon: Icon, size: f32, area: Rect, color: Color) {
-        self.draw_icon(icon, size, area, color, true);
+    /// An icon of something that is `on` from 0 to 1. It is filled then, and stands upright.
+    pub fn switch_icon(
+        &mut self,
+        icon: Icon,
+        size: f32,
+        area: Rect,
+        [line, fill]: [Color; 2],
+        on: f32,
+    ) {
+        let angle = icon.tilt() * (1.0 - on);
+        self.draw_icon(icon, size, area, line, (false, angle));
+        if on > 0.0 {
+            self.draw_icon(icon, size, area, fill.fade(on), (true, angle));
+        }
     }
 
-    fn draw_icon(&mut self, icon: Icon, size: f32, area: Rect, color: Color, filled: bool) {
+    /// `angle` is how far it is turned clockwise around its middle, in degrees.
+    fn draw_icon(
+        &mut self,
+        icon: Icon,
+        size: f32,
+        area: Rect,
+        color: Color,
+        (filled, angle): (bool, f32),
+    ) {
         if !self.icons.contains_key(&icon) {
             let geometry = unsafe {
                 self.context
@@ -1368,13 +1387,16 @@ impl Canvas {
                 snap(area.x + (area.width - size) / 2.0),
                 snap(area.y + (area.height - size) / 2.0),
             );
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let (across, down) = (before.m11 * factor, before.m22 * factor);
+            let middle = icons::GRID / 2.0;
             let transform = Matrix3x2 {
-                m11: before.m11 * factor,
-                m12: 0.0,
-                m21: 0.0,
-                m22: before.m22 * factor,
-                m31: before.m11 * x + before.m31,
-                m32: before.m22 * y + before.m32,
+                m11: across * cos,
+                m12: down * sin,
+                m21: -across * sin,
+                m22: down * cos,
+                m31: across * middle * (1.0 - cos + sin) + before.m11 * x + before.m31,
+                m32: down * middle * (1.0 - cos - sin) + before.m22 * y + before.m32,
             };
             self.context.SetTransform(&transform);
             let brush = self.with_color(color);

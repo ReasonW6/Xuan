@@ -50,10 +50,14 @@ CREATE TABLE IF NOT EXISTS member (
     PRIMARY KEY (category, entry)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS member_entry ON member(entry);
+CREATE TABLE IF NOT EXISTS pin (
+    entry INTEGER PRIMARY KEY REFERENCES entry(id) ON DELETE CASCADE, time INTEGER NOT NULL
+);
 ";
 
-/// Entries the history limit applies to: neither favorites nor in any group.
-const TEMPORARY: &str = "favorite = 0 AND id NOT IN (SELECT entry FROM member)";
+/// Entries the history limit applies to: neither favorites nor pinned nor in any group.
+const TEMPORARY: &str = "favorite = 0 AND id NOT IN (SELECT entry FROM member)
+    AND id NOT IN (SELECT entry FROM pin)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -99,6 +103,8 @@ pub struct Entry {
     pub time: i64,
     pub source: Option<i64>,
     pub favorite: bool,
+    /// Stays above all entries that are not.
+    pub pinned: bool,
     pub length: usize,
     pub width: u32,
     pub height: u32,
@@ -220,8 +226,8 @@ impl Store {
         Ok(Some(id))
     }
 
-    /// Gives an entry new content. It keeps its place, source, star and groups. If another entry
-    /// already has this content, both become one. Returns `false` if the entry is gone.
+    /// Gives an entry new content. It keeps its place, source, star, pin and groups. If another
+    /// entry already has this content, both become one. Returns `false` if the entry is gone.
     pub fn replace(&mut self, id: i64, entry: &NewEntry, limit: Limit) -> Result<bool> {
         let sealed = self.seal(entry)?;
         if sealed.size > limit.bytes {
@@ -380,7 +386,7 @@ impl Store {
         self.release_space()
     }
 
-    /// Deletes everything except favorites and grouped entries.
+    /// Deletes everything except favorites, pinned and grouped entries.
     pub fn clear(&mut self) -> Result<()> {
         self.database
             .execute(&format!("DELETE FROM entry WHERE {TEMPORARY}"), [])?;
@@ -395,7 +401,7 @@ impl Store {
         Ok(())
     }
 
-    /// All entries, newest first.
+    /// All entries, newest first, below those that are pinned. Of these the one pinned last is first.
     pub fn entries(&self) -> Result<Vec<Entry>> {
         let mut groups: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut statement = self
@@ -406,8 +412,10 @@ impl Store {
             groups.entry(row.get(0)?).or_default().push(row.get(1)?);
         }
         let mut statement = self.database.prepare(
-            "SELECT id, kind, time, source, favorite, length, width, height, rich, preview
-             FROM entry ORDER BY time DESC",
+            "SELECT id, kind, entry.time, source, favorite, length, width, height, rich, preview,
+                 pin.time IS NOT NULL
+             FROM entry LEFT JOIN pin ON pin.entry = id
+             ORDER BY pin.time DESC NULLS LAST, entry.time DESC",
         )?;
         let mut rows = statement.query([])?;
         let mut entries = Vec::new();
@@ -424,6 +432,7 @@ impl Store {
                 time: row.get(2)?,
                 source: row.get(3)?,
                 favorite: row.get(4)?,
+                pinned: row.get(10)?,
                 length: row.get::<_, i64>(5)? as usize,
                 width: row.get(6)?,
                 height: row.get(7)?,
@@ -465,6 +474,21 @@ impl Store {
             "UPDATE entry SET favorite = ?2 WHERE id = ?1",
             params![entry, favorite],
         )?;
+        Ok(())
+    }
+
+    pub fn set_pinned(&self, entry: i64, pinned: bool, now: i64) -> Result<()> {
+        if pinned {
+            // Clock changes must not put it below those that were pinned before.
+            self.database.execute(
+                "INSERT OR REPLACE INTO pin (entry, time)
+                 VALUES (?1, (SELECT max(?2, coalesce(max(time) + 1, ?2)) FROM pin))",
+                [entry, now],
+            )?;
+        } else {
+            self.database
+                .execute("DELETE FROM pin WHERE entry = ?1", [entry])?;
+        }
         Ok(())
     }
 
@@ -624,7 +648,7 @@ impl Store {
     }
 }
 
-/// Moves the star, groups and place of an entry to the one with the same content and deletes it.
+/// Moves the star, pin, groups and place of an entry to the one with the same content and deletes it.
 fn merge(transaction: &Transaction, gone: i64, kept: i64) -> Result<()> {
     for sql in [
         "UPDATE entry SET (favorite, time) =
@@ -633,6 +657,8 @@ fn merge(transaction: &Transaction, gone: i64, kept: i64) -> Result<()> {
          WHERE id = ?2",
         "INSERT OR IGNORE INTO member (category, entry)
          SELECT category, ?2 FROM member WHERE entry = ?1 AND ?2 IN (SELECT id FROM entry)",
+        "INSERT OR IGNORE INTO pin (entry, time)
+         SELECT ?2, time FROM pin WHERE entry = ?1 AND ?2 IN (SELECT id FROM entry)",
         "DELETE FROM entry WHERE id = ?1 AND ?2 IN (SELECT id FROM entry)",
     ] {
         transaction.execute(sql, [gone, kept])?;
@@ -1008,6 +1034,50 @@ mod tests {
         assert_eq!(previews(&store), ["c", "b", "favorite"]);
         store.clear().unwrap();
         assert_eq!(previews(&store), ["favorite"]);
+    }
+
+    #[test]
+    fn pinned_entries_stay_on_top_and_are_kept() {
+        let mut store = Store::open(&test_dir("store-pin")).unwrap();
+        let limit = Limit {
+            count: 1,
+            bytes: 1 << 20,
+        };
+        let add = |store: &mut Store, name: &str, time| {
+            store.add(&text(name), None, time, limit).unwrap().unwrap()
+        };
+        let first = add(&mut store, "a", 1);
+        store.set_pinned(first, true, 9).unwrap();
+        let second = add(&mut store, "b", 2);
+        // The clock was set back meanwhile.
+        store.set_pinned(second, true, 5).unwrap();
+        add(&mut store, "c", 3);
+        add(&mut store, "d", 4);
+        assert_eq!(previews(&store), ["b", "a", "d"]);
+        assert_eq!(store.usage().unwrap().kept_count, 2);
+        // Copied again, it stays where it was pinned.
+        add(&mut store, "a", 5);
+        assert_eq!(previews(&store), ["b", "a", "d"]);
+
+        store.set_pinned(second, false, 6).unwrap();
+        assert_eq!(previews(&store), ["a", "d", "b"]);
+        assert!(store.entries().unwrap()[0].pinned);
+        store.clear().unwrap();
+        assert_eq!(previews(&store), ["a"]);
+        store.delete(&[first]).unwrap();
+        assert!(store.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pin_outlives_its_entry_when_two_become_one() {
+        let mut store = Store::open(&test_dir("store-pin-merge")).unwrap();
+        let pinned = store.add(&text("a"), None, 1, LIMIT).unwrap().unwrap();
+        let changed = store.add(&text("b"), None, 2, LIMIT).unwrap().unwrap();
+        store.set_pinned(pinned, true, 3).unwrap();
+        assert!(store.replace(changed, &text("a"), LIMIT).unwrap());
+        let entries = store.entries().unwrap();
+        assert_eq!((entries.len(), entries[0].id), (1, changed));
+        assert!(entries[0].pinned);
     }
 
     #[test]

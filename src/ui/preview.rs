@@ -527,6 +527,8 @@ impl App {
             32.0,
         );
         self.draw_star(canvas, star, entry.id, entry.favorite);
+        let pin = star.offset(-star.width, 0.0);
+        self.draw_pin(canvas, pin, entry.id, entry.pinned);
         let id = entry.id;
         let mut buttons = vec![
             (Icon::More, "更多", Action::EntryMenu(id)),
@@ -535,7 +537,7 @@ impl App {
         if can_change(entry) {
             buttons.push((Icon::Change, "修改\tCtrl+E", Action::Change(id)));
         }
-        let mut start = star.x;
+        let mut start = pin.x;
         for (icon, tip, action) in buttons {
             start -= 32.0;
             let area = rect(start, star.y, star.width, star.height);

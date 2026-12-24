@@ -30,7 +30,7 @@ use super::preview::Preview;
 use super::sample::Samples;
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
-use super::{Event, KeyPress, TIMER_TIP, apply_material, screen_around};
+use super::{Event, Follower, KeyPress, TIMER_TIP, apply_material, screen_around};
 use crate::arguments::Arguments;
 use crate::clipboard::{self, Content};
 use crate::hint::Hint;
@@ -81,6 +81,10 @@ pub enum Action {
     Change(i64),
     Editor(Command),
     ToggleFavorite(i64),
+    /// Keeps an entry above all others, or not any more.
+    TogglePin(i64),
+    /// Keeps the panel open next to other windows, or not any more.
+    PinPanel,
     EntryMenu(i64),
     Delete(i64),
     Undo,
@@ -262,6 +266,10 @@ pub struct App {
     pub interactive: bool,
     /// A system dialog is open or a slow operation runs, so losing the focus means nothing.
     pub busy: bool,
+    /// The panel stays open when the user goes on to another window or pastes something.
+    pub is_pinned: bool,
+    /// Notices these windows as long as that is so.
+    follower: Option<Follower>,
     dirty: bool,
     closing: bool,
     finished: bool,
@@ -365,6 +373,8 @@ impl App {
             clip: frame.full(),
             interactive: true,
             busy: false,
+            is_pinned: false,
+            follower: None,
             dirty: true,
             closing: false,
             finished: false,
@@ -906,6 +916,12 @@ impl App {
                     self.close();
                 }
             }
+            Event::WentTo(window) => {
+                self.dirty = was_dirty;
+                if paste::is_target(window) {
+                    self.arguments.target = window.0 as isize;
+                }
+            }
             Event::Activated => {
                 self.dirty = was_dirty || self.theme.glass;
                 if let Some(shadow) = &mut self.shadow {
@@ -928,8 +944,12 @@ impl App {
             Event::Loaded => self.take_loaded(),
             Event::ThemeChanged => self.apply_appearance(),
             Event::CaretBlink => {
-                self.caret_visible = !self.caret_visible;
-                self.dirty = was_dirty || self.focus.is_some();
+                // Nothing blinks in a panel that only stays beside the window that is used.
+                let blinks = !self.is_pinned || unsafe { GetForegroundWindow() } == self.window;
+                let was_visible = self.caret_visible;
+                self.caret_visible = blinks && !was_visible;
+                let changed = self.caret_visible != was_visible;
+                self.dirty = was_dirty || (changed && self.focus.is_some());
                 if self
                     .toast
                     .as_ref()
@@ -953,7 +973,7 @@ impl App {
     /// Whether the user went on to another window, which closes most pages.
     pub fn is_left(&self) -> bool {
         // While developing, the panel can stay open next to other windows.
-        let stays = self.busy || self.arguments.trace.is_some();
+        let stays = self.busy || self.is_pinned || self.arguments.trace.is_some();
         !stays && unsafe { GetForegroundWindow() } != self.window
     }
 
@@ -964,6 +984,18 @@ impl App {
         } else {
             self.close();
         }
+    }
+
+    /// The user goes on somewhere else.
+    fn leave(&mut self) {
+        if !self.is_pinned {
+            self.close();
+        }
+    }
+
+    fn toggle_panel_pin(&mut self) {
+        self.is_pinned = !self.is_pinned;
+        self.follower = self.is_pinned.then(Follower::new);
     }
 
     pub fn close(&mut self) {
@@ -1098,13 +1130,14 @@ impl App {
                 Action::Paste(id)
                 | Action::EntryMenu(id)
                 | Action::ToggleFavorite(id)
+                | Action::TogglePin(id)
                 | Action::OpenPreview(id)
                 | Action::Change(id)
                 | Action::Delete(id),
             ) => {
                 // The mouse pointer itself takes some room.
                 let pointer = rect(x - 2.0, y - 4.0, 4.0, 8.0);
-                self.open_entry_menu(id, pointer, Align::Start);
+                self.open_entry_menu(id, (pointer, pointer), Align::Start);
             }
             Some(Action::GroupsMenu) => self.open_groups_menu(),
             _ => {}
@@ -1330,6 +1363,13 @@ impl App {
                     self.perform(Action::ToggleFavorite(id));
                 }
             }
+            VK_P if control && !repeated => {
+                if let Some(id) = selected {
+                    self.perform(Action::TogglePin(id));
+                    // It may be somewhere else in the list now.
+                    self.reveal_selection = true;
+                }
+            }
             VK_DELETE if !self.search.can_delete_forward() => {
                 if let Some(id) = selected {
                     self.perform(Action::Delete(id));
@@ -1470,9 +1510,23 @@ impl App {
                     .and_then(|()| self.load());
                 self.report(result);
             }
+            Action::TogglePin(id) => {
+                let pinned = self.entry(id).is_some_and(|entry| !entry.pinned);
+                let selected = self.selected_entry().map(|entry| entry.id);
+                let result = self
+                    .store
+                    .set_pinned(id, pinned, win::now_ms())
+                    .and_then(|()| self.load());
+                self.report(result);
+                // Even the first one stays selected when it is not the first any more.
+                if let Some(selected) = selected {
+                    self.select_entry(selected);
+                }
+            }
+            Action::PinPanel => self.toggle_panel_pin(),
             Action::EntryMenu(id) => {
-                let anchor = self.anchor_of(&Action::EntryMenu(id));
-                self.open_entry_menu(id, self.up_to_margin(anchor), Align::End);
+                let button = self.anchor_of(&Action::EntryMenu(id));
+                self.open_entry_menu(id, (self.up_to_margin(button), button), Align::End);
             }
             Action::Delete(id) => {
                 self.delete_for_good();
@@ -1545,7 +1599,7 @@ impl App {
                     } else {
                         format!("https://{link}")
                     });
-                    self.close();
+                    self.leave();
                 }
             }
             Action::ShowInFolder(id) => {
@@ -1555,7 +1609,7 @@ impl App {
                 match file {
                     Some(file) if clipboard::exists(&file) => {
                         system::show_in_folder(&file);
-                        self.close();
+                        self.leave();
                     }
                     _ => self.notify("原文件已移动或删除"),
                 }
@@ -1597,9 +1651,11 @@ impl App {
         if let Err(error) = clipboard::write(self.window, &content) {
             return self.notify(format!("无法写入剪贴板：{error}"));
         }
-        // Disappear at once: the target must have the focus before it receives the keys.
-        self.hide();
-        self.finished = true;
+        if !self.is_pinned {
+            // Disappear at once: the target must have the focus before it receives the keys.
+            self.hide();
+            self.finished = true;
+        }
         let target = self.arguments.target();
         if !target.is_invalid() && paste::focus(target) && win::accepts_input_from_us(target) {
             paste::send_paste();
@@ -1633,7 +1689,7 @@ impl App {
         // The selected entry has no buttons while the mouse is on another one.
         let place = |id: i64| {
             let slip = find(&Action::Paste(id))?;
-            Some(rect(slip.right() - 60.5, slip.bottom() - 30.0, 26.0, 28.0))
+            Some(rect(slip.right() - 86.5, slip.bottom() - 30.0, 26.0, 28.0))
         };
         find(action)
             .or_else(|| match action {
@@ -1654,18 +1710,19 @@ impl App {
         rect(anchor.x, anchor.y, width, anchor.height)
     }
 
-    fn open_entry_menu(&mut self, id: i64, anchor: Rect, align: Align) {
+    /// `place` is what the menu is in line with, and the button from which it grows.
+    fn open_entry_menu(&mut self, id: i64, place: (Rect, Rect), align: Align) {
         self.select_entry(id);
         let items = self.entry_menu(id);
-        self.open_menu(anchor, align, Some(id), items);
+        self.open_menu(place, align, Some(id), items);
     }
 
     fn open_menu_with_keyboard(&mut self) {
         let Some(id) = self.selected_entry().map(|entry| entry.id) else {
             return;
         };
-        let anchor = self.anchor_of(&Action::EntryMenu(id));
-        self.open_entry_menu(id, self.up_to_margin(anchor), Align::End);
+        let button = self.anchor_of(&Action::EntryMenu(id));
+        self.open_entry_menu(id, (self.up_to_margin(button), button), Align::End);
         self.menu_key(VK_DOWN);
     }
 
@@ -1736,7 +1793,10 @@ impl App {
         // It begins above the entries, so that the edge of the first one is not left beside it.
         let tab = self.anchor_of(&Action::GroupsMenu);
         let anchor = rect(tab.x, tab.y, tab.width, tab.height - 6.0);
-        self.open_menu(anchor, Align::End, None, items);
+        // It can be clicked a little above and below itself as well.
+        let row = self.frame.tabs();
+        let button = rect(tab.x, row.y, tab.width, row.height);
+        self.open_menu((anchor, button), Align::End, None, items);
     }
 
     pub fn open_dialog(&mut self, dialog: Dialog) {
@@ -2162,5 +2222,98 @@ pub mod tests {
                 assert_eq!((entry.id, entry.width, entry.height), (id, 2, 3));
             });
         }
+    }
+
+    #[test]
+    fn a_pinned_panel_stays_when_the_user_goes_on() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-pinned", window, None);
+            let id = app.entries[0].id;
+            app.perform(Action::PinPanel);
+            app.handle(Event::Deactivated);
+            app.perform(Action::Paste(id));
+            assert!(!app.closing && !app.is_finished());
+            // It pastes into the window that was used last.
+            app.handle(Event::WentTo(window));
+            assert_eq!(app.arguments.target, 0, "nobody works in a hidden window");
+
+            app.perform(Action::PinPanel);
+            app.handle(Event::Deactivated);
+            assert!(app.closing);
+        });
+    }
+
+    #[test]
+    fn the_same_entry_stays_selected_while_pins_change() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-pins", window, None);
+            let pixels = Pixels {
+                width: 2,
+                height: 2,
+                data: vec![90; 16],
+            };
+            let entry = picture_from_pixels(pixels).unwrap();
+            app.store
+                .add(&entry, None, 2, app.settings.limit())
+                .unwrap();
+            app.load().unwrap();
+            let [new, old] = [0, 1].map(|index| app.entries[index].id);
+            let shown = |app: &App| (app.entries[0].id, app.selected_entry().unwrap().id);
+            app.perform(Action::TogglePin(old));
+            assert_eq!(shown(&app), (old, new));
+            app.select_entry(old);
+            app.perform(Action::TogglePin(old));
+            assert_eq!(shown(&app), (new, old));
+        });
+    }
+
+    #[test]
+    fn groups_stand_apart_at_the_right_edge() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("app-groups", window);
+            let mut canvas = hidden_canvas();
+            for name in ["一", "名字特别特别特别特别长的分组"] {
+                let group = app.store.add_group(name).unwrap();
+                app.load().unwrap();
+                for filter in [Filter::All, Filter::Group(group)] {
+                    app.show_filter(filter);
+                    for (is_glass, width) in [(true, 340), (true, 700), (false, 340), (false, 700)]
+                    {
+                        app.theme.glass = is_glass;
+                        app.frame = Frame::new((width, 560), 1.0);
+                        app.hits.clear();
+                        app.clip = app.frame.full();
+                        canvas
+                            .frame(Backdrop::Glass(26.0), |canvas| app.draw_list(canvas))
+                            .unwrap();
+                        let last = app.anchor_of(&Action::Show(Filter::Favorites));
+                        let groups = app.anchor_of(&Action::GroupsMenu);
+                        assert!(groups.x - last.right() > 13.9, "{last:?} {groups:?}");
+                        let around = if is_glass { 3.0 } else { 0.0 };
+                        let edge = app.frame.width - MARGIN - around;
+                        assert!((groups.right() - edge).abs() < 0.01, "{groups:?}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_menu_goes_back_into_its_button_alone() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("app-menu", window);
+            let mut canvas = hidden_canvas();
+            canvas
+                .frame(Backdrop::Glass(26.0), |canvas| app.draw_list(canvas))
+                .unwrap();
+            let id = app.entries[0].id;
+            app.perform(Action::EntryMenu(id));
+            let button = app.menu.as_ref().unwrap().button;
+            assert_eq!(button, app.anchor_of(&Action::EntryMenu(id)));
+            for other in [Action::TogglePin(id), Action::ToggleFavorite(id)] {
+                let other = app.anchor_of(&other);
+                assert_eq!(button.intersect(&other).width, 0.0, "{button:?} {other:?}");
+            }
+        });
     }
 }

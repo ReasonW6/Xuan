@@ -108,6 +108,12 @@ unsafe extern "system" fn find_window(window: HWND, found: LPARAM) -> BOOL {
     }
 }
 
+/// Whether the user can be working in this window, and it did not just come up on the way to
+/// another one.
+pub fn is_target(window: HWND) -> bool {
+    !belongs_to_shell(window) && unsafe { IsWindowVisible(window) }.as_bool()
+}
+
 pub fn class_name(window: HWND) -> String {
     let mut buffer = [0; 128];
     let length = unsafe { GetClassNameW(window, &mut buffer) };
@@ -122,6 +128,10 @@ fn belongs_to_shell(window: HWND) -> bool {
             | "NotifyIconOverflowWindow"
             | "TopLevelWindowForOverflowXamlIsland"
             | "XuanDaemon"
+            // Switching between windows.
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
     )
 }
 

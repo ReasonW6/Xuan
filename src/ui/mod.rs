@@ -33,6 +33,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::*;
@@ -91,6 +92,8 @@ pub enum Event {
     Committed(String),
     /// The panel lost the focus.
     Deactivated,
+    /// The user went on to a window of another program. Only a pinned panel hears of it.
+    WentTo(HWND),
     /// The panel got the focus, or the screens changed.
     Activated,
     /// What is below the panel may look different since then.
@@ -497,6 +500,36 @@ fn composition_text(window: HWND, kind: IME_COMPOSITION_STRING) -> String {
         );
         let _ = ImmReleaseContext(window, context);
         String::from_utf16_lossy(&units)
+    }
+}
+
+/// Reports the windows of other programs that the user goes on to.
+pub struct Follower(HWINEVENTHOOK);
+
+impl Follower {
+    pub fn new() -> Self {
+        unsafe extern "system" fn report(
+            _: HWINEVENTHOOK,
+            _: u32,
+            window: HWND,
+            _: i32,
+            _: i32,
+            _: u32,
+            _: u32,
+        ) {
+            push(Event::WentTo(window));
+        }
+        let event = EVENT_SYSTEM_FOREGROUND;
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        Self(unsafe { SetWinEventHook(event, event, None, Some(report), 0, 0, flags) })
+    }
+}
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWinEvent(self.0);
+        }
     }
 }
 

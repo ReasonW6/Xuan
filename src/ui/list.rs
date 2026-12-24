@@ -18,7 +18,7 @@ use super::look::{
     heading_length, is_cut, shorten_link, show_found, with_end,
 };
 use super::motion::{FAST, GENTLE, SMOOTH};
-use super::widgets::{MARGIN, OPENS, Tab, draw_dot, keys_width};
+use super::widgets::{GROOVE, MARGIN, OPENS, Tab, draw_dot, keys_width};
 use crate::image::Pixels;
 use crate::store::{Entry, Kind};
 use crate::win::now_ms;
@@ -44,6 +44,8 @@ pub const BESIDE_ICON: f32 = 6.0;
 /// Space between two facts with a dot in its middle, and before the mark, which has none.
 const BETWEEN_FACTS: f32 = 12.0;
 const BESIDE_MARK: f32 = 7.0;
+/// Space between the types and the groups at least.
+const BEFORE_GROUPS: f32 = 14.0;
 /// Width of the names of groups at most.
 const MOST_NAME: f32 = 150.0;
 /// Names of files are only cut off if this much of them is left.
@@ -415,7 +417,8 @@ impl App {
         let side = header.height;
         // Its icon ends where the buttons of the entries do.
         let settings = rect(header.right() - side - 3.0, header.y, side, side);
-        let search = rect(header.x, header.y, settings.x - 4.0 - header.x, side);
+        let pin = settings.offset(-side - if theme.glass { 6.0 } else { 2.0 }, 0.0);
+        let search = rect(header.x, header.y, pin.x - 4.0 - header.x, side);
         let has_text = !self.search.display().is_empty();
         let right = match has_text {
             // The button to clear it is a drop that has left the glass of the field.
@@ -432,6 +435,7 @@ impl App {
             let action = Action::ClearSearch;
             self.draw_icon_button(canvas, "clear", clear, Icon::Close, "清除", action);
         }
+        self.draw_panel_pin(canvas, pin);
         self.draw_header_button(
             canvas,
             settings,
@@ -465,7 +469,10 @@ impl App {
         for (label, _) in FILTERS {
             texts += canvas.layout(label, Style::Label, 100.0, 1).width;
         }
-        let padding = self.frame.tab_padding(texts);
+        // The groove around the groups ends where the entries do.
+        let right = row.right() - if self.theme.glass { GROOVE } else { 0.0 };
+        let apart = BEFORE_GROUPS + row.right() - right;
+        let padding = self.frame.tab_padding(texts + apart);
         let mut tabs = Vec::new();
         let mut x = row.x;
         for (label, filter) in FILTERS {
@@ -484,11 +491,10 @@ impl App {
             .iter()
             .position(|tab| tab.action == Action::Show(self.filter));
         let around = 2.0 * padding + OPENS;
-        let width = name.min(row.right() - x - around) + around;
+        let width = name.min(right - x - BEFORE_GROUPS - around) + around;
         tabs.push(Tab {
             label,
-            // In a wide panel it stays with the others.
-            area: rect((row.right() - width).min(x + 6.0), row.y, width, row.height),
+            area: rect(right - width, row.y, width, row.height),
             action: Action::GroupsMenu,
             padding,
             opens: true,
@@ -887,10 +893,11 @@ impl App {
         }
         let buttons = rect(content.right(), details.y, 0.0, DETAILS);
         self.draw_buttons(canvas, entry, buttons, active, number);
-        let count = if can_change(entry) { 4.0 } else { 3.0 };
+        let count = if can_change(entry) { 5.0 } else { 4.0 };
         let kept = content.right() - 20.5 - BUTTON * count;
         let end = match number {
             Some(_) => content.right() - 28.0,
+            None if entry.pinned => content.right() - 26.0 - BUTTON,
             None if entry.favorite => content.right() - 26.0,
             None => content.right(),
         };
@@ -1304,6 +1311,7 @@ impl App {
             }
             return;
         }
+        let pin = star.offset(-BUTTON, 0.0);
         let opacity = canvas.opacity;
         canvas.opacity *= active;
         if active > 0.3 {
@@ -1318,7 +1326,7 @@ impl App {
             if can_change(entry) {
                 buttons.push((Icon::Change, "修改\tCtrl+E", Action::Change(id)));
             }
-            let mut start = star.x;
+            let mut start = pin.x;
             for (icon, tip, action) in buttons {
                 start -= BUTTON;
                 let (name, _) = tip.split_once('\t').unwrap_or((tip, ""));
@@ -1327,10 +1335,14 @@ impl App {
                 self.draw_icon_button(canvas, id, area, icon, tip, action);
             }
         }
-        if entry.favorite {
-            canvas.opacity = opacity;
+        // These two stay visible while they are on.
+        let strength = |on: bool| if on { opacity } else { opacity * active };
+        if entry.pinned || active > 0.3 {
+            canvas.opacity = strength(entry.pinned);
+            self.draw_pin(canvas, pin, entry.id, entry.pinned);
         }
         if entry.favorite || active > 0.3 {
+            canvas.opacity = strength(entry.favorite);
             self.draw_star(canvas, star, entry.id, entry.favorite);
         }
         canvas.opacity = opacity;
@@ -1606,6 +1618,7 @@ mod tests {
             time: 0,
             source: None,
             favorite: false,
+            pinned: false,
             length: 0,
             width,
             height,
