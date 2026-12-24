@@ -268,6 +268,17 @@ pub enum Glass {
     Colored(Color),
 }
 
+impl TabRow {
+    /// The one at `x`, or the next one if that is beside them.
+    fn nearest(&self, x: f32) -> Option<usize> {
+        let away = |index: &usize| {
+            let area = self.tabs[*index].0;
+            (area.x - x).max(x - area.right()).max(0.0)
+        };
+        (0..self.tabs.len()).min_by(|a, b| away(a).total_cmp(&away(b)))
+    }
+}
+
 impl App {
     /// From the middle of an area to the mouse, as long as the light follows it.
     fn aim(&mut self, canvas: &Canvas, area: Rect) -> (f32, f32) {
@@ -501,10 +512,11 @@ pub struct Rest {
     pub strength: f32,
 }
 
-/// The tab that will be chosen once the mouse lets go of the slip.
-pub struct TabDrag {
-    pub action: Action,
-    pub is_chosen: bool,
+/// The tabs between which the slip can be dragged, as they were drawn last.
+#[derive(Default)]
+pub struct TabRow {
+    pub tabs: Vec<(Rect, Action)>,
+    pub chosen: usize,
 }
 
 /// Units in the height of a tab, and in that of a slip on its way compared to a button.
@@ -624,35 +636,43 @@ impl App {
         }
     }
 
-    /// Where the slip of some tabs is while the mouse drags it.
-    pub fn dragged_tab(
-        &mut self,
-        canvas: &Canvas,
-        tabs: &[(Rect, Action)],
-        held: Option<usize>,
-        chosen: usize,
-    ) -> Option<Rect> {
-        held?;
+    /// Whether the slip of the tabs is dragged while the mouse is at `x`, `pressed` being what was
+    /// pressed. A click with a shaky hand is not a drag.
+    fn drags_tab(&self, pressed: Option<&Action>, x: f32) -> bool {
+        let is_tab = |pressed| {
+            self.tab_row
+                .tabs
+                .iter()
+                .any(|(_, action)| action == pressed)
+        };
+        pressed.is_some_and(is_tab) && (self.tab_drag || (x - self.pressed_at.0).abs() >= 4.0)
+    }
+
+    /// What to do when the mouse lets go of the slip at `x`. It may have moved since the last frame.
+    /// Nothing if the slip is back where it was, which was only a click.
+    pub fn dropped_tab(&self, pressed: Option<&Action>, x: f32) -> Option<Action> {
+        let TabRow { tabs, chosen } = &self.tab_row;
+        let tab = self
+            .drags_tab(pressed, x)
+            .then(|| self.tab_row.nearest(x))??;
+        (tab != *chosen).then(|| tabs[tab].1.clone())
+    }
+
+    /// Where the slip of the tabs is while the mouse drags it.
+    pub fn dragged_tab(&mut self, canvas: &Canvas) -> Option<Rect> {
         let (x, _) = self.mouse?;
-        if self.tab_drag.is_none() && (x - self.pressed_at.0).abs() < 4.0 {
+        if !self.drags_tab(self.pressed.as_ref(), x) {
             return None;
         }
+        self.tab_drag = true;
+        let tabs = &self.tab_row.tabs;
+        let (area, _) = tabs[self.tab_row.nearest(x)?];
         let middle = |area: &Rect| area.x + area.width / 2.0;
         let (first, last) = (tabs.first()?, tabs.last()?);
-        let x = x - canvas.offset().0;
-        // The one that the mouse is on, or the next one if it is beside them.
-        let away = |index: &usize| {
-            let area = tabs[*index].0;
-            (area.x - x).max(x - area.right()).max(0.0)
-        };
-        let nearest = (0..tabs.len()).min_by(|a, b| away(a).total_cmp(&away(b)))?;
-        let (area, action) = &tabs[nearest];
         let x = x.clamp(middle(&first.0), middle(&last.0));
-        self.tab_drag = Some(TabDrag {
-            action: action.clone(),
-            is_chosen: nearest == chosen,
-        });
-        Some(rect(x - area.width / 2.0, area.y, area.width, area.height))
+        let (left, top) = canvas.offset();
+        let place = rect(x - area.width / 2.0, area.y, area.width, area.height);
+        Some(place.offset(-left, -top))
     }
 
     pub fn draw_glass_switch(
@@ -736,8 +756,8 @@ impl App {
         canvas.glass(&Lens { aim, ..lens });
     }
 
-    /// `on` is 0 to 1. The mark is below a cap of glass.
-    pub fn draw_glass_checkbox(&mut self, canvas: &mut Canvas, area: Rect, on: f32) {
+    /// `on` is 0 to 1. The mark is below a cap of glass, which is there as far as `cap` says.
+    pub fn draw_glass_checkbox(&mut self, canvas: &mut Canvas, area: Rect, on: f32, cap: f32) {
         let theme = self.theme;
         let radius = 0.3 * area.width;
         canvas.fill(area, radius, theme.text.alpha(0.1));
@@ -766,11 +786,12 @@ impl App {
         if on > 0.02 {
             canvas.line(&drawn, area.width * 0.13, theme.on_primary);
         }
-        let cap = area.inset(-0.1 * area.width);
         let unit = area.width / 100.0;
         let aim = self.aim(canvas, area);
+        let opacity = canvas.opacity;
+        canvas.opacity *= cap;
         canvas.glass(&Lens {
-            area: cap,
+            area: area.inset(-0.1 * area.width),
             radius: 1.2 * radius,
             unit,
             refraction: 37.0 * 1.4 * 0.55,
@@ -779,6 +800,7 @@ impl App {
             aim,
             ..theme.clear()
         });
+        canvas.opacity = opacity;
     }
 }
 

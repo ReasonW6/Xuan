@@ -7,7 +7,7 @@ use super::app::{Action, App, Drag, Focus, View};
 use super::canvas::{Align, Canvas, Color, Rect, Style, rect};
 use super::frame::BORDER;
 use super::icons::Icon;
-use super::liquid::{Glass, Rest, smooth};
+use super::liquid::{Glass, Rest, TabRow, smooth};
 use super::motion::{FAST, SMOOTH};
 
 /// Distance of everything from the left and right edge of the panel.
@@ -386,11 +386,15 @@ impl App {
 
         let is_held = |tab: &Tab| self.pressed.as_ref() == Some(&tab.action);
         let held = tabs.iter().position(is_held).filter(|_| self.interactive);
-        let places: Vec<_> = tabs
-            .iter()
-            .map(|tab| (tab.area, tab.action.clone()))
-            .collect();
-        let dragged = self.dragged_tab(canvas, &places, held, chosen);
+        if self.interactive {
+            let (x, y) = canvas.offset();
+            let place = |tab: &Tab| (tab.area.offset(x, y), tab.action.clone());
+            self.tab_row = TabRow {
+                tabs: tabs.iter().map(place).collect(),
+                chosen,
+            };
+        }
+        let dragged = held.and_then(|_| self.dragged_tab(canvas));
         let target = dragged.unwrap_or(tabs[chosen].area);
         let is_dragged = dragged.is_some();
         let is_held = is_dragged || held == Some(chosen);

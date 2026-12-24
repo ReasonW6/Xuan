@@ -546,9 +546,11 @@ impl App {
             let origin = (x + width / 2.0, y + height / 2.0);
             let inside = body.intersect(&area).inset(1.0);
             let blur = 8.0 * (1.0 - text);
+            // There can be glass on it once it is in focus, and it comes up from then on.
+            let caps = smooth(if is_open { 0.85 } else { 0.95 }, 1.0, far);
             let draw = |canvas: &mut Canvas| {
                 canvas.zoom(size, origin, |canvas| {
-                    self.draw_menu_items(canvas, menu, area, has_icons, 1.0);
+                    self.draw_menu_items(canvas, menu, area, has_icons, (1.0, caps));
                 });
             };
             if radius > own + 0.5 {
@@ -606,20 +608,21 @@ impl App {
             canvas.fill(area, MENU_ROUND, theme.surface);
             canvas.stroke(area, MENU_ROUND, theme.rim, 1.0);
             canvas.clip(area.inset(1.0), |canvas| {
-                self.draw_menu_items(canvas, menu, area, has_icons, shown);
+                self.draw_menu_items(canvas, menu, area, has_icons, (shown, 1.0));
             });
         });
         self.clip = clip;
         canvas.opacity = opacity;
     }
 
+    /// `shown` and `caps` are 0 to 1, the latter for the glass of checkboxes.
     fn draw_menu_items(
         &mut self,
         canvas: &mut Canvas,
         menu: &mut Menu,
         area: Rect,
         has_icons: bool,
-        shown: f32,
+        (shown, caps): (f32, f32),
     ) {
         let theme = self.theme;
         let mut y = area.y + MENU_PADDING - menu.scroll;
@@ -684,7 +687,7 @@ impl App {
                 let on = self
                     .motion
                     .toggle(("menu switch", menu.serial, index), on, FAST);
-                self.draw_checkbox(canvas, column, on);
+                self.draw_checkbox(canvas, column, on, caps);
             } else if let Some(icon) = item.icon {
                 canvas.icon(icon, 16.0, column, icon_color);
             }
@@ -702,11 +705,11 @@ impl App {
         canvas.opacity = opacity;
     }
 
-    /// `on` is 0 to 1.
-    fn draw_checkbox(&mut self, canvas: &mut Canvas, area: Rect, on: f32) {
+    /// `on` is 0 to 1, and so is `cap`, which is for glass.
+    fn draw_checkbox(&mut self, canvas: &mut Canvas, area: Rect, on: f32, cap: f32) {
         let theme = self.theme;
         if theme.glass {
-            return self.draw_glass_checkbox(canvas, area, on);
+            return self.draw_glass_checkbox(canvas, area, on, cap);
         }
         canvas.stroke(area, 4.5, theme.tertiary.fade(1.0 - on), 1.4);
         canvas.fill(area, 4.5, theme.primary.fade(on));

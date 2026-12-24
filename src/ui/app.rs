@@ -18,7 +18,7 @@ use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
 use super::glass::overlap;
 use super::icons::Icon;
-use super::liquid::{TabDrag, Touch};
+use super::liquid::{TabRow, Touch};
 use super::list::file_name;
 use super::list::{ListPicture, Row};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
@@ -239,7 +239,8 @@ pub struct App {
     pub pressed_at: (f32, f32),
     /// What the pieces of glass are doing, by their names.
     pub touches: HashMap<u64, Touch>,
-    pub tab_drag: Option<TabDrag>,
+    pub tab_row: TabRow,
+    pub tab_drag: bool,
     /// Whether the mouse was used more recently than the keys that select entries.
     pub by_mouse: bool,
     pub hits: Vec<(Rect, Action)>,
@@ -346,7 +347,8 @@ impl App {
             last_mouse: None,
             pressed_at: (0.0, 0.0),
             touches: HashMap::new(),
-            tab_drag: None,
+            tab_row: TabRow::default(),
+            tab_drag: false,
             by_mouse: false,
             hits: Vec::new(),
             explained: Vec::new(),
@@ -612,6 +614,7 @@ impl App {
         self.explained.clear();
         self.text_areas.clear();
         self.text_layouts.clear();
+        self.tab_row = TabRow::default();
         self.caret = None;
         self.clip = self.frame.full();
         let tip = self.tip.take();
@@ -860,9 +863,10 @@ impl App {
                 self.mouse = Some((x, y));
                 self.finish_drag();
                 let pressed = self.pressed.take();
-                // Back where it was, it was only a click.
-                if let Some(tab) = self.tab_drag.take().filter(|tab| !tab.is_chosen) {
-                    self.perform(tab.action);
+                let dropped = self.dropped_tab(pressed.as_ref(), x);
+                self.tab_drag = false;
+                if let Some(action) = dropped {
+                    self.perform(action);
                     return;
                 }
                 if let Some(action) =
@@ -874,7 +878,7 @@ impl App {
             // After a click there is nothing left of it.
             Event::CaptureLost => {
                 self.finish_drag();
-                (self.pressed, self.tab_drag) = (None, None);
+                (self.pressed, self.tab_drag) = (None, false);
             }
             Event::Rescaled(scale, area) => self.rescale(scale, area),
             Event::RightClick(x, y) => self.right_click(x, y),
@@ -2006,24 +2010,42 @@ mod tests {
             let window = create_window(area).unwrap();
             let canvas = Canvas::new(device, window, (380, 560), 1.0).unwrap();
             let show = Action::Show(Filter::Favorites);
-            // A narrow tab, and a wide one that is chosen.
-            let tabs = [
-                (rect(10.0, 60.0, 40.0, 30.0), show.clone()),
-                (rect(50.0, 60.0, 120.0, 30.0), Action::GroupsMenu),
+            // Two narrow tabs, and a wide one that is chosen.
+            let tabs = vec![
+                (rect(10.0, 60.0, 40.0, 30.0), Action::Show(Filter::Files)),
+                (rect(50.0, 60.0, 40.0, 30.0), show),
+                (rect(90.0, 60.0, 120.0, 30.0), Action::GroupsMenu),
             ];
-            let drop_at = |app: &mut App, x: f32| {
-                app.hits = tabs.to_vec();
-                app.handle(Event::MouseDown(56.0, 70.0));
-                app.handle(Event::MouseMove(x, 70.0));
-                app.dragged_tab(&canvas, &tabs, Some(1), 1);
+            // `frame` is where the mouse is when the slip is drawn, if it is.
+            let drop_at = |app: &mut App, frame: Option<f32>, x: f32| {
+                app.hits = tabs.clone();
+                app.tab_row = TabRow {
+                    tabs: tabs.clone(),
+                    chosen: 2,
+                };
+                app.handle(Event::MouseDown(96.0, 70.0));
+                if let Some(x) = frame {
+                    app.handle(Event::MouseMove(x, 70.0));
+                    app.dragged_tab(&canvas);
+                }
                 app.handle(Event::MouseUp(x, 70.0));
             };
             // A click with a shaky hand still opens the menu.
-            drop_at(&mut app, 51.0);
-            assert!(app.menu.is_some() && app.filter == Filter::All);
-            app.menu = None;
-            drop_at(&mut app, 45.0);
-            assert!(app.menu.is_none() && app.filter == Filter::Favorites);
+            for frame in [None, Some(91.0)] {
+                drop_at(&mut app, frame, 91.0);
+                assert!(app.menu.is_some() && app.filter == Filter::All);
+                app.menu = None;
+            }
+            // The mouse is where it is, and not where the slip was drawn last.
+            for (frame, x, filter) in [
+                (Some(85.0), 85.0, Filter::Favorites),
+                (Some(85.0), 30.0, Filter::Files),
+                (None, 85.0, Filter::Favorites),
+            ] {
+                app.filter = Filter::All;
+                drop_at(&mut app, frame, x);
+                assert!(app.menu.is_none() && app.filter == filter);
+            }
         });
     }
 
@@ -2033,13 +2055,10 @@ mod tests {
             let mut app = app("app-interrupted", window, Some("NUL".to_owned()));
             app.perform(Action::OpenSettings);
             app.pressed = Some(Action::Option(Choice::Page(Page::Appearance)));
-            app.tab_drag = Some(TabDrag {
-                action: Action::Option(Choice::Page(Page::System)),
-                is_chosen: false,
-            });
+            app.tab_drag = true;
             // Another program takes the mouse away.
             app.handle(Event::CaptureLost);
-            assert!(app.pressed.is_none() && app.tab_drag.is_none());
+            assert!(app.pressed.is_none() && !app.tab_drag);
 
             app.hits = vec![(rect(0.0, 0.0, 40.0, 40.0), Action::Back)];
             app.handle(Event::MouseDown(20.0, 20.0));

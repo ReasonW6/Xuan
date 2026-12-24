@@ -365,10 +365,16 @@ fn work_area(monitor: HMONITOR) -> RECT {
     info.rcWork
 }
 
-/// All of the screens that show a part of `area`.
+/// All of the screens that show a part of `area`, each as a whole.
 fn screens_in(area: RECT) -> Vec<RECT> {
-    unsafe extern "system" fn add(_: HMONITOR, _: HDC, screen: *mut RECT, screens: LPARAM) -> BOOL {
-        unsafe { (*(screens.0 as *mut Vec<RECT>)).push(*screen) };
+    // The area that comes with the screen is only the part of it in `area`.
+    unsafe extern "system" fn add(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        screens: LPARAM,
+    ) -> BOOL {
+        unsafe { (*(screens.0 as *mut Vec<RECT>)).push(whole_screen(monitor)) };
         true.into()
     }
     let mut screens: Vec<RECT> = Vec::new();
@@ -379,18 +385,21 @@ fn screens_in(area: RECT) -> Vec<RECT> {
     screens
 }
 
+fn whole_screen(monitor: HMONITOR) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcMonitor
+}
+
 /// All of the screens that a window is on, and what may be between them.
 fn screen_around(area: RECT) -> RECT {
     around_all(&screens_in(area)).unwrap_or_else(|| {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe {
-            let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
-            let _ = GetMonitorInfoW(monitor, &mut info);
-        }
-        info.rcMonitor
+        whole_screen(unsafe { MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST) })
     })
 }
 
@@ -621,6 +630,20 @@ mod tests {
             right: x,
             bottom,
         }
+    }
+
+    #[test]
+    fn a_small_area_is_on_all_of_its_screen() {
+        let screen =
+            whole_screen(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST) });
+        let area = RECT {
+            left: screen.left + 40,
+            top: screen.top + 30,
+            right: screen.left + 60,
+            bottom: screen.top + 50,
+        };
+        assert_eq!(screen_around(area), screen);
+        assert!(screen.right - screen.left > 20);
     }
 
     #[test]

@@ -385,7 +385,8 @@ impl Constants {
             mirror: [
                 mirror,
                 0.7 * mirror,
-                0.58 * least.min(reach).max(1.0) / unit,
+                // Behind the bevel the glass is flat, so it would end there all at once.
+                (0.58 * least.min(reach).max(1.0) / unit).min(lens.bevel),
                 0.65,
             ],
             reach: reach / unit,
@@ -1278,6 +1279,23 @@ pub mod tests {
         let again = make(&mut pipeline);
         for (x, y) in [(199, 80), (190, 80), (100, 159), (100, 150), (180, 140)] {
             assert_eq!(pixel(&again, x, y), pixel(&fresh, x, y), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn what_glass_mirrors_ends_before_its_flat_part() {
+        for (height, bevel) in [(30.0, 40.0), (94.0, 16.8), (300.0, 16.8)] {
+            let lens = Lens {
+                area: rect(0.0, 0.0, 350.0, height),
+                is_clear: true,
+                mirror: 1.0,
+                unit: 1.0,
+                bevel,
+                ..Lens::CLEAR
+            };
+            let constants = Constants::new(&lens, &place());
+            assert!(constants.mirror[0] > 0.0);
+            assert!(constants.mirror[2] > 0.0 && constants.mirror[2] <= bevel);
         }
     }
 
