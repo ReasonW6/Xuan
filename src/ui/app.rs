@@ -431,13 +431,13 @@ impl App {
             .collect();
         for id in copied {
             self.forget(id);
-            let Some(entry) = self.entry(id).filter(|entry| entry.kind == Kind::Files) else {
-                continue;
-            };
-            let entry = entry.clone();
-            for path in self.files(&entry) {
-                self.file_icons.remove(&path);
+            let file_entry = self.entry(id).filter(|entry| entry.kind == Kind::Files);
+            if let Some(entry) = file_entry.cloned() {
+                for path in self.files(&entry) {
+                    self.file_icons.remove(&path);
+                }
             }
+            // A text can have come with another format this time.
             self.refresh_preview(id);
         }
     }
@@ -448,7 +448,9 @@ impl App {
             return;
         };
         let preview = self.preview.as_ref();
-        if self.is_unread(&entry) && preview.is_some_and(Preview::shows_picture) {
+        let is_missing = self.missing.get(&id) == Some(&true);
+        let shows_picture = preview.is_some_and(Preview::shows_picture) && !is_missing;
+        if self.is_unread(&entry) && shows_picture {
             // Until the file has been read, nothing better can be shown than what is there.
             self.examine(&entry);
         } else {
@@ -1772,9 +1774,18 @@ impl App {
             Ok(None) => return self.notify("这个条目已经不在了"),
             Err(error) => return self.notify(error.to_string()),
         };
-        if content.has_missing_files() {
-            self.missing.insert(id, true);
-            self.refresh_preview(id);
+        let is_missing = content.has_missing_files();
+        let was_missing = self.missing.get(&id) == Some(&true);
+        if is_missing || was_missing {
+            self.missing.insert(id, is_missing);
+            // The preview would look for each of several files, and a drive that is gone takes
+            // seconds to answer for every one of them.
+            let files = &content.files;
+            if files.len() == 1 || !files.iter().any(|file| clipboard::is_on_network(file)) {
+                self.refresh_preview(id);
+            }
+        }
+        if is_missing {
             return self.notify("原文件已移动或删除，无法粘贴");
         }
         if let Err(error) = clipboard::write(&content) {
@@ -2742,8 +2753,13 @@ pub mod tests {
             app.perform(Action::OpenPreview(id));
             assert!(!app.preview.as_ref().unwrap().shows_missing_files());
             std::fs::remove_file(&files[1]).unwrap();
+            app.perform(Action::PinPanel);
             app.perform(Action::Paste(id));
             assert!(app.preview.as_ref().unwrap().shows_missing_files());
+            std::fs::write(&files[1], "back").unwrap();
+            app.perform(Action::Paste(id));
+            assert!(!app.preview.as_ref().unwrap().shows_missing_files());
+            assert!(!app.missing[&id]);
         });
     }
 

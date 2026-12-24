@@ -168,8 +168,11 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        let database = Connection::open(directory.join(DATABASE))?;
+        let mut database = Connection::open(directory.join(DATABASE))?;
         database.busy_timeout(Duration::from_secs(5))?;
+        // One that reads first and writes then fails at once if the other process is writing, and
+        // a copy would be lost. This way it waits before it reads.
+        database.set_transaction_behavior(TransactionBehavior::Immediate);
         database.execute_batch(
             "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024;",
@@ -282,8 +285,7 @@ impl Store {
             return Ok(Some(id));
         }
         // From now on, the background process cannot record another copy in between.
-        let behavior = TransactionBehavior::Immediate;
-        let transaction = self.database.transaction_with_behavior(behavior)?;
+        let transaction = self.database.transaction()?;
         if !transaction.prepare(&sql)?.exists(file)? {
             return Ok(None);
         }
@@ -917,6 +919,26 @@ mod tests {
             ],
             ..text(path)
         }
+    }
+
+    #[test]
+    fn a_copy_waits_until_the_other_process_has_written() {
+        let directory = test_dir("store-busy");
+        let mut store = Store::open(&directory).unwrap();
+        let mut other = Store::open(&directory).unwrap();
+        let (sender, writes) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let transaction = other.database.transaction().unwrap();
+            transaction
+                .execute("INSERT INTO setting (name, value) VALUES ('a', 'b')", [])
+                .unwrap();
+            sender.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            transaction.commit().unwrap();
+        });
+        writes.recv().unwrap();
+        assert!(store.add(&text("copy"), None, 1, LIMIT).unwrap().is_some());
+        writer.join().unwrap();
     }
 
     #[test]
