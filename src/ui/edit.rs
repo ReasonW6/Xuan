@@ -18,7 +18,7 @@ use super::loader::{Original, Request};
 use super::look::{is_code, is_picture};
 use super::motion::{FAST, SMOOTH};
 use super::overlay::{Dialog, DialogKind};
-use super::preview::{AROUND, Preview, picture_radius};
+use super::preview::{AROUND, picture_radius};
 use super::sketch::{Area, Point, Sketch, Step, arrow, frame};
 use super::widgets::{BUTTON, Button, CARET, MARGIN};
 use super::{Event, KeyPress};
@@ -709,12 +709,11 @@ impl App {
             self.shrink(growth);
         }
         self.view = View::List;
+        self.preview = None;
         if from == View::Preview
             && let Some(entry) = self.entry(id).cloned()
-            && let missing = self.files_missing(&entry)
-            && let Ok(preview) = Preview::load(&self.store, &entry, missing)
+            && self.load_preview(&entry)
         {
-            self.preview = Some(preview);
             self.view = View::Preview;
         }
         self.set_focus(self.page_focus());

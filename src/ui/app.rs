@@ -232,7 +232,8 @@ pub struct App {
     pub file_icons: HashMap<PathBuf, Option<Bitmap>>,
     pub pictures: HashMap<i64, ListPicture>,
     pub missing: HashMap<i64, bool>,
-    pub requested: HashSet<i64>,
+    /// Entries whose files are looked for or were, and the ticket of that request.
+    requested: HashMap<i64, u64>,
     /// Entries whose picture file is being read, and those where that failed.
     pub examined: HashSet<i64>,
     pub unreadable: HashSet<i64>,
@@ -268,8 +269,9 @@ pub struct App {
     pub busy: bool,
     /// The panel stays open when the user goes on to another window or pastes something.
     pub is_pinned: bool,
-    /// The target is a window that the user went on to while the panel was open.
-    has_new_target: bool,
+    /// Windows that the user went on to while the panel was open, the last one at the end. An
+    /// earlier one takes its place when it is closed.
+    went_to: Vec<HWND>,
     dirty: bool,
     closing: bool,
     finished: bool,
@@ -350,7 +352,7 @@ impl App {
             file_icons: HashMap::new(),
             pictures: HashMap::new(),
             missing: HashMap::new(),
-            requested: HashSet::new(),
+            requested: HashMap::new(),
             examined: HashSet::new(),
             unreadable: HashSet::new(),
             mouse: None,
@@ -374,7 +376,7 @@ impl App {
             interactive: true,
             busy: false,
             is_pinned: false,
-            has_new_target: false,
+            went_to: Vec::new(),
             dirty: true,
             closing: false,
             finished: false,
@@ -427,7 +429,31 @@ impl App {
             .collect();
         for id in copied {
             self.forget(id);
+            let Some(entry) = self.entry(id).filter(|entry| entry.kind == Kind::Files) else {
+                continue;
+            };
+            let entry = entry.clone();
+            for path in entry.preview.lines().map(Path::new) {
+                self.file_icons.remove(path);
+                self.loaded_icons.retain(|(loaded, _)| loaded != path);
+            }
+            if self.preview.as_ref().is_some_and(|open| open.entry == id) {
+                self.load_preview(&entry);
+            }
         }
+    }
+
+    /// Shows an entry in the preview, at the same place if it was there already.
+    pub fn load_preview(&mut self, entry: &Entry) -> bool {
+        let missing = self.files_missing(entry);
+        let Ok(mut preview) = Preview::load(&self.store, entry, missing) else {
+            return false;
+        };
+        if let Some(before) = self.preview.take_if(|open| open.entry == entry.id) {
+            (preview.scroll, preview.height) = (before.scroll, before.height);
+        }
+        self.preview = Some(preview);
+        true
     }
 
     /// What was copied again after it had been deleted is there again.
@@ -953,8 +979,8 @@ impl App {
             Event::WentTo(window) => {
                 self.dirty = was_dirty;
                 if paste::is_target(window) {
-                    self.arguments.target = window.0 as isize;
-                    self.has_new_target = true;
+                    self.went_to.retain(|other| *other != window);
+                    self.went_to.push(window);
                 }
             }
             Event::Activated => {
@@ -1533,9 +1559,8 @@ impl App {
             }
             Action::OpenPreview(id) => {
                 if let Some(entry) = self.entry(id).cloned() {
-                    let missing = self.files_missing(&entry);
-                    self.preview = Preview::load(&self.store, &entry, missing).ok();
-                    if self.preview.is_some() {
+                    self.preview = None;
+                    if self.load_preview(&entry) {
                         self.set_focus(None);
                         self.view = View::Preview;
                     }
@@ -1698,10 +1723,8 @@ impl App {
             self.hide();
             self.finished = true;
         }
-        let mut target = self.arguments.target();
-        if self.is_pinned || self.has_new_target {
-            target = paste::still_there(target);
-        }
+        let target = self.target(paste::is_shown);
+        let target = target.unwrap_or_else(paste::first_window);
         if !target.is_invalid() && paste::focus(target) && win::accepts_input_from_us(target) {
             paste::send_paste();
         } else {
@@ -1919,8 +1942,10 @@ impl App {
                 }
                 Loaded::Open(ticket, picture) => self.picture_opened(ticket, picture),
                 Loaded::Saved(ticket, picture) => self.picture_saved(ticket, picture),
-                Loaded::MissingFiles(id, missing) => {
-                    self.missing.insert(id, missing);
+                Loaded::MissingFiles(ticket, id, missing) => {
+                    if self.requested.get(&id) == Some(&ticket) {
+                        self.missing.insert(id, missing);
+                    }
                 }
                 Loaded::Task(Done::ExplorerRestarted(result)) => self.explorer_restarted(result),
                 Loaded::Task(Done::AdminMode(enabled, result)) => {
@@ -1940,6 +1965,16 @@ impl App {
                 self.dirty = true;
             }
         }
+    }
+
+    /// The window to paste into. `None` if the user has closed or hidden all that are known.
+    fn target(&self, is_shown: impl Fn(HWND) -> bool) -> Option<HWND> {
+        let first = self.arguments.target();
+        if !self.is_pinned && self.went_to.is_empty() {
+            return Some(first);
+        }
+        let mut windows = self.went_to.iter().rev().copied().chain([first]);
+        windows.find(|window| is_shown(*window))
     }
 
     /// An entry became one with another. What the user does with it goes on with that one.
@@ -2018,7 +2053,10 @@ impl App {
     pub fn file_icon(&mut self, canvas: &Canvas, path: &std::path::Path) -> Option<Bitmap> {
         for (path, pixels) in std::mem::take(&mut self.loaded_icons) {
             let icon = pixels.and_then(|pixels| canvas.create_bitmap(&pixels).ok());
-            self.file_icons.insert(path, icon);
+            // An older request can fail later, when the file has come back meanwhile.
+            if icon.is_some() || !matches!(self.file_icons.get(&path), Some(Some(_))) {
+                self.file_icons.insert(path, icon);
+            }
         }
         if let Some(icon) = self.file_icons.get(path) {
             return icon.clone();
@@ -2032,9 +2070,12 @@ impl App {
         if entry.kind != Kind::Files {
             return false;
         }
-        if self.requested.insert(entry.id) {
+        if !self.requested.contains_key(&entry.id) {
+            let ticket = self.ticket();
+            self.requested.insert(entry.id, ticket);
             let files = entry.preview.lines().map(PathBuf::from).collect();
-            self.loader.request(Request::MissingFiles(entry.id, files));
+            let request = Request::MissingFiles(ticket, entry.id, files);
+            self.loader.request(request);
         }
         self.missing.get(&entry.id).copied().unwrap_or(false)
     }
@@ -2280,11 +2321,30 @@ pub mod tests {
             assert!(!app.closing && !app.is_finished());
             // It pastes into the window that was used last.
             app.handle(Event::WentTo(window));
-            assert_eq!(app.arguments.target, 0, "nobody works in a hidden window");
+            assert!(app.went_to.is_empty(), "nobody works in a hidden window");
 
             app.perform(Action::PinPanel);
             app.handle(Event::Deactivated);
             assert!(app.closing);
+        });
+    }
+
+    #[test]
+    fn a_window_that_is_gone_is_replaced_by_the_one_before() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-target", window, None);
+            let [first, second, third] = [1, 2, 3].map(|window| HWND(window as *mut _));
+            app.arguments.target = 1;
+            // Nothing says that the user left the window where they opened the panel.
+            assert_eq!(app.target(|_| false), Some(first));
+            app.went_to = vec![second, third];
+            for is_pinned in [false, true] {
+                app.is_pinned = is_pinned;
+                assert_eq!(app.target(|_| true), Some(third));
+                assert_eq!(app.target(|window| window != third), Some(second));
+                assert_eq!(app.target(|window| window == first), Some(first));
+                assert_eq!(app.target(|_| false), None);
+            }
         });
     }
 
@@ -2341,14 +2401,24 @@ pub mod tests {
             is_missing(&mut app);
             wait_until(&mut app, |app| app.missing.contains_key(&id));
             assert!(is_missing(&mut app));
+            app.perform(Action::OpenPreview(id));
+            app.file_icons.insert(file.clone(), None);
+            let late = app.requested[&id];
 
             std::fs::write(&file, "back").unwrap();
             // Nothing was copied, so nothing is looked for.
             app.load().unwrap();
             assert!(is_missing(&mut app));
             app.store.add(&entry(), None, 3, limit).unwrap();
+            app.preview.as_mut().unwrap().scroll = 7.0;
             app.load().unwrap();
-            is_missing(&mut app);
+            assert!(app.file_icons.is_empty());
+            let preview = app.preview.as_ref().unwrap();
+            assert!(preview.scroll == 7.0 && !preview.shows_missing_files());
+            assert_ne!(
+                app.requested[&id], late,
+                "an answer to the first request is ignored"
+            );
             wait_until(&mut app, |app| app.missing.contains_key(&id));
             assert!(!is_missing(&mut app));
         });

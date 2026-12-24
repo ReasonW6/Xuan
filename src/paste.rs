@@ -88,7 +88,7 @@ pub fn target_window() -> HWND {
 }
 
 /// The window in front of all others in which the user can work.
-fn first_window() -> HWND {
+pub fn first_window() -> HWND {
     let mut found = HWND::default();
     unsafe {
         let _ = EnumWindows(Some(find_window), LPARAM((&raw mut found) as isize));
@@ -96,18 +96,9 @@ fn first_window() -> HWND {
     found
 }
 
-/// The window itself, or another one if it has been closed or hidden since the user went there.
-pub fn still_there(window: HWND) -> HWND {
-    if is_shown(window) {
-        window
-    } else {
-        first_window()
-    }
-}
-
 /// Whether there is something to see of a window. Those of Store apps can be cloaked instead of
 /// hidden.
-fn is_shown(window: HWND) -> bool {
+pub fn is_shown(window: HWND) -> bool {
     unsafe {
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);

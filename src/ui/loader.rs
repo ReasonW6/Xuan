@@ -77,8 +77,8 @@ pub enum Request {
     Open(u64, Original),
     /// A picture that was changed, to put it into the history.
     Save(u64, Pixels),
-    /// Which files of an entry no longer exist.
-    MissingFiles(i64, Vec<PathBuf>),
+    /// Whether files of an entry no longer exist.
+    MissingFiles(u64, i64, Vec<PathBuf>),
     /// Anything else that takes long; the result is passed on.
     Task(Box<dyn FnOnce() -> Done + Send>),
 }
@@ -173,7 +173,7 @@ pub enum Loaded {
     View(u64, Option<View>),
     Open(u64, std::result::Result<Pixels, &'static str>),
     Saved(u64, Result<NewEntry>),
-    MissingFiles(i64, bool),
+    MissingFiles(u64, i64, bool),
     Task(Done),
 }
 
@@ -193,7 +193,7 @@ impl Request {
         let files = match self {
             Self::View { path, .. } | Self::Open(_, Original::File(path)) => slice::from_ref(path),
             Self::PictureFile(_, path, _) | Self::FileIcon(path) => slice::from_ref(path),
-            Self::MissingFiles(_, files) => files,
+            Self::MissingFiles(_, _, files) => files,
             _ => &[],
         };
         match self {
@@ -254,8 +254,8 @@ impl Request {
             } => Loaded::View(ticket, View::read(&path, expected, size).ok()),
             Self::Open(ticket, original) => Loaded::Open(ticket, open(&original)),
             Self::Save(ticket, pixels) => Loaded::Saved(ticket, picture_from_pixels(pixels)),
-            Self::MissingFiles(id, files) => {
-                Loaded::MissingFiles(id, !files.iter().all(|file| exists(file)))
+            Self::MissingFiles(ticket, id, files) => {
+                Loaded::MissingFiles(ticket, id, !files.iter().all(|file| exists(file)))
             }
             Self::Task(task) => Loaded::Task(task()),
         }
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(open(share()).lane(), Lane::Separate);
         assert_eq!(open(local()).lane(), Lane::Large);
         assert_eq!(Request::Open(1, Original::Data(vec![])).lane(), Lane::Large);
-        let missing = |files| Request::MissingFiles(1, files).lane();
+        let missing = |files| Request::MissingFiles(1, 1, files).lane();
         assert_eq!(missing(vec![local(), share()]), Lane::Separate);
         assert_eq!(missing(vec![local()]), Lane::Quick);
         let pixels = Pixels {

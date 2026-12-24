@@ -239,6 +239,11 @@ impl Preview {
         picture.loaded = view.pixels;
     }
 
+    #[cfg(test)]
+    pub fn shows_missing_files(&self) -> bool {
+        matches!(&self.body, Body::Files(files, _) if files.iter().any(|file| !file.exists))
+    }
+
     fn new(entry: i64, body: Body, details: String) -> Self {
         Self {
             entry,
