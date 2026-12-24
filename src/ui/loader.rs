@@ -4,6 +4,7 @@
 //! files and missing files carry the ticket of their request, so that late ones can be told from
 //! those that still are awaited.
 
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -80,6 +81,8 @@ pub enum Request {
     Save(u64, Pixels),
     /// Whether files of an entry no longer exist.
     MissingFiles(u64, i64, Vec<PathBuf>),
+    /// What the preview tells about each of several files.
+    Files(u64, Vec<PathBuf>),
     /// Anything else that takes long; the result is passed on.
     Task(Box<dyn FnOnce() -> Done + Send>),
 }
@@ -175,6 +178,8 @@ pub enum Loaded {
     Open(u64, std::result::Result<Pixels, &'static str>),
     Saved(u64, Result<NewEntry>),
     MissingFiles(u64, i64, bool),
+    /// `None` for those that do not exist.
+    Files(u64, Vec<Option<Metadata>>),
     Task(Done),
 }
 
@@ -197,7 +202,7 @@ impl Request {
         let files = match self {
             Self::View { path, .. } | Self::Open(_, Original::File(path)) => slice::from_ref(path),
             Self::PictureFile(_, _, path, _) | Self::FileIcon(_, path) => slice::from_ref(path),
-            Self::MissingFiles(_, _, files) => files,
+            Self::MissingFiles(_, _, files) | Self::Files(_, files) => files,
             _ => &[],
         };
         match self {
@@ -261,6 +266,10 @@ impl Request {
             Self::Save(ticket, pixels) => Loaded::Saved(ticket, picture_from_pixels(pixels)),
             Self::MissingFiles(ticket, id, files) => {
                 Loaded::MissingFiles(ticket, id, !files.iter().all(|file| exists(file)))
+            }
+            Self::Files(ticket, files) => {
+                let look = |file: &PathBuf| std::fs::symlink_metadata(file).ok();
+                Loaded::Files(ticket, files.iter().map(look).collect())
             }
             Self::Task(task) => Loaded::Task(task()),
         }

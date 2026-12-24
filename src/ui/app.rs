@@ -430,16 +430,21 @@ impl App {
             .map(|entry| entry.id)
             .collect();
         for id in copied {
-            self.forget(id);
-            let file_entry = self.entry(id).filter(|entry| entry.kind == Kind::Files);
-            if let Some(entry) = file_entry.cloned() {
-                for path in self.files(&entry) {
-                    self.file_icons.remove(&path);
-                }
-            }
-            // A text can have come with another format this time.
-            self.refresh_preview(id);
+            // Not only files: a text can have come with another format this time.
+            self.look_again(id);
         }
+    }
+
+    /// Finds out everything about an entry once more.
+    fn look_again(&mut self, id: i64) {
+        self.forget(id);
+        let file_entry = self.entry(id).filter(|entry| entry.kind == Kind::Files);
+        if let Some(entry) = file_entry.cloned() {
+            for path in self.files(&entry) {
+                self.file_icons.remove(&path);
+            }
+        }
+        self.refresh_preview(id);
     }
 
     /// Loads the preview again if it shows this entry, of which something else is known now.
@@ -503,6 +508,9 @@ impl App {
         };
         if let Some(before) = self.preview.take_if(|open| open.entry == entry.id) {
             preview.go_on_from(before);
+        }
+        if let Some(request) = preview.request(self.ticket()) {
+            self.loader.request(request);
         }
         self.preview = Some(preview);
         true
@@ -1774,19 +1782,14 @@ impl App {
             Ok(None) => return self.notify("这个条目已经不在了"),
             Err(error) => return self.notify(error.to_string()),
         };
-        let is_missing = content.has_missing_files();
-        let was_missing = self.missing.get(&id) == Some(&true);
-        if is_missing || was_missing {
-            self.missing.insert(id, is_missing);
-            // The preview would look for each of several files, and a drive that is gone takes
-            // seconds to answer for every one of them.
-            let files = &content.files;
-            if files.len() == 1 || !files.iter().any(|file| clipboard::is_on_network(file)) {
-                self.refresh_preview(id);
-            }
-        }
-        if is_missing {
+        if content.has_missing_files() {
+            self.missing.insert(id, true);
+            self.refresh_preview(id);
             return self.notify("原文件已移动或删除，无法粘贴");
+        }
+        // Their paths can be pasted as text whether they are there or not.
+        if !content.files.is_empty() && self.missing.get(&id) == Some(&true) {
+            self.look_again(id);
         }
         if let Err(error) = clipboard::write(&content) {
             return self.notify(format!("无法写入剪贴板：{error}"));
@@ -2030,6 +2033,11 @@ impl App {
                     if is_single && was_missing != missing {
                         self.refresh_preview(id);
                     }
+                }
+            }
+            Loaded::Files(ticket, files) => {
+                if let Some(preview) = &mut self.preview {
+                    preview.files_loaded(ticket, files);
                 }
             }
             Loaded::Task(Done::ExplorerRestarted(result)) => self.explorer_restarted(result),
@@ -2756,10 +2764,78 @@ pub mod tests {
             app.perform(Action::PinPanel);
             app.perform(Action::Paste(id));
             assert!(app.preview.as_ref().unwrap().shows_missing_files());
+            // The paths alone say nothing about the files.
+            app.paste(id, true);
+            assert!(app.missing[&id]);
+            assert!(app.preview.as_ref().unwrap().shows_missing_files());
             std::fs::write(&files[1], "back").unwrap();
             app.perform(Action::Paste(id));
             assert!(!app.preview.as_ref().unwrap().shows_missing_files());
-            assert!(!app.missing[&id]);
+            assert!(!app.missing.contains_key(&id));
+        });
+    }
+
+    #[test]
+    fn a_picture_file_that_is_back_is_read_after_it_was_pasted() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-paste-back", window, None);
+            let file = test_dir("app-paste-back-file").join("a.png");
+            let content = Content {
+                files: vec![file.clone()],
+                ..Default::default()
+            };
+            let entry = content.into_entry().unwrap().unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            app.perform(Action::PinPanel);
+            app.perform(Action::OpenPreview(id));
+            app.missing.insert(id, true);
+            app.examined.clear();
+            app.unreadable.insert(id);
+            let pixels = Pixels {
+                width: 2,
+                height: 2,
+                data: vec![255; 16],
+            };
+            std::fs::write(&file, image::encode_png(&pixels).unwrap()).unwrap();
+            app.perform(Action::Paste(id));
+            assert!(app.unreadable.is_empty() && app.examined.contains_key(&id));
+        });
+    }
+
+    #[test]
+    fn the_preview_does_not_wait_for_files_that_are_far_away() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-far-files", window, None);
+            // Paths in this form begin like those on a server.
+            let folder = test_dir("app-far-files-folder").canonicalize().unwrap();
+            let files = ["a.txt", "b.txt"].map(|name| folder.join(name));
+            assert!(clipboard::is_on_network(&files[0]));
+            std::fs::write(&files[0], "text").unwrap();
+            let content = Content {
+                files: files.to_vec(),
+                ..Default::default()
+            };
+            let entry = content.into_entry().unwrap().unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            app.perform(Action::PinPanel);
+            let shows_missing = |app: &App| app.preview.as_ref().unwrap().shows_missing_files();
+            app.perform(Action::OpenPreview(id));
+            assert!(!shows_missing(&app));
+            app.take(Loaded::Files(0, vec![None, None]));
+            assert!(!shows_missing(&app), "nobody waits for this answer");
+            wait_until(&mut app, shows_missing);
+
+            // What is known stays until there is another answer.
+            app.perform(Action::Paste(id));
+            assert!(shows_missing(&app));
+            std::fs::write(&files[1], "back").unwrap();
+            app.perform(Action::Paste(id));
+            assert!(shows_missing(&app));
+            wait_until(&mut app, |app| !shows_missing(app));
         });
     }
 

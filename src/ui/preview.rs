@@ -124,6 +124,10 @@ pub struct Preview {
     pub height: f32,
     body: Body,
     details: String,
+    /// The files are too far away to look at them here. The loader has to.
+    is_waiting: bool,
+    /// The ticket of the request for that.
+    asked: Option<u64>,
 }
 
 impl Preview {
@@ -198,36 +202,18 @@ impl Preview {
             }
             Kind::Files => {
                 let list = payload(Format::Files)?.map(text).unwrap_or_default();
-                // Folders do not tell how large they are.
-                let mut total = Some(0);
-                let files: Vec<_> = list
-                    .lines()
-                    .map(|line| {
-                        let path = Path::new(line);
-                        // A single file was looked for already. It may be far away.
-                        if entry.length == 1 && (missing || is_on_network(path)) {
-                            return ListedFile::new(path, !missing, None);
-                        }
-                        let metadata = symlink_metadata(path).ok();
-                        let size = metadata.as_ref().filter(|file| file.is_file());
-                        total = total.zip(size).map(|(total, file)| total + file.len());
-                        ListedFile::new(path, metadata.is_some(), metadata)
-                    })
-                    .collect();
-                let missing = files.iter().filter(|file| !file.exists).count();
-                let folder = files.first().and_then(|file| file.path.parent());
-                let folder = folder.filter(|folder| {
-                    let mut files = files.iter();
-                    files.all(|file| file.path.parent() == Some(folder))
-                });
-                let folder = folder.map(Path::to_owned);
-                // The size of a single file is beside it.
-                let details = match total {
-                    _ if missing > 0 && files.len() > 1 => format!("{missing} 个已失效"),
-                    Some(total) if files.len() > 1 => format!("共 {}", format_size(total as i64)),
-                    _ => String::new(),
-                };
-                (Body::Files(files, folder), details)
+                let paths = || list.lines().map(Path::new);
+                // A single file is looked for anyway, and this is loaded again after that.
+                let is_missing = entry.length == 1 && missing;
+                if is_missing || paths().any(is_on_network) {
+                    let files = paths().map(|path| ListedFile::new(path, !is_missing, None));
+                    let body = list_files(files.collect());
+                    return Ok(Self {
+                        is_waiting: entry.length > 1,
+                        ..Self::new(entry.id, body, String::new())
+                    });
+                }
+                describe_files(paths().map(|path| (path, symlink_metadata(path).ok())))
             }
         };
         Ok(Self::new(entry.id, body, details))
@@ -249,6 +235,29 @@ impl Preview {
             picture.is_old = false;
         }
         picture.loaded = view.pixels;
+    }
+
+    /// What the loader has to find out for this.
+    pub fn request(&mut self, ticket: u64) -> Option<Request> {
+        let Body::Files(files, _) = &self.body else {
+            return None;
+        };
+        if !std::mem::take(&mut self.is_waiting) {
+            return None;
+        }
+        self.asked = Some(ticket);
+        let files = files.iter().map(|file| file.path.clone());
+        Some(Request::Files(ticket, files.collect()))
+    }
+
+    /// The loader has looked at the files.
+    pub fn files_loaded(&mut self, ticket: u64, metadata: Vec<Option<Metadata>>) {
+        if let Body::Files(files, _) = &self.body
+            && self.asked == Some(ticket)
+        {
+            let paths = files.iter().map(|file| file.path.as_path());
+            (self.body, self.details) = describe_files(paths.zip(metadata));
+        }
     }
 
     #[cfg(test)]
@@ -275,14 +284,29 @@ impl Preview {
         if discriminant(&self.body) == discriminant(&before.body) {
             (self.scroll, self.height) = (before.scroll, before.height);
         }
-        if let (Body::Image(picture), Body::Image(old)) = (&mut self.body, before.body)
-            && picture.small.is_some()
-            && (&picture.small, picture.size) == (&old.small, old.size)
-            && old.bitmap.is_some()
-        {
-            // It is sharper than the small version, which would be seen until the file was read.
-            (picture.bitmap, picture.is_old, picture.loaded) = (old.bitmap, true, None);
-            self.details = before.details;
+        match (&mut self.body, before.body) {
+            (Body::Image(picture), Body::Image(old))
+                if picture.small.is_some()
+                    && (&picture.small, picture.size) == (&old.small, old.size)
+                    && old.bitmap.is_some() =>
+            {
+                // It is sharper than the small version, which would be seen until the file was
+                // read.
+                (picture.bitmap, picture.is_old, picture.loaded) = (old.bitmap, true, None);
+                self.details = before.details;
+            }
+            (Body::Files(files, _), Body::Files(old, folder))
+                if self.is_waiting
+                    && files
+                        .iter()
+                        .map(|file| &file.path)
+                        .eq(old.iter().map(|file| &file.path)) =>
+            {
+                // What was known about them stays until there is an answer.
+                self.body = Body::Files(old, folder);
+                self.details = before.details;
+            }
+            _ => {}
         }
     }
 
@@ -293,8 +317,42 @@ impl Preview {
             height: 0.0,
             body,
             details,
+            is_waiting: false,
+            asked: None,
         }
     }
+}
+
+/// Files that exist have metadata.
+fn describe_files<'a>(files: impl Iterator<Item = (&'a Path, Option<Metadata>)>) -> (Body, String) {
+    // Folders do not tell how large they are.
+    let mut total = Some(0);
+    let files: Vec<_> = files
+        .map(|(path, metadata)| {
+            let size = metadata.as_ref().filter(|file| file.is_file());
+            total = total.zip(size).map(|(total, file)| total + file.len());
+            ListedFile::new(path, metadata.is_some(), metadata)
+        })
+        .collect();
+    let missing = files.iter().filter(|file| !file.exists).count();
+    // The size of a single file is beside it.
+    let details = match total {
+        _ if files.len() == 1 => String::new(),
+        _ if missing > 0 => format!("{missing} 个已失效"),
+        Some(total) => format!("共 {}", format_size(total as i64)),
+        None => String::new(),
+    };
+    (list_files(files), details)
+}
+
+fn list_files(files: Vec<ListedFile>) -> Body {
+    let folder = files.first().and_then(|file| file.path.parent());
+    let folder = folder.filter(|folder| {
+        let mut files = files.iter();
+        files.all(|file| file.path.parent() == Some(folder))
+    });
+    let folder = folder.map(Path::to_owned);
+    Body::Files(files, folder)
 }
 
 pub fn format_size(bytes: i64) -> String {

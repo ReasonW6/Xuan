@@ -374,12 +374,14 @@ impl Store {
 
     /// An entry that was just changed may be the oldest one, but must not vanish because of that.
     fn enforce_but_keep(&mut self, changed: Option<i64>, limit: Limit) -> Result<()> {
+        // The other process may copy one of them again, which must not happen after this looked.
+        let transaction = self.database.transaction()?;
         let mut doomed = Vec::new();
         {
             let sql = format!(
                 "SELECT id, size FROM entry WHERE {TEMPORARY} ORDER BY id IS ?1 DESC, time DESC"
             );
-            let mut statement = self.database.prepare(&sql)?;
+            let mut statement = transaction.prepare(&sql)?;
             let mut rows = statement.query([changed])?;
             let (mut count, mut bytes, mut full) = (0, 0, false);
             while let Some(row) = rows.next()? {
@@ -391,9 +393,17 @@ impl Store {
                 }
             }
         }
-        self.delete(&doomed)
+        if doomed.is_empty() {
+            return Ok(());
+        }
+        for id in doomed {
+            transaction.execute("DELETE FROM entry WHERE id = ?1", [id])?;
+        }
+        transaction.commit()?;
+        self.release_space()
     }
 
+    #[cfg(test)]
     pub fn delete(&mut self, entries: &[i64]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
