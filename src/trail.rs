@@ -49,15 +49,16 @@ pub struct Marks {
 }
 
 impl Marks {
-    /// Those of what Xuan writes, which may be all of an entry with this fingerprint.
+    /// Those of what Xuan writes, which may come from an entry with this fingerprint.
     pub fn of(content: &Content, entry: Option<Fingerprint>, key: &Key) -> Result<Self> {
         let text = || {
             let text = content.text.as_ref();
             text.map(|text| Content::text_fingerprint(text, key))
         };
         let files = (!content.files.is_empty()).then(|| content.files_fingerprint(key));
+        let picture = content.first_picture.or(entry);
         Ok(Self {
-            content: entry.map(Ok).or_else(text).transpose()?.map(Mark::from),
+            content: picture.map(Ok).or_else(text).transpose()?.map(Mark::from),
             files: files.transpose()?.map(Mark::from),
         })
     }

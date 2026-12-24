@@ -1264,6 +1264,53 @@ mod tests {
         });
     }
 
+    #[test]
+    fn the_first_picture_of_an_animation_is_no_copy_when_a_tool_puts_it_back() {
+        with_private_clipboard(|window| {
+            let pixels = [0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0];
+            let frame = [&[0x21, 0xF9, 4, 0, 10, 0, 0, 0][..], &pixels].concat();
+            let head = b"GIF89a\x01\0\x01\0\xF0\0\0\0\0\0\xFF\xFF\xFF";
+            for (count, is_sequence) in [(1, false), (2, false), (2, true)] {
+                let name = format!("recorder-animation-{count}-{is_sequence}");
+                let (mut listener, mut worker) = (listener(), worker(&name, window));
+                let file = test_dir(&format!("{name}-file")).join("moving.gif");
+                let gif = [&head[..], &frame.repeat(count), &[0x3B]].concat();
+                std::fs::write(&file, gif).unwrap();
+                let mut list = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+                list.extend(units(&file.to_string_lossy()));
+                list.extend([0, 0]);
+                copy_all_from(window, &[(15, &list)]);
+                let source = by_user("C:\\explorer.exe");
+                note(&mut listener, &mut worker, source, now_ms());
+                let before = recorded(&worker);
+
+                std::fs::remove_file(&file).unwrap();
+                let (content, marks) = if is_sequence {
+                    let (content, marks, _) = worker.next_content().unwrap().unwrap();
+                    (content, marks)
+                } else {
+                    let (_lock, store) = worker.open().unwrap();
+                    let id = store.entries().unwrap()[0].id;
+                    let content = Content::load(&store, id, false).unwrap().unwrap();
+                    let fingerprint = store.fingerprint(id).unwrap();
+                    let marks = Marks::of(&content, fingerprint, store.key()).unwrap();
+                    (content, marks)
+                };
+                clipboard::write(&content).unwrap();
+                let start = now_ms();
+                worker.trail.add(Seen::ours(marks, start));
+                copy("typed");
+                note(&mut listener, &mut worker, by_tool(), start + 1000);
+                let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+                copy_all_from(window, &[(png, &content.png.unwrap())]);
+                note(&mut listener, &mut worker, by_tool(), start + 1300);
+                let after = recorded(&worker);
+                assert_eq!(after[0], entry("typed", "typist", start + 1000));
+                assert_eq!(after[1..], before);
+            }
+        });
+    }
+
     /// Keeps the clipboard open for longer than Xuan tries to read it.
     fn while_nobody_can_read<T>(action: impl FnOnce() -> T) -> T {
         use windows::Win32::System::StationsAndDesktops::{

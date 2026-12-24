@@ -91,6 +91,9 @@ pub struct Content {
     pub original: Option<Vec<u8>>,
     /// How that file was when it was copied.
     pub stamp: Option<Stamp>,
+    /// What an entry is known by whose content this is not: of an animation without its file, only
+    /// the first picture can be pasted.
+    pub first_picture: Option<Fingerprint>,
 }
 
 /// Size and time of a file, which differ after it was changed.
@@ -803,6 +806,10 @@ impl Content {
             }
         }
         if let Some(original) = original.filter(|_| content.files.is_empty()) {
+            if image::has_more_frames(&original) {
+                let picture = entry_of_pixels(&image::decode(&original)?, store.key())?;
+                content.first_picture = Some(picture.fingerprint);
+            }
             content.png = Some(image::to_png(original)?);
         }
         let empty = content.text.is_none() && content.files.is_empty() && content.png.is_none();
