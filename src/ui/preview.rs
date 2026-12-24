@@ -327,11 +327,13 @@ impl Preview {
         })
     }
 
-    /// The loader has read the text.
-    pub fn text_loaded(&mut self, ticket: u64, text: Text) {
+    /// The loader has read the text. Without it, the beginning stays.
+    pub fn text_loaded(&mut self, ticket: u64, text: Result<Text>) -> Result<()> {
         if self.asked == Some(ticket) {
+            let text = text?;
             (self.body, self.details) = (text.page.into(), text.details);
         }
+        Ok(())
     }
 
     /// The loader has looked at the files.

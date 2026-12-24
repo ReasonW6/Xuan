@@ -2153,12 +2153,13 @@ impl App {
             Loaded::PictureFile(ticket, id, picture) => {
                 self.read_pictures.push((ticket, id, picture));
             }
-            Loaded::Text(ticket, Ok(text)) => {
-                if let Some(preview) = &mut self.preview {
-                    preview.text_loaded(ticket, text);
-                }
+            Loaded::Text(ticket, text) => {
+                let result = match &mut self.preview {
+                    Some(preview) => preview.text_loaded(ticket, text),
+                    None => Ok(()),
+                };
+                self.report(result);
             }
-            Loaded::Text(_, Err(error)) => self.notify(error.to_string()),
             Loaded::View(ticket, view) => {
                 if let (Some(preview), Some(view)) = (&mut self.preview, view) {
                     preview.picture_loaded(ticket, view);
