@@ -537,12 +537,10 @@ impl App {
             return;
         }
         // The edge of the panel itself is for changing its size.
-        let track = rect(
-            area.right() - BORDER - 10.0,
-            area.y + 6.0,
-            10.0,
-            area.height - 14.0,
-        );
+        let top = area.y + 6.0;
+        // A round corner is as well.
+        let bottom = (area.bottom() - 8.0).min(self.frame.height - self.theme.corner);
+        let track = rect(area.right() - BORDER - 10.0, top, 10.0, bottom - top);
         let length = (track.height * area.height / height).max(32.0);
         let progress = (scroll / (height - area.height)).clamp(0.0, 1.0);
         let y = track.y + (track.height - length) * progress;

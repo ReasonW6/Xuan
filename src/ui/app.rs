@@ -2005,7 +2005,7 @@ pub mod tests {
     }
 
     /// One on a window that is never shown.
-    fn hidden_canvas() -> Canvas {
+    pub fn hidden_canvas() -> Canvas {
         let area = RECT {
             right: 380,
             bottom: 560,

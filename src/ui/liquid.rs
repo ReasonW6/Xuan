@@ -547,7 +547,8 @@ impl App {
     ) -> Slide {
         let spring = if is_dragged { DRAG } else { SLIDE };
         let motion = &mut self.motion;
-        let mut swing = |part: &str, goal| motion.swing((name, part), goal, goal, spring);
+        // Tabs of another material have an "x" and a "width", which are not the same.
+        let mut swing = |part: &str, goal| motion.swing((name, "slip", part), goal, goal, spring);
         let (width, height) = (swing("width", target.width), swing("height", target.height));
         let goal = (
             target.x + target.width / 2.0,
@@ -943,6 +944,8 @@ impl Touch {
 mod tests {
     use super::super::app::tests::glass_app;
     use super::super::create_window;
+    use super::super::motion::Motion;
+    use super::super::widgets::Tab;
     use super::*;
     use crate::settings::{Material, Settings, Theme as Choice};
     use crate::win::with_private_clipboard;
@@ -962,6 +965,32 @@ mod tests {
                 assert_eq!(slide.area.y, 262.0);
                 assert!(slide.pose.aim.1 * side > 0.5, "{:?}", slide.pose.aim);
             }
+        });
+    }
+
+    #[test]
+    fn the_slip_of_tabs_stays_in_place_when_they_become_glass() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("liquid-tabs", window);
+            app.motion = Motion::always();
+            let hidden = create_window(Default::default()).unwrap();
+            let device = Canvas::create_device().unwrap();
+            let mut canvas = Canvas::new(device, hidden, (380, 560), 1.0).unwrap();
+            let tabs = || {
+                [(12.0, "外观"), (100.0, "系统")].map(|(x, label)| Tab {
+                    area: rect(x, 64.0, 80.0, 28.0),
+                    label: label.to_owned(),
+                    action: Action::Back,
+                    opens: false,
+                    padding: 8.0,
+                })
+            };
+            app.motion.begin();
+            app.theme.glass = false;
+            app.draw_tabs(&mut canvas, "tabs", tabs().into(), 0);
+            app.motion.begin();
+            let slide = app.slide(&canvas, "tabs", (tabs()[0].area, 0.0), false, false);
+            assert_eq!(slide.area, tabs()[0].area);
         });
     }
 

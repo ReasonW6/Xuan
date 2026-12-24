@@ -458,7 +458,10 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::app::tests::{glass_app, hidden_canvas};
+    use super::super::canvas::Backdrop;
     use super::*;
+    use crate::win::with_private_clipboard;
 
     const FRAME: Frame = Frame {
         width: 380.0,
@@ -501,6 +504,31 @@ mod tests {
             let opposite = (FRAME.width - x, FRAME.height - y);
             assert_eq!(FRAME.edges_at(opposite, 26.0), (1, 1), "{x} {y}");
         }
+    }
+
+    #[test]
+    fn the_scrollbar_ends_before_a_round_corner() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("frame-scrollbar", window);
+            let mut canvas = hidden_canvas();
+            let list = app.frame.list();
+            for height in [700.0, 40_000.0] {
+                app.hits.clear();
+                canvas
+                    .frame(Backdrop::Glass(app.theme.corner), |canvas| {
+                        app.draw_scrollbar(canvas, list, height - list.height, height);
+                    })
+                    .unwrap();
+                let is_thumb = |hit: &&(Rect, Action)| hit.1 == Action::Scrollbar;
+                let (thumb, _) = app.hits.iter().find(is_thumb).unwrap();
+                assert!(thumb.bottom() > list.bottom() - 40.0);
+                for x in [thumb.x, thumb.right() - 4.0, thumb.right() - 0.1] {
+                    for y in [thumb.y, thumb.bottom() - 10.0, thumb.bottom() - 0.1] {
+                        assert_eq!(app.edges((x, y)), (0, 0), "{x} {y}");
+                    }
+                }
+            }
+        });
     }
 
     #[test]

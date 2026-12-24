@@ -349,6 +349,8 @@ pub struct Canvas {
     stills: HashMap<u64, Bitmap>,
     /// The surface that is drawn on right now, unless that is something else for a moment.
     content: Option<ID3D11Texture2D>,
+    /// Whether what is drawn is kept to be drawn later.
+    records: bool,
     /// In device pixels.
     clips: Vec<RECT>,
     layouts: HashMap<u64, Layout>,
@@ -470,6 +472,7 @@ impl Canvas {
                 panel: None,
                 stills: HashMap::new(),
                 content: None,
+                records: false,
                 clips: Vec::new(),
                 layouts: HashMap::new(),
                 scale,
@@ -763,7 +766,9 @@ impl Canvas {
             let target = self.context.GetTarget()?;
             let list = self.context.CreateCommandList()?;
             self.context.SetTarget(&list);
+            let before = std::mem::replace(&mut self.records, true);
             draw(self);
+            self.records = before;
             self.context.SetTarget(&target);
             list.Close()?;
             Ok(list)
@@ -1237,6 +1242,12 @@ impl Canvas {
     }
 
     pub fn draw_layout(&self, layout: &Layout, x: f32, y: f32, color: Color) {
+        // Direct2D leaves out text that is enlarged and clipped if it draws it later. A layout ends
+        // after its last line anyway.
+        let mut options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        if !self.records {
+            options |= D2D1_DRAW_TEXT_OPTIONS_CLIP;
+        }
         unsafe {
             for ink in &self.inks {
                 ink.SetOpacity(self.opacity);
@@ -1245,7 +1256,7 @@ impl Canvas {
                 Vector2 { x, y },
                 &layout.inner,
                 self.with_color(color),
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                options,
             );
         }
     }
@@ -1978,6 +1989,43 @@ mod tests {
             moved.resize(SIZE, 1.5).unwrap();
             let fresh = draw_button(&mut canvas(1.5));
             assert!(draw_button(&mut moved).data == fresh.data);
+        });
+    }
+
+    #[test]
+    fn text_out_of_focus_is_seen_at_any_size() {
+        with_private_clipboard(|_| {
+            for scale in [1.0, 1.5] {
+                let mut canvas = canvas(scale);
+                let mut ink = |factor: f32, blur: f32, is_masked: bool| {
+                    let area = rect(20.0, 20.0, 160.0, 40.0);
+                    let draw = |canvas: &mut Canvas| {
+                        canvas.zoom(factor, (100.0, 40.0), |canvas| {
+                            let draw = |canvas: &mut Canvas| {
+                                let white = Color::hex(0xffffff);
+                                canvas.text("消息 text", Style::Label, area, Align::Start, white);
+                            };
+                            if is_masked {
+                                canvas.masked(area, 4.0, blur, draw);
+                            } else {
+                                canvas.blurred(blur, draw);
+                            }
+                        });
+                    };
+                    let black = Backdrop::Color(Color::hex(0));
+                    canvas.frame(black, draw).unwrap();
+                    let shown = canvas.shown();
+                    shown.data.chunks(4).map(|p| u64::from(p[1])).sum::<u64>()
+                };
+                let sharp = ink(1.0, 0.0, false);
+                assert!(sharp > 0);
+                for factor in [0.9, 1.0, 1.003, 1.03] {
+                    for (blur, is_masked) in [(3.0, false), (3.0, true), (0.0, true)] {
+                        let ink = ink(factor, blur, is_masked);
+                        assert!(ink > sharp / 2, "{scale} {factor} {blur}: {ink} of {sharp}");
+                    }
+                }
+            }
         });
     }
 
