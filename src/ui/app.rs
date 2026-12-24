@@ -30,7 +30,7 @@ use super::preview::Preview;
 use super::sample::Samples;
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
-use super::{Event, Follower, KeyPress, TIMER_TIP, apply_material, screen_around};
+use super::{Event, KeyPress, TIMER_TIP, apply_material, screen_around};
 use crate::arguments::Arguments;
 use crate::clipboard::{self, Content};
 use crate::hint::Hint;
@@ -268,8 +268,8 @@ pub struct App {
     pub busy: bool,
     /// The panel stays open when the user goes on to another window or pastes something.
     pub is_pinned: bool,
-    /// Notices these windows as long as that is so.
-    follower: Option<Follower>,
+    /// The target is a window that the user went on to while the panel was open.
+    has_new_target: bool,
     dirty: bool,
     closing: bool,
     finished: bool,
@@ -374,7 +374,7 @@ impl App {
             interactive: true,
             busy: false,
             is_pinned: false,
-            follower: None,
+            has_new_target: false,
             dirty: true,
             closing: false,
             finished: false,
@@ -390,7 +390,9 @@ impl App {
     pub fn load(&mut self) -> win::Result<()> {
         let selected = self.selected_entry().map(|entry| entry.id);
         let was_first = self.selected == 0;
-        self.entries = self.store.entries()?;
+        let entries = self.store.entries()?;
+        let before = std::mem::replace(&mut self.entries, entries);
+        self.forget_copied_again(&before);
         self.keep_copied_again();
         self.sources = self.store.sources()?;
         self.groups = self.store.groups()?;
@@ -407,6 +409,25 @@ impl App {
             })
             .unwrap_or(0);
         Ok(())
+    }
+
+    /// A file may be back or have changed since the last copy.
+    fn forget_copied_again(&mut self, before: &[Entry]) {
+        let before: HashMap<i64, i64> = before.iter().map(|entry| (entry.id, entry.time)).collect();
+        let is_new = |entry: &&Entry| {
+            before
+                .get(&entry.id)
+                .is_some_and(|time| *time != entry.time)
+        };
+        let copied: Vec<i64> = self
+            .entries
+            .iter()
+            .filter(is_new)
+            .map(|entry| entry.id)
+            .collect();
+        for id in copied {
+            self.forget(id);
+        }
     }
 
     /// What was copied again after it had been deleted is there again.
@@ -933,6 +954,7 @@ impl App {
                 self.dirty = was_dirty;
                 if paste::is_target(window) {
                     self.arguments.target = window.0 as isize;
+                    self.has_new_target = true;
                 }
             }
             Event::Activated => {
@@ -1015,11 +1037,6 @@ impl App {
         if !self.is_pinned {
             self.close();
         }
-    }
-
-    fn toggle_panel_pin(&mut self) {
-        self.is_pinned = !self.is_pinned;
-        self.follower = self.is_pinned.then(Follower::new);
     }
 
     pub fn close(&mut self) {
@@ -1547,7 +1564,7 @@ impl App {
                     self.select_entry(selected);
                 }
             }
-            Action::PinPanel => self.toggle_panel_pin(),
+            Action::PinPanel => self.is_pinned = !self.is_pinned,
             Action::EntryMenu(id) => {
                 let button = self.anchor_of(&Action::EntryMenu(id));
                 self.open_entry_menu(id, (self.up_to_margin(button), button), Align::End);
@@ -1682,7 +1699,7 @@ impl App {
             self.finished = true;
         }
         let mut target = self.arguments.target();
-        if self.is_pinned {
+        if self.is_pinned || self.has_new_target {
             target = paste::still_there(target);
         }
         if !target.is_invalid() && paste::focus(target) && win::accepts_input_from_us(target) {
@@ -2299,6 +2316,41 @@ pub mod tests {
             app.perform(Action::Delete(id));
             app.delete_for_good();
             assert!(app.entries.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_file_that_is_copied_again_is_looked_for_again() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-file-again", window, None);
+            let file = test_dir("app-file-again-file").join("notes.txt");
+            let entry = || {
+                let content = Content {
+                    files: vec![file.clone()],
+                    ..Default::default()
+                };
+                content.into_entry().unwrap().unwrap()
+            };
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry(), None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            let is_missing = |app: &mut App| {
+                let entry = app.entry(id).unwrap().clone();
+                app.files_missing(&entry)
+            };
+            is_missing(&mut app);
+            wait_until(&mut app, |app| app.missing.contains_key(&id));
+            assert!(is_missing(&mut app));
+
+            std::fs::write(&file, "back").unwrap();
+            // Nothing was copied, so nothing is looked for.
+            app.load().unwrap();
+            assert!(is_missing(&mut app));
+            app.store.add(&entry(), None, 3, limit).unwrap();
+            app.load().unwrap();
+            is_missing(&mut app);
+            wait_until(&mut app, |app| app.missing.contains_key(&id));
+            assert!(!is_missing(&mut app));
         });
     }
 

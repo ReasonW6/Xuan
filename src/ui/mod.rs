@@ -92,7 +92,7 @@ pub enum Event {
     Committed(String),
     /// The panel lost the focus.
     Deactivated,
-    /// The user went on to a window of another program. Only a pinned panel hears of it.
+    /// The user went on to a window of another program.
     WentTo(HWND),
     /// The panel got the focus, or the screens changed.
     Activated,
@@ -185,6 +185,8 @@ pub fn run(arguments: Arguments) -> Result<()> {
         });
         let _ = KillTimer(Some(window), TIMER_UNCOVERED);
         app.appear();
+        // Some pages stay open meanwhile, and so does a pinned panel.
+        let _follower = Follower::new();
 
         let mut message = MSG::default();
         loop {
@@ -506,10 +508,10 @@ fn composition_text(window: HWND, kind: IME_COMPOSITION_STRING) -> String {
 }
 
 /// Reports the windows of other programs that the user goes on to.
-pub struct Follower(HWINEVENTHOOK);
+struct Follower(HWINEVENTHOOK);
 
 impl Follower {
-    pub fn new() -> Self {
+    fn new() -> Self {
         unsafe extern "system" fn report(
             _: HWINEVENTHOOK,
             _: u32,

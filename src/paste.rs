@@ -130,10 +130,11 @@ unsafe extern "system" fn find_window(window: HWND, found: LPARAM) -> BOOL {
     }
 }
 
-/// Whether the user can be working in this window, and it did not just come up on the way to
-/// another one.
+/// Whether the user can be working in this window, to which they are just going on, and it did not
+/// only come up on the way to another one. It may still be minimized or cloaked at that moment.
 pub fn is_target(window: HWND) -> bool {
-    is_shown(window) && !belongs_to_shell(window) && !closes_by_itself(&class_name(window))
+    let is_visible = unsafe { IsWindowVisible(window) }.as_bool();
+    is_visible && !belongs_to_shell(window) && !closes_by_itself(&class_name(window))
 }
 
 /// Start, search, notifications and similar parts of Windows, which are gone as soon as the user

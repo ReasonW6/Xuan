@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "xuan"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "rusqlite",
  "windows",
