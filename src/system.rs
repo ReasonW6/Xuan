@@ -36,7 +36,7 @@ pub const SUSPEND: u32 = WM_APP + 6;
 pub const HINT: u32 = WM_APP + 5;
 /// Read what the last copy still has to get. The answer is 1 until the history has all of it.
 pub const READ_FORMATS: u32 = WM_APP + 7;
-/// The panel has written something to the clipboard, which the parameters tell as a `trail::Mark`.
+/// The panel has written something to the clipboard, which the parameters tell as `trail::Marks`.
 pub const WRITTEN: u32 = WM_APP + 8;
 /// How long a program gets to make the formats of its copy when somebody waits for them.
 const MAKING: Duration = Duration::from_secs(5);

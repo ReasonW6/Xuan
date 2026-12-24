@@ -3,9 +3,12 @@
 //! Many programs paste something by way of the clipboard: they put their own text there and then
 //! restore what the user had copied. Windows announces both like any other copy.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
-use crate::crypt::Fingerprint;
+use crate::clipboard::Content;
+use crate::crypt::{Fingerprint, Key};
+use crate::win::Result;
 
 /// For how long after its last step an app in the background may put back what it has replaced.
 const PUTS_BACK: i64 = 5000;
@@ -25,30 +28,63 @@ pub enum Place {
     Unknown,
 }
 
-/// Enough of a fingerprint to recognize some content. It fits into a window message.
+/// Enough of a fingerprint to recognize something. It is never zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Mark(pub usize, pub isize);
+pub struct Mark(NonZeroU64);
 
 impl From<Fingerprint> for Mark {
     fn from(fingerprint: Fingerprint) -> Self {
-        let half = |start| fingerprint[start..start + 8].try_into().unwrap_or_default();
-        Self(
-            u64::from_le_bytes(half(0)) as usize,
-            i64::from_le_bytes(half(8)) as isize,
-        )
+        let start = fingerprint[..8].try_into().unwrap_or_default();
+        Self(NonZeroU64::new(u64::from_le_bytes(start)).unwrap_or(NonZeroU64::MIN))
+    }
+}
+
+/// What is known of some content.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Marks {
+    /// `None` if it was not read, or if there is nothing in it that Xuan can record.
+    pub content: Option<Mark>,
+    /// The paths of copied files, which may have other content by the time they are put back.
+    pub files: Option<Mark>,
+}
+
+impl Marks {
+    /// Those of what Xuan writes, which may be all of an entry with this fingerprint.
+    pub fn of(content: &Content, entry: Option<Fingerprint>, key: &Key) -> Result<Self> {
+        let text = || {
+            let text = content.text.as_ref();
+            text.map(|text| Content::text_fingerprint(text, key))
+        };
+        let files = (!content.files.is_empty()).then(|| content.files_fingerprint(key));
+        Ok(Self {
+            content: entry.map(Ok).or_else(text).transpose()?.map(Mark::from),
+            files: files.transpose()?.map(Mark::from),
+        })
+    }
+
+    /// As the parameters of a window message.
+    pub fn encode(self) -> (usize, isize) {
+        let number = |mark: Option<Mark>| mark.map_or(0, |mark| mark.0.get());
+        (number(self.content) as usize, number(self.files) as isize)
+    }
+
+    pub fn decode(content: usize, files: isize) -> Self {
+        let mark = |number| NonZeroU64::new(number).map(Mark);
+        Self {
+            content: mark(content as u64),
+            files: mark(files as u64),
+        }
     }
 }
 
 /// Something that was on the clipboard.
 #[derive(Clone, Debug)]
 pub struct Seen {
-    /// The app that has copied it. Only a guess if its place is unknown.
+    /// The app that has copied it. Only a guess if its place is unknown, and `None` if it was there
+    /// when Xuan has started.
     pub app: Option<PathBuf>,
     pub place: Place,
-    /// `None` if it was not read, or if there is nothing in it that Xuan can record.
-    pub content: Option<Mark>,
-    /// The paths of copied files, which may have other content by the time they are put back.
-    pub files: Option<Mark>,
+    pub marks: Marks,
     pub entry: Option<i64>,
     /// It is not to be recorded, also not later.
     pub is_left_out: bool,
@@ -59,12 +95,11 @@ pub struct Seen {
 
 impl Seen {
     /// What Xuan has written itself.
-    pub fn ours(content: Mark, time: i64) -> Self {
+    pub fn ours(marks: Marks, time: i64) -> Self {
         Self {
             app: None,
             place: Place::Front,
-            content: Some(content),
-            files: None,
+            marks,
             entry: None,
             is_left_out: false,
             is_unread: false,
@@ -73,15 +108,42 @@ impl Seen {
     }
 
     fn is_known(&self) -> bool {
-        self.content.is_some() || self.files.is_some()
+        self.marks != Marks::default()
     }
 
-    fn is_same(&self, other: &Self) -> bool {
-        // An app that uses one file again and again puts something new there each time.
-        let is_unknown = self.place == Place::Unknown || other.place == Place::Unknown;
-        let is_other_app = is_unknown || self.app != other.app;
-        self.content.is_some() && self.content == other.content
-            || self.files.is_some() && self.files == other.files && is_other_app
+    fn has_same_content(&self, other: &Self) -> bool {
+        self.marks.content.is_some() && self.marks.content == other.marks.content
+    }
+
+    fn has_same_files(&self, other: &Self) -> bool {
+        self.marks.files.is_some() && self.marks.files == other.marks.files
+    }
+
+    /// Whether this is what was `known` before all of `since`.
+    fn is_same(&self, known: &Self, since: &[Self], may_be_left: bool) -> bool {
+        if self.has_same_content(known) {
+            return true;
+        }
+        // These files may have changed.
+        if !self.has_same_files(known) || since.iter().any(|it| self.has_same_files(it)) {
+            return false;
+        }
+        // But an app that uses one file again and again puts something new there each time.
+        let is_told = self.place != Place::Unknown && known.place != Place::Unknown;
+        match (&self.app, &known.app) {
+            (Some(app), Some(other)) if is_told => app != other,
+            // Nobody knows whether this is such an app.
+            _ => !since.is_empty() || may_be_left,
+        }
+    }
+
+    /// Whether the user may have copied this.
+    fn may_be_by_user(&self) -> bool {
+        match self.place {
+            Place::Front => true,
+            Place::Behind => false,
+            Place::Unknown => !self.is_left_out,
+        }
     }
 
     /// Whether both may come from the same tool.
@@ -99,29 +161,34 @@ impl Seen {
         if self.place == Place::Front {
             return false;
         }
-        let is_same = known.is_same(self);
+        let is_same = self.is_same(known, since, may_be_left);
         if may_be_left && since.is_empty() {
-            return is_same || known.is_left_out;
+            // It may look different than before, but only the content of an app that the user has
+            // excluded matters that much.
+            let is_secret = known.is_left_out && (known.is_unread || known.app.is_some());
+            return is_same || is_secret;
         }
-        let is_by_tool = |it: &Self| it.is_by_tool_of(self) && !it.is_same(self);
+        let is_by_tool = |it: &Self| {
+            it.is_by_tool_of(self) && !it.has_same_content(self) && !it.has_same_files(self)
+        };
         let was_replaced = since.first().is_some_and(is_by_tool);
         let is_at_once = |limit| {
             let mut steps = since.iter().filter(|it| is_by_tool(it));
             was_replaced && steps.any(|it| self.time - it.time <= limit)
         };
-        let is_unread = known.is_unread && since.iter().all(|it| it.place != Place::Front);
         let may_be_it = is_same || known.is_unread;
         match self.place {
             Place::Front => false,
             Place::Behind => {
-                is_unread
+                known.is_unread && !since.iter().any(Self::may_be_by_user)
                     || is_same && known.is_left_out
                     || is_same && !since.iter().any(Self::is_known)
                     || may_be_it && is_at_once(PUTS_BACK)
             }
-            // The user may copy again in such a program what was left out before.
+            // This may be the user, who must not lose one copy after the other because of something
+            // that nobody has read, and who may copy again what was left out before.
             Place::Unknown => {
-                was_replaced && (is_unread || is_same && known.is_left_out)
+                was_replaced && is_same && known.is_left_out
                     || may_be_it && is_at_once(PUTS_BACK_UNKNOWN)
             }
         }
@@ -136,9 +203,10 @@ impl Trail {
     pub fn add(&mut self, seen: Seen) {
         if !seen.is_left_out {
             // Now the user wants to have it.
-            let same = self.0.iter_mut().filter(|it| it.content == seen.content);
-            same.filter(|it| it.content.is_some())
-                .for_each(|it| it.is_left_out = false);
+            let is_same = |it: &&mut Seen| it.has_same_content(&seen) || it.has_same_files(&seen);
+            for same in self.0.iter_mut().filter(is_same) {
+                (same.is_left_out, same.is_unread) = (false, false);
+            }
         }
         if self.0.len() == LENGTH {
             self.0.remove(0);
@@ -164,7 +232,7 @@ impl Trail {
             seen.puts_back(&before[*index], since, may_be_left)
         })?;
         let known = &self.0[index];
-        if !known.is_same(seen) {
+        if !seen.is_same(known, &self.0[index + 1..], may_be_left) {
             // It may be what nobody has read, or something else.
             let back = Seen {
                 is_left_out: true,
@@ -195,7 +263,15 @@ mod tests {
             app: Some(app.into()),
             place,
             time: (time * 1000.0) as i64,
-            ..Seen::ours(Mark(name.into(), 0), 0)
+            ..Seen::ours(marks(name, None), 0)
+        }
+    }
+
+    fn marks(content: u8, files: Option<u8>) -> Marks {
+        let mark = |name: u8| Mark::from([name; 32]);
+        Marks {
+            content: Some(mark(content)),
+            files: files.map(mark),
         }
     }
 
@@ -208,8 +284,15 @@ mod tests {
 
     fn unread(seen: Seen) -> Seen {
         Seen {
-            content: None,
+            marks: Marks::default(),
             is_unread: true,
+            ..left_out(seen)
+        }
+    }
+
+    fn at_start(seen: Seen) -> Seen {
+        Seen {
+            app: None,
             ..left_out(seen)
         }
     }
@@ -255,7 +338,7 @@ mod tests {
         assert!(!puts_back(&[user.clone(), tool(1, Unknown, 60.0)]));
         for place in [Behind, Unknown] {
             let nothing = Seen {
-                content: None,
+                marks: Marks::default(),
                 ..tool(2, place, 60.0)
             };
             assert!(puts_back(&[user.clone(), nothing, tool(1, place, 60.3)]));
@@ -314,7 +397,13 @@ mod tests {
             tool(1, 60.3)
         ]));
         assert!(!puts_back(&[secret.clone(), user(10.0), tool(2, 60.0)]));
-        assert!(!puts_back(&[secret, seen(2, "editor", Unknown, 60.0)]));
+        // The user may work in a program that is not known, and copy there all day.
+        let mut all = vec![secret];
+        for hour in 1..6 {
+            all.push(seen(10 + hour, "editor", Unknown, 3600.0 * f64::from(hour)));
+            assert!(!puts_back(&all), "{hour}");
+        }
+        assert!(!puts_back(&[&all[..2], &[tool(2, 9000.0)]].concat()));
     }
 
     #[test]
@@ -327,6 +416,10 @@ mod tests {
             // It may provide something else than before.
             (left_out(seen(1, "secret", Front, 0.0)), 2, true),
             (unread(seen(1, "secret", Front, 0.0)), 1, true),
+            // What was there at the start may be anything, and the next copy as well.
+            (at_start(seen(1, "", Unknown, 0.0)), 1, true),
+            (at_start(seen(1, "", Unknown, 0.0)), 2, false),
+            (unread(at_start(seen(1, "", Unknown, 0.0))), 2, true),
         ] {
             let mut trail = Trail::default();
             trail.add(before);
@@ -337,16 +430,59 @@ mod tests {
 
     #[test]
     fn files_are_known_by_their_paths_when_another_app_puts_them_back() {
-        let files = |name, seen| Seen {
-            files: Some(Mark(9, 9)),
-            content: Some(Mark(name, 0)),
+        let files = |content, seen| Seen {
+            marks: marks(content, Some(99)),
             ..seen
         };
         let user = files(1, seen(0, "explorer", Front, 0.0));
-        let changed = |app| files(2, seen(0, app, Behind, 60.0));
-        assert!(puts_back(&[user, changed("tool")]));
+        let ours = Seen::ours(marks(1, Some(99)), 0);
+        let start = files(1, at_start(seen(0, "", Unknown, 0.0)));
+        let typed = |app| seen(3, app, Behind, 60.0);
+        let changed = |content, app, time| files(content, seen(0, app, Behind, time));
+        assert!(puts_back(&[user.clone(), changed(2, "tool", 60.3)]));
+        for known in [user.clone(), ours.clone(), start.clone()] {
+            assert!(puts_back(&[
+                known.clone(),
+                typed("tool"),
+                changed(2, "tool", 60.3)
+            ]));
+        }
+        // A program that ends leaves them behind.
+        let mut trail = Trail::default();
+        trail.add(user);
+        let left = files(2, seen(0, "reader", Unknown, 60.0));
+        assert!(trail.put_back(&left, true).is_some());
         // A screenshot app that always uses the same file.
         let first = files(1, seen(0, "shot", Behind, 0.0));
-        assert!(!puts_back(&[first, changed("shot")]));
+        for known in [first, ours, start] {
+            let mut all = vec![known];
+            for shot in 1..5 {
+                all.push(changed(10 + shot, "shot", f64::from(shot)));
+                assert!(!puts_back(&all), "{all:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn files_that_were_left_out_are_like_any_other_after_the_user_copies_them() {
+        let files = |content, seen| Seen {
+            marks: marks(content, Some(99)),
+            ..seen
+        };
+        // Xuan does not look into a picture that is left out.
+        let secret = left_out(files(1, seen(0, "explorer", Front, 0.0)));
+        let again = files(2, seen(0, "explorer", Front, 10.0));
+        let other = seen(3, "editor", Front, 20.0);
+        let back = files(2, seen(0, "tool", Behind, 90.0));
+        assert!(puts_back(&[secret.clone(), other.clone(), back.clone()]));
+        assert!(!puts_back(&[secret, again, other, back]));
+    }
+
+    #[test]
+    fn marks_fit_into_a_window_message() {
+        for marks in [Marks::default(), marks(0, None), marks(255, Some(128))] {
+            let (content, files) = marks.encode();
+            assert_eq!(Marks::decode(content, files), marks);
+        }
     }
 }

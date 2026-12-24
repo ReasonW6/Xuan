@@ -1,7 +1,7 @@
 //! The background process: shortcuts, tray icon and starting the panel.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::Win32::Foundation::*;
@@ -22,7 +22,7 @@ use crate::recorder::{Job, Program, Recorder, Source};
 use crate::settings::{Settings, Shortcut};
 use crate::store::Store;
 use crate::system::*;
-use crate::trail::{Mark, Place};
+use crate::trail::{Marks, Place};
 use crate::win::{self, Lock, Result, is_same_path, process_id, process_path};
 
 const TRAY: u32 = WM_APP + 20;
@@ -158,8 +158,8 @@ extern "system" fn window_proc(
             with(|daemon| daemon.show_panel(&["--at-cursor"]));
         }
         WRITTEN => {
-            let mark = Mark(wparam.0, lparam.0);
-            with(|daemon| daemon.recorder.send(Job::Written(mark)));
+            let marks = Marks::decode(wparam.0, lparam.0);
+            with(|daemon| daemon.recorder.send(Job::Written(marks)));
         }
         RELOAD => return LRESULT(with(Daemon::reload).unwrap_or_default() as isize),
         READ_FORMATS => {
@@ -415,24 +415,26 @@ fn allow_dark_menus() {
 /// The program that just wrote to the clipboard, as far as Windows can tell.
 fn source_program() -> Option<Program> {
     // These write to the clipboard on behalf of the program the user sees.
-    const HELPERS: [&str; 6] = [
+    const HELPERS: [&str; 5] = [
         "msedgewebview2.exe",
         "runtimebroker.exe",
         "svchost.exe",
-        "rdpclip.exe",
         "textinputhost.exe",
         "applicationframehost.exe",
     ];
-    let is_helper = |path: &PathBuf| {
-        path.file_name()
-            .is_some_and(|name| HELPERS.contains(&name.to_string_lossy().to_lowercase().as_str()))
+    // This one does so for all programs on the other side of a remote desktop connection.
+    const REMOTE: [&str; 1] = ["rdpclip.exe"];
+    let is_one_of = |names: &[&str], path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        names.contains(&name.to_string_lossy().to_lowercase().as_str())
     };
     let owner = unsafe { GetClipboardOwner() }.ok();
     let owner = owner.filter(|window| !window.is_invalid()).map(process_id);
     let writer = owner.and_then(|id| Some((id, process_path(id)?)));
+    let writer = writer.filter(|(_, path)| !is_one_of(&REMOTE, path));
     let is_known = writer.is_some();
     let foreground = foreground_program();
-    let Some((id, path)) = writer.filter(|(_, path)| !is_helper(path)) else {
+    let Some((id, path)) = writer.filter(|(_, path)| !is_one_of(&HELPERS, path)) else {
         // Many programs that have no window for the clipboard are tools, but not all.
         let place = if is_known {
             Place::Front

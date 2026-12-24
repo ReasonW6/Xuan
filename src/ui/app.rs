@@ -38,7 +38,7 @@ use crate::hint::Hint;
 use crate::image::Pixels;
 use crate::settings::Settings;
 use crate::store::{Entry, Format, Group, Kind, Source, Store, Usage};
-use crate::trail::Mark;
+use crate::trail::Marks;
 use crate::{image, paste, system, win};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1937,12 +1937,10 @@ impl App {
     /// tool puts it back after a paste of its own. If it is all of an `entry`, that is known.
     fn write(&self, content: &Content, entry: Option<i64>) -> win::Result<()> {
         clipboard::write(content)?;
-        let fingerprint = match (entry, &content.text) {
-            (Some(entry), _) => self.store.fingerprint(entry),
-            (None, Some(text)) => Content::text_fingerprint(text, self.store.key()).map(Some),
-            (None, None) => Ok(None),
-        };
-        if let Ok(Some(Mark(wparam, lparam))) = fingerprint.map(|it| it.map(Mark::from)) {
+        let entry = entry.map_or(Ok(None), |entry| self.store.fingerprint(entry));
+        let marks = entry.and_then(|entry| Marks::of(content, entry, self.store.key()));
+        if let Ok(marks) = marks {
+            let (wparam, lparam) = marks.encode();
             system::tell_daemon(system::WRITTEN, wparam, lparam);
         }
         Ok(())

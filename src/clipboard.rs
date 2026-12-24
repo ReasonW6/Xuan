@@ -375,6 +375,13 @@ impl Origin {
         now.state != self.state && (now.window != self.window || now.window == 0)
     }
 
+    /// Whether nothing more can come from the program without copying again: a window that is gone
+    /// has left behind what it had promised.
+    pub fn is_final(self) -> bool {
+        let now = Self::now();
+        now.window == 0 && now.state == self.state
+    }
+
     /// Whether this may be what a program has left behind of its copy `before` when it ended.
     /// Windows announces that like a new copy, but does not tell any more whose it is.
     pub fn may_be_left_from(self, before: Self) -> bool {
@@ -680,7 +687,6 @@ impl Content {
         self.into_draft(key)?.map(Draft::finish).transpose()
     }
 
-    /// The same, but for what takes long and the history may have already.
     pub fn text_fingerprint(text: &str, key: &Key) -> Result<Fingerprint> {
         key.fingerprint(&[text.as_bytes(), b"text"])
     }
@@ -696,6 +702,7 @@ impl Content {
         files.map(|path| path.to_string_lossy()).collect()
     }
 
+    /// The same as [`Self::into_entry`], but for what takes long and the history may have already.
     pub fn into_draft(self, key: &Key) -> Result<Option<Draft>> {
         if !self.files.is_empty() {
             let fingerprint = self.files_fingerprint(key)?;

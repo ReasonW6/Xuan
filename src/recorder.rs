@@ -21,7 +21,7 @@ use crate::round::Round;
 use crate::settings::{Home, Settings};
 use crate::store::{Format, NewEntry, Store};
 use crate::system::{HINT, refresh_panel};
-use crate::trail::{Mark, Place, Seen, Trail};
+use crate::trail::{Marks, Place, Seen, Trail};
 use crate::win::{self, Lock, Result, now_ms};
 
 /// How long the target gets to fetch a pasted entry before the last copy returns to the clipboard.
@@ -67,7 +67,7 @@ pub enum Job {
     /// The clipboard changed.
     Copied(Source),
     /// The panel has written this.
-    Written(Mark),
+    Written(Marks),
     /// The user has turned away from the program that copied. What it still has to provide can be
     /// asked for now, and may soon be gone.
     TurnedAway,
@@ -99,7 +99,7 @@ enum Task {
     Attach(u64, Format, Vec<u8>),
     /// Nothing more follows for the copy with this number.
     Complete(u64),
-    Written(Mark),
+    Written(Marks),
     PasteNext,
     Settings(Settings),
     Stop,
@@ -223,7 +223,7 @@ struct Listener {
     complete: Option<u64>,
     /// The same as in the [`Recorder`].
     incomplete: Arc<AtomicU64>,
-    /// The last copy.
+    /// The last copy, if its program may still leave something behind.
     last: Option<Origin>,
     /// For how long the user has not touched mouse and keyboard.
     rest: fn() -> Duration,
@@ -252,7 +252,7 @@ impl Listener {
             };
             let task = match job {
                 Ok(Job::Found(origin)) => Task::Record(self.find(origin, now_ms()).into()),
-                Ok(Job::Written(mark)) => Task::Written(mark),
+                Ok(Job::Written(marks)) => Task::Written(marks),
                 Ok(Job::Copied(source)) => {
                     let copy = self.take(source, now_ms());
                     // Whoever waits for the copy before should not wait for this one as well.
@@ -356,7 +356,7 @@ impl Listener {
 
     /// What was there before Xuan has started. Nobody knows whether it was to be recorded.
     fn find(&mut self, origin: Origin, time: i64) -> Copied {
-        self.last = Some(origin);
+        self.last = (!origin.is_final()).then_some(origin);
         clipboard::wait_for_owner();
         let copy = clipboard::read_state(origin.state).ok().flatten();
         if let Some(copy) = &copy {
@@ -385,7 +385,8 @@ impl Listener {
             paths.any(|path| self.settings.excludes(path))
         };
         let is_left_out = self.settings.paused || program.as_ref().is_some_and(is_excluded);
-        let last = self.last.replace(origin);
+        // A window that is gone has left behind already what it had promised.
+        let last = std::mem::replace(&mut self.last, (!origin.is_final()).then_some(origin));
         let mut copied = Copied {
             number: self.copies,
             content: None,
@@ -447,15 +448,22 @@ fn release_memory() {
     win::trim_memory();
 }
 
+/// An entry to which formats still have to be added.
+struct Awaits {
+    /// The number of its copy.
+    copy: u64,
+    entry: i64,
+    fingerprint: Fingerprint,
+    formats: Vec<Format>,
+}
+
 struct Worker {
     home: Home,
     settings: Settings,
     window: HWND,
     round: Round,
     pending: Option<Pending>,
-    /// The entry to which formats still have to be added: the number of its copy, its id and its
-    /// fingerprint.
-    awaits: Option<(u64, i64, Fingerprint)>,
+    awaits: Option<Awaits>,
     /// The last app that copied, and its name.
     program: Option<(PathBuf, String)>,
     trail: Trail,
@@ -500,8 +508,8 @@ impl Worker {
                     let _ = copy.compare_exchange(number, none, order, Ordering::Relaxed);
                     Ok(())
                 }
-                Task::Written(mark) => {
-                    self.trail.add(Seen::ours(mark, now_ms()));
+                Task::Written(marks) => {
+                    self.trail.add(Seen::ours(marks, now_ms()));
                     Ok(())
                 }
                 Task::PasteNext => self.paste_next(),
@@ -547,8 +555,7 @@ impl Worker {
         let mut seen = Seen {
             app: app.clone(),
             place: place.unwrap_or(Place::Unknown),
-            content: None,
-            files: None,
+            marks: Marks::default(),
             entry: None,
             is_left_out: copy.is_left_out,
             is_unread: copy.is_left_out,
@@ -565,7 +572,7 @@ impl Worker {
             }
         };
         draft.entry.later = copy.later;
-        let (fingerprint, awaits) = (draft.entry.fingerprint, !draft.entry.later.is_empty());
+        let (fingerprint, formats) = (draft.entry.fingerprint, draft.entry.later.clone());
         if let Some(known) = self.trail.put_back(&seen, copy.may_be_left) {
             let entry = known.entry.filter(|_| !copy.is_left_out);
             return entry.map_or(Ok(()), |id| self.complete(copy.number, id, &draft.entry));
@@ -600,9 +607,12 @@ impl Worker {
         }
         if let Some(id) = id {
             self.round.copied(id, now);
-            if awaits {
-                self.awaits = Some((copy.number, id, fingerprint));
-            }
+            self.awaits = Some(Awaits {
+                copy: copy.number,
+                entry: id,
+                fingerprint,
+                formats,
+            });
         }
         self.trail.set_entry(id);
         self.program = program;
@@ -627,7 +637,7 @@ impl Worker {
             Store::key_of(&self.home.data())?
         };
         if !content.files.is_empty() {
-            seen.files = Some(content.files_fingerprint(&key)?.into());
+            seen.marks.files = Some(content.files_fingerprint(&key)?.into());
             // They may be different by now, or gone.
             if self.trail.put_back(seen, may_be_left).is_some() {
                 return Ok(None);
@@ -639,7 +649,7 @@ impl Worker {
         let draft = content.into_draft(&key)?;
         seen.is_unread = false;
         match &draft {
-            Some(draft) => seen.content = Some(draft.entry.fingerprint.into()),
+            Some(draft) => seen.marks.content = Some(draft.entry.fingerprint.into()),
             None => self.trail.add(seen.clone()),
         }
         Ok(draft)
@@ -648,13 +658,22 @@ impl Worker {
     /// Gives an entry whose content was put back the formats that it does not have, because the
     /// content was replaced before they were read.
     fn complete(&mut self, number: u64, id: i64, entry: &NewEntry) -> Result<()> {
-        if !entry.later.is_empty() {
-            self.awaits = Some((number, id, entry.fingerprint));
-        }
         let is_formatting = |format| matches!(format, Format::Html | Format::Rtf);
         let formatting = entry.payloads.iter().filter(|it| is_formatting(it.0));
+        let mut formats = entry.later.clone();
+        if formats.is_empty() && formatting.clone().next().is_none() {
+            return Ok(());
+        }
+        let (_lock, mut store) = self.open()?;
+        // What the tool provides may be different.
+        formats.retain(|format| matches!(store.length(id, *format), Ok(None)));
+        self.awaits = Some(Awaits {
+            copy: number,
+            entry: id,
+            fingerprint: entry.fingerprint,
+            formats,
+        });
         for (format, data) in formatting {
-            let (_lock, mut store) = self.open()?;
             if store.length(id, *format)?.is_none() {
                 let limit = self.settings.limit();
                 store.attach((id, &entry.fingerprint), (*format, data), limit)?;
@@ -665,27 +684,30 @@ impl Worker {
     }
 
     fn attach(&mut self, number: u64, format: Format, data: &[u8]) -> Result<()> {
-        let awaits = self.awaits.as_ref().filter(|(copy, ..)| *copy == number);
-        let Some((_, id, fingerprint)) = awaits.filter(|_| !data.is_empty()) else {
+        let is_awaited = |it: &&Awaits| it.copy == number && it.formats.contains(&format);
+        let awaits = self.awaits.as_ref().filter(is_awaited);
+        let Some(awaits) = awaits.filter(|_| !data.is_empty()) else {
             return Ok(());
         };
         let (_lock, mut store) = self.open()?;
         let limit = self.settings.limit();
-        store.attach((*id, fingerprint), (format, data), limit)?;
+        let entry = (awaits.entry, &awaits.fingerprint);
+        store.attach(entry, (format, data), limit)?;
         refresh_panel();
         Ok(())
     }
 
     /// The next entry of the round that can still be pasted, with its position.
-    fn next_content(&mut self) -> Result<Option<(Content, Option<Mark>, Hint)>> {
+    fn next_content(&mut self) -> Result<Option<(Content, Marks, Hint)>> {
         let (_lock, store) = self.open()?;
         let mut files_missing = false;
         while let Some(step) = self.round.advance(now_ms()) {
             match Content::load(&store, step.entry, false)? {
                 Some(content) if !content.has_missing_files() => {
-                    let mark = store.fingerprint(step.entry)?.map(Mark::from);
+                    let fingerprint = store.fingerprint(step.entry)?;
+                    let marks = Marks::of(&content, fingerprint, store.key())?;
                     let progress = Hint::Progress(step.position, step.length);
-                    return Ok(Some((content, mark, progress)));
+                    return Ok(Some((content, marks, progress)));
                 }
                 content => {
                     files_missing |= content.is_some();
@@ -700,7 +722,7 @@ impl Worker {
     }
 
     fn paste_next(&mut self) -> Result<()> {
-        let Some((content, mark, progress)) = self.next_content()? else {
+        let Some((content, marks, progress)) = self.next_content()? else {
             return Ok(());
         };
         // If the last paste still is there, what it replaced has to return. Otherwise something
@@ -713,9 +735,7 @@ impl Worker {
             (None, Some(pending)) => (pending.content, pending.seen),
             (newer, _) => (newer.unwrap_or_default(), self.trail.last().cloned()),
         };
-        if let Some(mark) = mark {
-            self.trail.add(Seen::ours(mark, now_ms()));
-        }
+        self.trail.add(Seen::ours(marks, now_ms()));
         if !win::accepts_input_from_us(unsafe { GetForegroundWindow() }) {
             // The user pastes by hand, so the entry has to stay on the clipboard.
             self.hint(Hint::PasteManually);
@@ -994,6 +1014,36 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_restores_other_formatting_does_not_change_that_of_the_entry() {
+        with_private_clipboard(|window| {
+            for text in ["short".to_owned(), "long".repeat(100_000)] {
+                let name = format!("recorder-formatting-{}", text.len());
+                let (mut listener, mut worker) = (listener(), worker(&name, window));
+                let read_later = |listener: &mut Listener, worker: &mut Worker| {
+                    if text.len() > 10 {
+                        rest(listener);
+                        for _ in 0..2 {
+                            pass(worker, listener.read_later().unwrap());
+                        }
+                    }
+                };
+                copy_with_formatting(&text, "<b>user</b>", "{user}");
+                note(&mut listener, &mut worker, by_user("C:\\editor.exe"), 1000);
+                read_later(&mut listener, &mut worker);
+                copy("typed");
+                note(&mut listener, &mut worker, by_tool(), 60_000);
+                copy_with_formatting(&text, "<b>tool</b>", "{tool}");
+                note(&mut listener, &mut worker, by_tool(), 60_300);
+                read_later(&mut listener, &mut worker);
+                let (_lock, store) = worker.open().unwrap();
+                let id = store.entries().unwrap()[1].id;
+                let html = store.payload(id, Format::Html).unwrap().unwrap();
+                assert!(html.starts_with(b"<b>user</b>"));
+            }
+        });
+    }
+
+    #[test]
     fn a_tool_that_restores_only_the_text_does_not_take_the_formatting() {
         with_private_clipboard(|window| {
             let (mut listener, mut worker) = (listener(), worker("recorder-text-only", window));
@@ -1134,8 +1184,9 @@ mod tests {
             let (store, before) = entries();
             let old = Content::load(&store, before[1].id, false).unwrap().unwrap();
             clipboard::write(&old).unwrap();
-            let mark = store.fingerprint(before[1].id).unwrap().unwrap();
-            recorder.send(Job::Written(mark.into()));
+            let fingerprint = store.fingerprint(before[1].id).unwrap();
+            let marks = Marks::of(&old, fingerprint, store.key()).unwrap();
+            recorder.send(Job::Written(marks));
             copy("typed", by_tool, 3);
             copy("old", by_tool, 3);
             recorder.stop();
@@ -1152,13 +1203,16 @@ mod tests {
     #[test]
     fn a_picture_file_that_has_changed_is_no_copy_when_a_tool_puts_it_back() {
         with_private_clipboard(|window| {
-            for (change, is_secret) in [
-                ("none", false),
-                ("new", false),
-                ("gone", false),
-                ("gone", true),
+            for (change, by) in [
+                ("none", "explorer"),
+                ("new", "explorer"),
+                ("gone", "explorer"),
+                ("gone", "secret"),
+                ("new", "panel"),
+                ("gone", "panel"),
             ] {
-                let name = format!("recorder-file-{change}-{is_secret}");
+                let is_secret = by == "secret";
+                let name = format!("recorder-file-{change}-{by}");
                 let (mut listener, mut worker) = (listener(), worker(&name, window));
                 listener.settings.excluded = vec!["C:\\secret.exe".into()];
                 let file = test_dir(&format!("{name}-picture")).join("picture.png");
@@ -1181,6 +1235,17 @@ mod tests {
                 copy_all_from(window, &[(15, &list)]);
                 let source = by_user(&format!("C:\\{user}.exe"));
                 note(&mut listener, &mut worker, source, 1000);
+                if by == "panel" {
+                    copy("other");
+                    note(&mut listener, &mut worker, by_user("C:\\editor.exe"), 2000);
+                    let (_lock, store) = worker.open().unwrap();
+                    let id = store.entries().unwrap()[1].id;
+                    let content = Content::load(&store, id, false).unwrap().unwrap();
+                    let fingerprint = store.fingerprint(id).unwrap();
+                    let marks = Marks::of(&content, fingerprint, store.key()).unwrap();
+                    clipboard::write(&content).unwrap();
+                    worker.trail.add(Seen::ours(marks, 3000));
+                }
                 match change {
                     "new" => std::fs::write(&file, png(200)).unwrap(),
                     "gone" => std::fs::remove_file(&file).unwrap(),
@@ -1192,6 +1257,7 @@ mod tests {
                 note(&mut listener, &mut worker, by_tool(), 60_300);
                 let mut expected = vec![entry("typed", "typist", 60_000)];
                 let path = file.to_string_lossy();
+                expected.extend((by == "panel").then(|| entry("other", "editor", 2000)));
                 expected.extend((!is_secret).then(|| entry(&path, "explorer", 1000)));
                 assert_eq!(recorded(&worker), expected, "{name}");
             }
@@ -1269,6 +1335,34 @@ mod tests {
                     80_000,
                 );
                 assert_eq!(recorded(&worker)[0], entry("next", "editor", 80_000));
+            }
+        });
+    }
+
+    #[test]
+    fn a_copy_without_a_window_is_recorded_after_the_program_before_has_ended() {
+        with_private_clipboard(|window| {
+            for case in ["start", "excluded"] {
+                let name = format!("recorder-next-{case}");
+                let (mut listener, mut worker) = (listener(), worker(&name, window));
+                listener.settings.excluded = vec!["C:\\secret.exe".into()];
+                let program = new_window();
+                copy_from(program, "old");
+                let before = clipboard::state();
+                let end = || unsafe { DestroyWindow(program).unwrap() };
+                if case == "start" {
+                    worker.record(listener.find(Origin::now(), 1000)).unwrap();
+                    end();
+                } else {
+                    let source = by_user("C:\\secret.exe");
+                    end();
+                    note(&mut listener, &mut worker, source, 1000);
+                }
+                // It has left nothing behind.
+                assert_eq!(clipboard::state(), before);
+                copy("new");
+                note(&mut listener, &mut worker, by_nobody(), 60_000);
+                assert_eq!(recorded(&worker), [entry("new", "reader", 60_000)]);
             }
         });
     }
