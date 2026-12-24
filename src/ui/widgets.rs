@@ -398,7 +398,7 @@ impl App {
         let target = dragged.unwrap_or(tabs[chosen].area);
         let is_dragged = dragged.is_some();
         let is_held = is_dragged || held == Some(chosen);
-        let slip = self.slide(canvas, name, target, is_held, is_dragged);
+        let slip = self.slide(canvas, name, (target, 0.0), is_held, is_dragged);
 
         let rest = 1.0 - slip.press;
         for (index, tab) in tabs.iter().enumerate() {
@@ -409,12 +409,9 @@ impl App {
             let color = theme.secondary.mix(theme.text, hover.max(open));
             draw_tab_label(canvas, tab, Style::Label, is_open, color);
         }
+        let (slip_color, name_color) = theme.chosen_tab();
         let rest_look = Rest {
-            color: if theme.dark {
-                Color::hex(0x72757e)
-            } else {
-                Color::hex(0xffffff)
-            },
+            color: slip_color,
             strength: 0.0,
         };
         self.draw_slide(canvas, &slip, rest_look);
@@ -429,7 +426,7 @@ impl App {
                     &tabs[chosen],
                     Style::LabelMedium,
                     is_open,
-                    theme.accent,
+                    name_color,
                 );
             });
             canvas.opacity = opacity;

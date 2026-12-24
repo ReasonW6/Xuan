@@ -91,16 +91,21 @@ impl Frame {
         ((self.tabs().width - texts - 2.0 * SIDE) / 12.0).clamp(5.0, SIDE)
     }
 
-    /// The edges at a point: -1 for left or top, 1 for right or bottom.
-    fn edges_at(&self, (x, y): (f32, f32)) -> (i32, i32) {
+    /// The edges at a point: -1 for left or top, 1 for right or bottom. `round` is the radius of the
+    /// corners that the panel draws itself.
+    fn edges_at(&self, (x, y): (f32, f32), round: f32) -> (i32, i32) {
         let side = |at: f32, length: f32, reach: f32| {
             i32::from(at >= length - reach) - i32::from(at < reach)
         };
         let near = |reach| (side(x, self.width, reach), side(y, self.height, reach));
-        match near(BORDER) {
-            (0, 0) => (0, 0),
-            _ => near(CORNER),
+        // What can be seen of a round corner is further inside.
+        let beyond = |at: f32, length: f32| (at - length / 2.0).abs() - length / 2.0 + round;
+        let (across, down) = (beyond(x, self.width), beyond(y, self.height));
+        let is_on_rim = across > 0.0 && down > 0.0 && across.hypot(down) > round - BORDER;
+        if near(BORDER) == (0, 0) && !is_on_rim {
+            return (0, 0);
         }
+        near(CORNER.max(round))
     }
 }
 
@@ -250,7 +255,7 @@ impl App {
         if self.view == View::Welcome {
             (0, 0)
         } else {
-            self.frame.edges_at(mouse)
+            self.frame.edges_at(mouse, self.theme.corner)
         }
     }
 
@@ -473,14 +478,29 @@ mod tests {
 
     #[test]
     fn edges_and_corners_are_found() {
-        assert_eq!(FRAME.edges_at((2.0, 300.0)), (-1, 0));
-        assert_eq!(FRAME.edges_at((379.0, 300.0)), (1, 0));
-        assert_eq!(FRAME.edges_at((200.0, 1.0)), (0, -1));
-        assert_eq!(FRAME.edges_at((370.0, 558.0)), (1, 1));
-        assert_eq!(FRAME.edges_at((2.0, 550.0)), (-1, 1));
-        // Buttons near a corner are not part of it.
-        assert_eq!(FRAME.edges_at((10.0, 10.0)), (0, 0));
-        assert_eq!(FRAME.edges_at((190.0, 280.0)), (0, 0));
+        for round in [0.0, 26.0] {
+            assert_eq!(FRAME.edges_at((2.0, 300.0), round), (-1, 0));
+            assert_eq!(FRAME.edges_at((379.0, 300.0), round), (1, 0));
+            assert_eq!(FRAME.edges_at((200.0, 1.0), round), (0, -1));
+            assert_eq!(FRAME.edges_at((370.0, 558.0), round), (1, 1));
+            assert_eq!(FRAME.edges_at((2.0, 550.0), round), (-1, 1));
+            // Buttons near a corner are not part of it.
+            assert_eq!(FRAME.edges_at((14.0, 14.0), round), (0, 0));
+            assert_eq!(FRAME.edges_at((190.0, 280.0), round), (0, 0));
+        }
+        assert_eq!(FRAME.edges_at((10.0, 10.0), 0.0), (0, 0));
+    }
+
+    #[test]
+    fn round_corners_can_be_grabbed_where_they_are_seen() {
+        for step in 1..90 {
+            let (sin, cos) = (step as f32).to_radians().sin_cos();
+            // One pixel inside of the rim.
+            let (x, y) = (26.0 - 25.0 * cos, 26.0 - 25.0 * sin);
+            assert_eq!(FRAME.edges_at((x, y), 26.0), (-1, -1), "{x} {y}");
+            let opposite = (FRAME.width - x, FRAME.height - y);
+            assert_eq!(FRAME.edges_at(opposite, 26.0), (1, 1), "{x} {y}");
+        }
     }
 
     #[test]

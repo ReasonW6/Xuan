@@ -711,7 +711,9 @@ impl App {
         let open = self.openness();
         let goal = if is_open { 1.0 } else { 0.97 };
         let spring = Spring::new(16.0, 0.6);
-        let size = self.motion.swing("size", SMALLEST, goal, spring);
+        // The panel is open already if it was made of something else before.
+        let start = if open < 1.0 { SMALLEST } else { 1.0 };
+        let size = self.motion.swing("size", start, goal, spring);
         // The window ends where the panel does.
         canvas.set_stance(size.min(1.0), open)?;
         let is_visible = unsafe { IsWindowVisible(self.window) }.as_bool();
@@ -964,7 +966,6 @@ impl App {
         self.closing = true;
     }
 
-    /// Last work before the process ends.
     /// Its shadow is a window of its own, which would stay until the process ends.
     fn hide(&mut self) {
         unsafe {
@@ -973,6 +974,7 @@ impl App {
         self.shadow = None;
     }
 
+    /// Last work before the process ends.
     pub fn finish(&mut self) {
         self.hide();
         self.delete_for_good();
@@ -1965,7 +1967,7 @@ pub fn is_down(key: VIRTUAL_KEY) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::clipboard::picture_from_pixels;
     use crate::settings::Material;
@@ -1995,20 +1997,94 @@ mod tests {
         App::new(arguments, window, (380, 560), 1.0, store, settings).unwrap()
     }
 
+    pub fn glass_app(name: &str, window: HWND) -> App {
+        let mut app = app(name, window, Some("NUL".to_owned()));
+        app.settings.material = Material::Glass;
+        app.theme = Theme::new(&app.settings);
+        app
+    }
+
+    /// One on a window that is never shown.
+    fn hidden_canvas() -> Canvas {
+        let area = RECT {
+            right: 380,
+            bottom: 560,
+            ..Default::default()
+        };
+        let window = create_window(area).unwrap();
+        let device = Canvas::create_device().unwrap();
+        Canvas::new(device, window, (380, 560), 1.0).unwrap()
+    }
+
+    #[test]
+    fn an_open_panel_keeps_its_size_when_it_becomes_glass() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("app-size", window);
+            app.motion = Motion::always();
+            let mut canvas = hidden_canvas();
+            let spring = Spring::new(16.0, 0.6);
+            let mut size = |app: &mut App| {
+                app.motion.begin();
+                app.set_stance(&mut canvas).unwrap();
+                app.motion.swing("size", 0.0, 1.0, spring)
+            };
+            assert!(size(&mut app) < 0.97);
+
+            app.motion = Motion::always();
+            while app.openness() < 1.0 {
+                app.motion.begin();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(size(&mut app), 1.0);
+        });
+    }
+
+    #[test]
+    fn a_message_takes_the_place_of_one_that_fades_out() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("app-messages", window);
+            app.motion = Motion::always();
+            let mut canvas = hidden_canvas();
+            let mut draw = |app: &mut App| {
+                app.motion.begin();
+                canvas
+                    .frame(Backdrop::Glass(26.0), |canvas| app.draw_toast(canvas))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            app.notify("A");
+            draw(&mut app);
+            // The first one makes the panel lean in.
+            assert!(app.toast_time.is_some_and(|at| at < 1.0));
+            app.toast_time = Some(5.0);
+            for _ in 0..10 {
+                draw(&mut app);
+            }
+            app.toast = None;
+            draw(&mut app);
+            assert!(app.toast_time.is_none() && app.last_toast.is_some());
+            app.notify("B");
+            draw(&mut app);
+            assert!(app.toast_time.is_some_and(|at| at > 5.0));
+
+            app.toast = None;
+            for _ in 0..200 {
+                draw(&mut app);
+                if app.last_toast.is_none() {
+                    break;
+                }
+            }
+            app.notify("C");
+            draw(&mut app);
+            assert!(app.toast_time.is_some_and(|at| at < 1.0));
+        });
+    }
+
     #[test]
     fn a_dragged_tab_is_the_one_below_the_mouse() {
         with_private_clipboard(|window| {
-            let mut app = app("app-tabs", window, Some("NUL".to_owned()));
-            app.settings.material = Material::Glass;
-            app.theme = Theme::new(&app.settings);
-            let device = Canvas::create_device().unwrap();
-            let area = RECT {
-                right: 380,
-                bottom: 560,
-                ..Default::default()
-            };
-            let window = create_window(area).unwrap();
-            let canvas = Canvas::new(device, window, (380, 560), 1.0).unwrap();
+            let mut app = glass_app("app-tabs", window);
+            let canvas = hidden_canvas();
             let show = Action::Show(Filter::Favorites);
             // Two narrow tabs, and a wide one that is chosen.
             let tabs = vec![

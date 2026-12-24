@@ -141,6 +141,10 @@ impl Screen {
 
     /// The same without `windows`, which are on it but do not disappear from the screen.
     fn capture_without(area: RECT, windows: &[HWND]) -> Result<Self> {
+        // A panel whose screen was turned off can be on none.
+        if is_empty(area) {
+            return Err("屏幕上没有面板的位置".into());
+        }
         let show = |affinity| {
             for window in windows {
                 let _ = unsafe { SetWindowDisplayAffinity(*window, affinity) };
@@ -612,6 +616,20 @@ mod tests {
                 assert_eq!(found, expected, "{left} {top} {x} {y}");
             }
         }
+    }
+
+    #[test]
+    fn there_is_no_picture_of_nothing() {
+        for nothing in [
+            area(436, 0, 508, -276),
+            area(0, 0, 0, 10),
+            area(9, 9, -4, -4),
+        ] {
+            assert!(Screen::capture_without(nothing, &[]).is_err());
+        }
+        // The panel is above its screen, which is gone.
+        let (panel, screen) = (area(500, -900, 380, 560), area(0, 0, 2560, 1440));
+        assert!(Screen::capture_below(panel, screen, &[]).is_err());
     }
 
     #[test]

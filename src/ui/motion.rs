@@ -65,7 +65,8 @@ impl Swing {
             self.value = target + left;
             self.speed = rest * swings * (rate * cos - away * sin) - zeta * omega * left;
         }
-        let size = target.abs().max(1.0);
+        // A tenth of a pixel at most, however far away a place in pixels is.
+        let size = target.abs().clamp(1.0, 200.0);
         let moves = (self.value - target).abs() > 5e-4 * size || self.speed.abs() > 5e-3 * size;
         if !moves {
             *self = Self::at(target);
@@ -111,6 +112,15 @@ impl Motion {
             frame: 0,
             moving: false,
             rigid: false,
+        }
+    }
+
+    /// Animations even if they are turned off in Windows.
+    #[cfg(test)]
+    pub fn always() -> Self {
+        Self {
+            enabled: true,
+            ..Self::new()
         }
     }
 
@@ -274,6 +284,20 @@ mod tests {
             fast.step(1.0, spring, 0.001);
         });
         assert!((slow.value - fast.value).abs() < 1e-3);
+    }
+
+    #[test]
+    fn springs_come_to_rest_without_a_jump_however_far_away_they_are() {
+        for target in [1.0, 300.0, 5e3, 35e3] {
+            let mut swing = Swing::at(target - 60.0);
+            let (mut before, mut time) = (swing.value, 0.0);
+            while swing.step(target, Spring::new(16.0, 0.6), 1.0 / 60.0) {
+                before = swing.value;
+                time += 1.0 / 60.0;
+                assert!(time < 3.0, "{target}");
+            }
+            assert!((swing.value - before).abs() < 0.2, "{target}: {before}");
+        }
     }
 
     #[test]

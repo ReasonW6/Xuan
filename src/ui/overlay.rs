@@ -302,10 +302,12 @@ impl App {
         let theme = self.theme;
         let time = self.motion.time();
         if let Some(toast) = &self.toast {
+            // Another message takes the place of the last one without a stir, even while that one
+            // fades out.
+            let stirs = self.last_toast.is_none() && self.motion.is_enabled();
             self.last_toast = Some((toast.text.clone(), toast.undo));
-            // Another message takes the place of the last one without a stir.
-            let start = if self.motion.is_enabled() { 0.0 } else { 10.0 };
-            self.toast_time.get_or_insert(start);
+            self.toast_time
+                .get_or_insert(if stirs { 0.0 } else { 10.0 });
         }
         let is_shown = self.toast.is_some();
         let Some((text, undo)) = self.last_toast.clone() else {
@@ -351,17 +353,19 @@ impl App {
         }
         // It grows once the panel is halfway in.
         let is_due = is_shown && self.toast_time.is_none_or(|at| at >= LEAN / 2.0);
-        let goal = f32::from(u8::from(is_due));
-        let growth = self
-            .motion
-            .swing("toast size", 0.0, goal, Spring::new(16.0, 0.6));
         let shown = self.motion.toggle("message", is_due, 24.0);
         if shown <= 0.01 {
             if !is_shown {
                 self.toast_time = self.toast_time.filter(|at| *at < LEAN + RIPPLE);
+                if self.toast_time.is_none() {
+                    self.last_toast = None;
+                }
             }
             return;
         }
+        let growth = self
+            .motion
+            .swing("toast size", 0.0, 1.0, Spring::new(16.0, 0.6));
         // It leaves out of focus and slightly larger.
         let (factor, blur) = if is_shown {
             (0.8 + 0.2 * growth, 0.0)

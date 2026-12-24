@@ -703,8 +703,8 @@ impl App {
         let width = self.frame.width - 2.0 * MARGIN;
         let area = rect(MARGIN, row.top, width, row.bottom - row.top);
         let name = ("selection", self.arrangement);
-        let mut slide = self.slide(canvas, name, area, false, false);
-        slide.area = canvas.snap(slide.area.offset(0.0, top));
+        let mut slide = self.slide(canvas, name, (area, top), false, false);
+        slide.area = canvas.snap(slide.area);
         Some(slide)
     }
 

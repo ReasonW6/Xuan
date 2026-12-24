@@ -61,6 +61,8 @@ const BRIEF: Flash = Flash {
     spreading: Spring::new(10.0, 1.0),
     ..WIDE
 };
+/// How much of it there is where glass lands on a text, which has to stay readable.
+const LANDED: f32 = 0.08;
 /// Several presses add up to this many.
 const MOST_FLASHES: f32 = 3.0;
 
@@ -231,6 +233,15 @@ impl Theme {
                 width: 0.4,
             }),
             ..self.clear()
+        }
+    }
+
+    /// The slip below the chosen tab, and the name on it. Blue could hardly be read on gray.
+    pub fn chosen_tab(&self) -> (Color, Color) {
+        if self.dark {
+            (Color::hex(0x555963), self.text)
+        } else {
+            (Color::hex(0xffffff), self.accent)
         }
     }
 
@@ -524,12 +535,13 @@ const TAB_HEIGHT: f32 = 80.0;
 const TAB_OPTICS: f32 = 0.9;
 
 impl App {
-    /// Glass on its way to `target`.
+    /// Glass on its way to `target`, which is on something that begins at `top`. It does not move
+    /// if only that does.
     pub fn slide(
         &mut self,
         canvas: &Canvas,
         name: impl Hash + Copy,
-        target: Rect,
+        (target, top): (Rect, f32),
         is_held: bool,
         is_dragged: bool,
     ) -> Slide {
@@ -558,8 +570,9 @@ impl App {
             touch.flash(true);
         }
         touch.travels = travels;
-        let rest = rect(x - width / 2.0, y - height / 2.0, width, height);
-        let pose = self.touch(canvas, slip, rest, is_held, false);
+        let rest = rect(x - width / 2.0, top + y - height / 2.0, width, height);
+        let mut pose = self.touch(canvas, slip, rest, is_held, false);
+        pose.glow.amount *= LANDED;
         let press = press.clamp(-0.12, 1.15);
         // Large glass only swells as far as there is room around it.
         let wider = (0.12 * width).min(8.0) * press;
@@ -928,7 +941,62 @@ impl Touch {
 
 #[cfg(test)]
 mod tests {
+    use super::super::app::tests::glass_app;
+    use super::super::create_window;
     use super::*;
+    use crate::settings::{Material, Settings, Theme as Choice};
+    use crate::win::with_private_clipboard;
+
+    #[test]
+    fn the_light_on_the_chosen_entry_turns_to_the_mouse_in_a_scrolled_list() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("liquid-aim", window);
+            let hidden = create_window(Default::default()).unwrap();
+            let device = Canvas::create_device().unwrap();
+            let canvas = Canvas::new(device, hidden, (380, 560), 1.0).unwrap();
+            // It is seen from 262 to 342.
+            let place = (rect(12.0, 562.0, 356.0, 80.0), -300.0);
+            for (mouse, side) in [(420.0, 1.0), (180.0, -1.0)] {
+                app.mouse = Some((190.0, mouse));
+                let slide = app.slide(&canvas, "entry", place, false, false);
+                assert_eq!(slide.area.y, 262.0);
+                assert!(slide.pose.aim.1 * side > 0.5, "{:?}", slide.pose.aim);
+            }
+        });
+    }
+
+    #[test]
+    fn text_stays_readable_where_glass_lands() {
+        let light = |color: Color| {
+            let linear = |value: f32| match value {
+                value if value <= 0.04045 => value / 12.92,
+                value => ((value + 0.055) / 1.055).powf(2.4),
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        };
+        for theme in [Choice::Dark, Choice::Light] {
+            let theme = Theme::new(&Settings {
+                material: Material::Glass,
+                theme,
+                ..Default::default()
+            });
+            for (below, text) in [(theme.chosen, theme.text), theme.chosen_tab()] {
+                // As in the shader, where the flash is at its brightest.
+                let Color { r, g, b, .. } = below;
+                let grey = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let more = grey.powf(1.0 / (1.0 + LANDED * BRIEF.amount)) / grey;
+                let lit = Color {
+                    r: r * more,
+                    g: g * more,
+                    b: b * more,
+                    a: 1.0,
+                };
+                let (lit, text) = (light(lit), light(text));
+                let contrast = (lit.max(text) + 0.05) / (lit.min(text) + 0.05);
+                assert!(contrast > 4.4, "{below:?}: {contrast}");
+            }
+        }
+    }
 
     #[test]
     fn a_thumb_at_the_end_does_not_jump_while_it_comes_to_rest() {
