@@ -178,13 +178,16 @@ pub enum Loaded {
     Task(Done),
 }
 
+/// More files than this take a while even on a fast drive.
+const MANY: usize = 100;
+
 /// Requests that wait for each other.
 #[derive(Debug, PartialEq)]
 enum Lane {
     Quick,
     /// Whole pictures. They need a lot of memory, so there is only one at a time.
     Large,
-    /// Nothing waits here. A drive that is gone can take minutes to say so, which must not hold up
+    /// Nothing waits here, so this is also for many files at once. A drive that is gone can take minutes to say so, which must not hold up
     /// anything else, and nothing may hold up what the user saves.
     Separate,
 }
@@ -198,6 +201,7 @@ impl Request {
             _ => &[],
         };
         match self {
+            _ if files.len() > MANY => Lane::Separate,
             _ if files.iter().any(|file| is_on_network(file)) => Lane::Separate,
             Self::Save(..) => Lane::Separate,
             Self::View { .. }
@@ -364,6 +368,7 @@ mod tests {
         let missing = |files| Request::MissingFiles(1, 1, files).lane();
         assert_eq!(missing(vec![local(), share()]), Lane::Separate);
         assert_eq!(missing(vec![local()]), Lane::Quick);
+        assert_eq!(missing(vec![local(); MANY + 1]), Lane::Separate);
         let pixels = Pixels {
             width: 1,
             height: 1,

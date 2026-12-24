@@ -93,6 +93,10 @@ struct Picture {
     size: (u32, u32),
     /// Decoded for the size of the panel.
     bitmap: Option<Bitmap>,
+    /// The bitmap was made before the file was copied again.
+    is_old: bool,
+    /// The small version as a file, which tells whether it still is the same picture.
+    small: Option<Vec<u8>>,
     /// Came from the loader and has to become the bitmap.
     loaded: Option<Pixels>,
     /// The size that the loader was asked for, and the ticket of that request.
@@ -105,6 +109,8 @@ impl Picture {
             original,
             size,
             bitmap: None,
+            is_old: false,
+            small: None,
             loaded,
             asked: None,
         }
@@ -134,10 +140,14 @@ impl Preview {
             && !missing
         {
             let small = payload(Format::Thumbnail)?;
-            let small = small.and_then(|file| image::decode_premultiplied(&file).ok());
+            let pixels = small.as_ref();
+            let pixels = pixels.and_then(|file| image::decode_premultiplied(file).ok());
             let original = Original::File(PathBuf::from(&entry.preview));
-            let body = Body::Image(Picture::new(Some(original), size, small));
-            return Ok(Self::new(entry.id, body, dimensions));
+            let picture = Picture {
+                small,
+                ..Picture::new(Some(original), size, pixels)
+            };
+            return Ok(Self::new(entry.id, Body::Image(picture), dimensions));
         }
         let (body, details) = match entry.kind {
             Kind::Text | Kind::Link => {
@@ -235,6 +245,7 @@ impl Preview {
         if view.pixels.is_none() {
             // The file was changed since it was copied, so the next frame asks once more.
             (picture.size, picture.bitmap, picture.asked) = (view.size, None, None);
+            picture.is_old = false;
         }
         picture.loaded = view.pixels;
     }
@@ -244,9 +255,32 @@ impl Preview {
         matches!(&self.body, Body::Files(files, _) if files.iter().any(|file| !file.exists))
     }
 
-    #[cfg(test)]
     pub fn shows_picture(&self) -> bool {
         matches!(self.body, Body::Image(_))
+    }
+
+    /// Width of the picture as it was decoded, and whether it is from before a copy.
+    #[cfg(test)]
+    pub fn shown_picture(&self) -> Option<(u32, bool)> {
+        let Body::Image(picture) = &self.body else {
+            return None;
+        };
+        let bitmap = picture.bitmap.as_ref()?;
+        Some((unsafe { bitmap.GetPixelSize() }.width, picture.is_old))
+    }
+
+    /// Takes the place of an earlier preview of the same entry.
+    pub fn go_on_from(&mut self, before: Self) {
+        (self.scroll, self.height) = (before.scroll, before.height);
+        if let (Body::Image(picture), Body::Image(old)) = (&mut self.body, before.body)
+            && picture.small.is_some()
+            && (&picture.small, picture.size) == (&old.small, old.size)
+            && old.bitmap.is_some()
+        {
+            // It is sharper than the small version, which would be seen until the file was read.
+            (picture.bitmap, picture.is_old, picture.loaded) = (old.bitmap, true, None);
+            self.details = before.details;
+        }
     }
 
     fn new(entry: i64, body: Body, details: String) -> Self {
@@ -391,11 +425,12 @@ impl App {
                 // Decoding takes too long for every step while the panel changes its size.
                 let bitmap = |pixels: Pixels| canvas.create_bitmap(&pixels);
                 if let Some(Ok(loaded)) = picture.loaded.take().map(bitmap) {
-                    picture.bitmap = Some(loaded);
+                    (picture.bitmap, picture.is_old) = (Some(loaded), false);
                 }
-                let fits = picture.bitmap.as_ref().is_some_and(|picture| {
-                    let size = unsafe { picture.GetPixelSize() };
-                    [size.width, size.height] == pixels || self.drag.is_some()
+                let fits = picture.bitmap.as_ref().is_some_and(|bitmap| {
+                    let size = unsafe { bitmap.GetPixelSize() };
+                    let is_right = [size.width, size.height] == pixels && !picture.is_old;
+                    is_right || self.drag.is_some()
                 });
                 let [width, height] = pixels;
                 match &picture.original {

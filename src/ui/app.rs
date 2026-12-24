@@ -441,7 +441,8 @@ impl App {
             if !self.is_previewed(id) {
                 continue;
             }
-            if entry.width == 0 && Look::of(&entry) == Look::Image {
+            let preview = self.preview.as_ref();
+            if self.is_unread(&entry) && preview.is_some_and(Preview::shows_picture) {
                 // Until the file has been read, nothing better can be shown than what is there.
                 self.examine(&entry);
             } else {
@@ -466,6 +467,12 @@ impl App {
         all.map_or(listed, |all| paths(&String::from_utf8_lossy(&all)))
     }
 
+    /// Whether an entry is a picture file of which nothing is known yet.
+    fn is_unread(&self, entry: &Entry) -> bool {
+        let is_file = entry.kind == Kind::Files && entry.width == 0;
+        is_file && Look::of(entry) == Look::Image && !self.unreadable.contains(&entry.id)
+    }
+
     /// Has the picture file read that an entry consists of.
     pub fn examine(&mut self, entry: &Entry) {
         if !self.examined.contains_key(&entry.id) {
@@ -477,14 +484,18 @@ impl App {
         }
     }
 
-    /// Shows an entry in the preview, at the same place if it was there already.
+    /// Shows an entry in the preview, at the same place if it was there already. What is found out
+    /// about its file later loads it again.
     pub fn load_preview(&mut self, entry: &Entry) -> bool {
+        if self.is_unread(entry) {
+            self.examine(entry);
+        }
         let missing = self.files_missing(entry);
         let Ok(mut preview) = Preview::load(&self.store, entry, missing) else {
             return false;
         };
         if let Some(before) = self.preview.take_if(|open| open.entry == entry.id) {
-            (preview.scroll, preview.height) = (before.scroll, before.height);
+            preview.go_on_from(before);
         }
         self.preview = Some(preview);
         true
@@ -502,14 +513,28 @@ impl App {
         }
     }
 
+    fn set_missing(&mut self, id: i64, missing: bool) {
+        let was_missing = self.missing.insert(id, missing).unwrap_or(false);
+        // The preview looks for more than one file itself.
+        let entry = self.entry(id).filter(|entry| entry.length == 1).cloned();
+        if let Some(entry) = entry.filter(|_| was_missing != missing && self.is_previewed(id)) {
+            self.load_preview(&entry);
+        }
+    }
+
     /// Drops what is known about an entry whose content has changed.
     pub fn forget(&mut self, id: i64) {
+        self.forget_look(id);
+        self.missing.remove(&id);
+        self.requested.remove(&id);
+    }
+
+    /// The same if its files are as they were.
+    fn forget_look(&mut self, id: i64) {
         self.pictures.remove(&id);
         self.full_text.remove(&id);
         self.passages.remove(&id);
         self.found_files.remove(&id);
-        self.missing.remove(&id);
-        self.requested.remove(&id);
         self.examined.remove(&id);
         self.unreadable.remove(&id);
     }
@@ -1747,7 +1772,7 @@ impl App {
             Err(error) => return self.notify(error.to_string()),
         };
         if content.has_missing_files() {
-            self.missing.insert(id, true);
+            self.set_missing(id, true);
             return self.notify("原文件已移动或删除，无法粘贴");
         }
         if let Err(error) = clipboard::write(&content) {
@@ -1986,7 +2011,7 @@ impl App {
             Loaded::Saved(ticket, picture) => self.picture_saved(ticket, picture),
             Loaded::MissingFiles(ticket, id, missing) => {
                 if self.requested.get(&id) == Some(&ticket) {
-                    self.missing.insert(id, missing);
+                    self.set_missing(id, missing);
                 }
             }
             Loaded::Task(Done::ExplorerRestarted(result)) => self.explorer_restarted(result),
@@ -2051,23 +2076,24 @@ impl App {
     fn take_picture(&mut self, id: i64, picture: PictureFile) {
         self.examined.remove(&id);
         // The user may have changed or deleted it meanwhile.
-        if self.entry(id).is_none_or(|entry| entry.kind != Kind::Files) {
+        let entry = self.entry(id).filter(|entry| entry.kind == Kind::Files);
+        let Some(copy) = entry.map(|entry| (id, entry.time)) else {
             return;
-        }
+        };
         let is_previewed = self.is_previewed(id);
         let result = match picture {
             PictureFile::Entry(entry) => {
                 let limit = self.settings.limit();
-                self.store.complete(id, &entry, limit).map(|kept| {
+                self.store.complete(copy, &entry, limit).map(|kept| {
                     if let Some(kept) = kept.filter(|kept| *kept != id) {
                         self.follow(id, kept);
                     }
                 })
             }
-            PictureFile::Thumbnail(size, file) => self.store.set_thumbnail(id, size, &file),
+            PictureFile::Thumbnail(size, file) => self.store.set_thumbnail(copy, size, &file),
             PictureFile::Unreadable => Err("".into()),
         };
-        self.forget(id);
+        self.forget_look(id);
         // The first visible entry stays in place while others get higher.
         self.anchor_scroll();
         if result.and_then(|()| self.load()).is_err() {
@@ -2525,9 +2551,117 @@ pub mod tests {
             answer(&mut app, third, id, PictureFile::Unreadable);
             assert!(!shows_picture(&app) && app.unreadable.contains(&id));
 
-            // Nobody sees it any more.
-            app.view = View::List;
+            // There is no picture that could stay, and the file is asked for nevertheless.
+            app.set_missing(id, true);
+            assert!(app.preview.as_ref().unwrap().shows_missing_files());
             copy(&mut app, 5);
+            assert!(!app.preview.as_ref().unwrap().shows_missing_files());
+            let fourth = app.examined[&id];
+            answer(&mut app, fourth, id, read());
+            assert!(shows_picture(&app));
+
+            // Copied while something else is shown, which it comes back from.
+            app.view = View::Edit;
+            copy(&mut app, 6);
+            assert!(app.examined.is_empty());
+            app.perform(Action::OpenPreview(id));
+            let fifth = app.examined[&id];
+
+            // Copied once more, but the panel was not told yet.
+            let entry = app.store.entries().unwrap().remove(0);
+            let content = Content::load(&app.store, entry.id, false).unwrap().unwrap();
+            let again = content.into_entry().unwrap().unwrap();
+            app.store.add(&again, None, 7, limit).unwrap();
+            answer(&mut app, fifth, id, read());
+            assert_eq!(app.entry(id).unwrap().width, 0);
+            assert_ne!(app.examined[&id], fifth);
+        });
+    }
+
+    #[test]
+    fn a_picture_stays_sharp_until_its_file_was_read_again() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-sharp", window, None);
+            let mut canvas = hidden_canvas();
+            let picture = |length: u32| {
+                let data = vec![255; (length * length * 4) as usize];
+                let (width, height) = (length, length);
+                image::encode_png(&Pixels {
+                    width,
+                    height,
+                    data,
+                })
+                .unwrap()
+            };
+            let file = test_dir("app-sharp-file").join("large.png");
+            std::fs::write(&file, picture(200)).unwrap();
+            let content = Content {
+                files: vec![file.clone()],
+                ..Default::default()
+            };
+            let entry = content.into_entry().unwrap().unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            let shown = |app: &App| app.preview.as_ref().and_then(Preview::shown_picture);
+            let answer = |app: &mut App, small: Vec<u8>| {
+                let ticket = app.examined[&id];
+                let small = PictureFile::Thumbnail((200, 200), small);
+                // The real answer finds that nobody waits for it.
+                app.take(Loaded::PictureFile(ticket, id, small));
+                app.take_pictures();
+            };
+            app.perform(Action::OpenPreview(id));
+            answer(&mut app, picture(20));
+            app.draw(&mut canvas).unwrap();
+            assert_eq!(shown(&app), Some((20, false)));
+            let mut read = |app: &mut App| {
+                let start = Instant::now();
+                while shown(app) != Some((200, false)) {
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.handle(Event::Loaded);
+                    app.draw(&mut canvas).unwrap();
+                }
+            };
+            read(&mut app);
+
+            app.store.add(&entry, None, 3, limit).unwrap();
+            app.load().unwrap();
+            assert_eq!(shown(&app), Some((200, false)));
+            answer(&mut app, picture(20));
+            assert_eq!(shown(&app), Some((200, true)));
+            read(&mut app);
+
+            // Another picture of the same size is not what was there.
+            app.store.add(&entry, None, 4, limit).unwrap();
+            app.load().unwrap();
+            answer(&mut app, picture(30));
+            assert_eq!(shown(&app), None);
+        });
+    }
+
+    #[test]
+    fn the_preview_tells_that_a_picture_file_is_missing() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-missing-picture", window, None);
+            let content = Content {
+                files: vec![test_dir("app-missing-picture-file").join("gone.png")],
+                ..Default::default()
+            };
+            let entry = content.into_entry().unwrap().unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            let shows_missing = |app: &App| app.preview.as_ref().unwrap().shows_missing_files();
+            app.perform(Action::OpenPreview(id));
+            let (files, picture) = (app.requested[&id], app.examined[&id]);
+            app.take(Loaded::MissingFiles(files, id, true));
+            assert!(shows_missing(&app));
+            // That the picture cannot be read either says nothing new about the file.
+            app.take(Loaded::PictureFile(picture, id, PictureFile::Unreadable));
+            app.take_pictures();
+            assert!(shows_missing(&app) && app.unreadable.contains(&id));
             assert!(app.examined.is_empty());
         });
     }

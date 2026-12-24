@@ -255,11 +255,17 @@ impl Store {
     /// Adds the picture to an entry that was only a file so far. If the history has this picture
     /// already, both become one, which keeps the id of the picture and the content of the later
     /// copy. The file is kept in any case. Returns the entry with the picture, or `None` if the
-    /// file entry is gone or was changed meanwhile.
-    pub fn complete(&mut self, id: i64, entry: &NewEntry, limit: Limit) -> Result<Option<i64>> {
+    /// file entry is gone or was changed or copied again since `time`.
+    pub fn complete(
+        &mut self,
+        (id, time): (i64, i64),
+        entry: &NewEntry,
+        limit: Limit,
+    ) -> Result<Option<i64>> {
         let sealed = self.seal(entry)?;
-        let sql = format!("SELECT {TEMPORARY} FROM entry WHERE id = ?1 AND kind = ?2");
-        let file = params![id, Kind::Files as i64];
+        let sql =
+            format!("SELECT {TEMPORARY} FROM entry WHERE id = ?1 AND kind = ?2 AND time = ?3");
+        let file = params![id, Kind::Files as i64, time];
         let is_temporary: Option<bool> = self
             .database
             .query_row(&sql, file, |row| row.get(0))
@@ -271,7 +277,7 @@ impl Store {
         if is_temporary && self.usage()?.bytes + sealed.size > limit.bytes {
             let mut payloads = entry.payloads.iter();
             if let Some((_, file)) = payloads.find(|(format, _)| *format == Format::Thumbnail) {
-                self.set_thumbnail(id, (entry.width, entry.height), file)?;
+                self.set_thumbnail((id, time), (entry.width, entry.height), file)?;
             }
             return Ok(Some(id));
         }
@@ -324,10 +330,10 @@ impl Store {
         })
     }
 
-    /// Keeps what a copied picture file looks like. Copying the file again forgets it.
+    /// Keeps what a picture file looks like that was copied at `time`. Copying it again forgets it.
     pub fn set_thumbnail(
         &mut self,
-        id: i64,
+        (id, time): (i64, i64),
         (width, height): (u32, u32),
         file: &[u8],
     ) -> Result<()> {
@@ -335,8 +341,15 @@ impl Store {
         let transaction = self.database.transaction()?;
         let changed = transaction.execute(
             "UPDATE entry SET width = ?2, height = ?3, size = size + ?4
-             WHERE id = ?1 AND kind = ?5 AND width = 0",
-            params![id, width, height, data.len() as i64, Kind::Files as i64],
+             WHERE id = ?1 AND kind = ?5 AND width = 0 AND time = ?6",
+            params![
+                id,
+                width,
+                height,
+                data.len() as i64,
+                Kind::Files as i64,
+                time
+            ],
         )?;
         if changed > 0 {
             transaction.execute(
@@ -906,11 +919,12 @@ mod tests {
         let mut store = Store::open(&test_dir("store-complete")).unwrap();
         let id = store.add(&file("a"), None, 1, LIMIT).unwrap().unwrap();
         let read = picture("a", "picture");
-        assert_eq!(store.complete(id, &read, LIMIT).unwrap(), Some(id));
+        assert_eq!(store.complete((id, 0), &read, LIMIT).unwrap(), None);
+        assert_eq!(store.complete((id, 1), &read, LIMIT).unwrap(), Some(id));
         assert_eq!(store.entries().unwrap()[0].kind, Kind::Image);
         // Changed by the user before the file was read once more.
         store.replace(id, &picture("", "changed"), LIMIT).unwrap();
-        assert_eq!(store.complete(id, &read, LIMIT).unwrap(), None);
+        assert_eq!(store.complete((id, 1), &read, LIMIT).unwrap(), None);
         let kept = store.payload(id, Format::Original).unwrap();
         assert_eq!(kept.as_deref(), Some(b"changed".as_slice()));
 
@@ -921,11 +935,11 @@ mod tests {
         store.set_member(group, old, true).unwrap();
         let new = store.add(&read, None, 3, LIMIT).unwrap().unwrap();
         let again = picture("b", "picture");
-        assert_eq!(store.complete(old, &again, LIMIT).unwrap(), Some(new));
+        assert_eq!(store.complete((old, 2), &again, LIMIT).unwrap(), Some(new));
         let entries = store.entries().unwrap();
         assert_eq!((entries.len(), entries[0].id), (2, new));
         assert!(entries[0].favorite && entries[0].groups == [group]);
-        assert_eq!(store.complete(old, &again, LIMIT).unwrap(), None);
+        assert_eq!(store.complete((old, 2), &again, LIMIT).unwrap(), None);
         let path = |store: &Store, id| store.payload(id, Format::Files).unwrap();
         // The later copy came from the other file.
         assert_eq!(path(&store, new).as_deref(), Some(b"a".as_slice()));
@@ -953,7 +967,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let read = picture(path, "picture");
-            assert_eq!(store.complete(copied, &read, LIMIT).unwrap(), Some(id));
+            assert_eq!(
+                store.complete((copied, time), &read, LIMIT).unwrap(),
+                Some(id)
+            );
             let entry = store.entries().unwrap().remove(0);
             assert_eq!((entry.id, entry.time, &*entry.preview), (id, time, path));
             assert_eq!(source(&store), expected);
@@ -962,7 +979,7 @@ mod tests {
         let copied = store.add(&file("old"), second, 5, LIMIT).unwrap().unwrap();
         store.add(&shot, first, 6, LIMIT).unwrap();
         let read = picture("old", "picture");
-        assert_eq!(store.complete(copied, &read, LIMIT).unwrap(), Some(id));
+        assert_eq!(store.complete((copied, 5), &read, LIMIT).unwrap(), Some(id));
         assert_eq!(store.entries().unwrap()[0].preview, "old");
         assert_eq!(source(&store), "Shot");
     }
@@ -977,7 +994,7 @@ mod tests {
         let id = store.add(&file("a"), None, 1, limit).unwrap().unwrap();
         store.add(&text(&"b".repeat(1500)), None, 2, limit).unwrap();
         let large = picture("a", &"p".repeat(2000));
-        assert_eq!(store.complete(id, &large, limit).unwrap(), Some(id));
+        assert_eq!(store.complete((id, 1), &large, limit).unwrap(), Some(id));
         let entries = store.entries().unwrap();
         assert_eq!((entries.len(), entries[1].kind), (2, Kind::Files));
         // It is shown anyway.
@@ -987,7 +1004,10 @@ mod tests {
         let kept = store.add(&file("c"), None, 3, limit).unwrap().unwrap();
         store.set_favorite(kept, true).unwrap();
         let large = picture("c", &"q".repeat(2000));
-        assert_eq!(store.complete(kept, &large, limit).unwrap(), Some(kept));
+        assert_eq!(
+            store.complete((kept, 3), &large, limit).unwrap(),
+            Some(kept)
+        );
         assert!(store.payload(kept, Format::Original).unwrap().is_some());
     }
 
@@ -997,8 +1017,10 @@ mod tests {
         let files = file("C:\\a.png");
         let id = store.add(&files, None, 1, LIMIT).unwrap().unwrap();
         let before = store.usage().unwrap().bytes;
-        store.set_thumbnail(id, (30, 20), b"picture").unwrap();
-        store.set_thumbnail(id, (60, 40), b"late").unwrap();
+        store.set_thumbnail((id, 0), (10, 10), b"old").unwrap();
+        assert_eq!(store.entries().unwrap()[0].width, 0);
+        store.set_thumbnail((id, 1), (30, 20), b"picture").unwrap();
+        store.set_thumbnail((id, 1), (60, 40), b"late").unwrap();
         let entry = store.entries().unwrap().remove(0);
         assert_eq!((entry.width, entry.height), (30, 20));
         let kept = store.payload(id, Format::Thumbnail).unwrap();
