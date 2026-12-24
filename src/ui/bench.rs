@@ -292,6 +292,39 @@ fn bench_many_pictures() {
     });
 }
 
+/// Changes in the longest text that can be edited.
+#[test]
+#[ignore]
+fn bench_edit_text() {
+    with_private_clipboard(|window| {
+        let mut app = plain_app("bench-edit", window);
+        let content = text(long_text(39_000).chars().take(39_000).collect());
+        let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+        let id = app.store.add(&entry, None, 2, LIMIT).unwrap().unwrap();
+        app.load().unwrap();
+        let mut canvas = hidden_canvas();
+        let mut steps = Steps::default();
+        let open = steps.step(|| {
+            app.perform(Action::Change(id));
+            draw(&mut app, &mut canvas);
+        });
+        let settling = Duration::from_millis(600);
+        settle(&mut app, &mut canvas, &mut steps, settling);
+        let mut typing = Steps::default();
+        for unit in "some words".repeat(4).encode_utf16() {
+            typing.step(|| {
+                app.handle(Event::Character(unit));
+                app.draw(&mut canvas).unwrap();
+            });
+        }
+        println!(
+            "BENCH editor opens in {open:.1?}, a key takes {:.1?} (at most {:.1?})",
+            typing.average(),
+            typing.longest,
+        );
+    });
+}
+
 /// How long the history takes to open while a large copy is recorded.
 #[test]
 #[ignore]
