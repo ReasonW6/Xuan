@@ -179,6 +179,15 @@ extern "system" fn window_proc(
                 let _ = DestroyWindow(window);
             }
         }
+        // The user logs off or shuts down. All programs are still there when Windows asks whether
+        // it may go on, but none is told to close its window.
+        WM_QUERYENDSESSION => {
+            with(|daemon| daemon.recorder.completes_last_copy());
+            return LRESULT(1);
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            with(|daemon| daemon.recorder.await_last_copy());
+        }
         WM_DESTROY => {
             with(|daemon| daemon.update_tray(NIM_DELETE));
             // A pinned one would stay.

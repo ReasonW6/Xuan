@@ -147,6 +147,14 @@ impl Recorder {
         is_incomplete
     }
 
+    /// Waits until the history has them, as long as a program gets for that at the end.
+    pub fn await_last_copy(&self) {
+        let start = Instant::now();
+        while self.completes_last_copy() && start.elapsed() < ENDING {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Lets the threads do what is left and end.
     pub fn stop(self) {
         self.send(Job::Stop);
@@ -1334,9 +1342,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 let start = Instant::now();
-                while recorder.completes_last_copy() {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                recorder.await_last_copy();
                 assert!(start.elapsed() < REST);
                 assert_eq!(entry(), Some([true, true]));
             }
