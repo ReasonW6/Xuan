@@ -45,7 +45,7 @@ use windows::core::{BOOL, PCWSTR, w};
 use crate::arguments::Arguments;
 use crate::settings::{Material, PanelSize, Settings};
 use crate::store::Store;
-use crate::system::{PANEL_CLASS, REFRESH};
+use crate::system::{OPEN_SETTINGS, PANEL_CLASS, REFRESH};
 use crate::win::{Lock, Result, initialize_com};
 use crate::{paste, recorder};
 use app::App;
@@ -100,6 +100,8 @@ pub enum Event {
     Uncovered,
     /// The history or the pause changed in the background process.
     Refresh,
+    /// The user asked for the settings outside of the panel.
+    OpenSettings,
     Loaded,
     ThemeChanged,
     CaretBlink,
@@ -260,7 +262,7 @@ fn create_window(area: RECT) -> Result<HWND> {
         // Creation computes the frame before WM_NCCALCSIZE can remove it; ask for a second pass.
         let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         SetWindowPos(window, None, 0, 0, 0, 0, flags)?;
-        for message in [REFRESH, WM_CLOSE] {
+        for message in [REFRESH, OPEN_SETTINGS, WM_CLOSE] {
             let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
         }
         Ok(window)
@@ -639,6 +641,7 @@ extern "system" fn window_proc(
                 LRESULT(0)
             }
             REFRESH => push(Event::Refresh),
+            OPEN_SETTINGS => push(Event::OpenSettings),
             LOADED => push(Event::Loaded),
             _ => DefWindowProcW(window, message, wparam, lparam),
         }

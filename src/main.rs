@@ -53,7 +53,7 @@ fn run(arguments: Arguments) -> Result<()> {
             Ok(())
         }
         Action::Quit => {
-            system::stop_daemon();
+            system::stop();
             Ok(())
         }
         Action::Uninstall => uninstall(&arguments),
@@ -82,7 +82,7 @@ fn start(arguments: Arguments) -> Result<()> {
 }
 
 fn uninstall(arguments: &Arguments) -> Result<()> {
-    system::stop_daemon();
+    system::stop();
     let data = arguments.home().data();
     // Opening the store would create one.
     let settings = if store::exists(&data) {

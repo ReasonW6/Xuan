@@ -166,6 +166,8 @@ extern "system" fn window_proc(
         }
         WM_DESTROY => {
             with(|daemon| daemon.update_tray(NIM_DELETE));
+            // A pinned one would stay.
+            close_panel();
             unsafe {
                 let _ = RemoveClipboardFormatListener(window);
                 PostQuitMessage(0);
@@ -227,18 +229,20 @@ impl Daemon {
     }
 
     fn toggle_panel(&self) {
-        match unsafe { FindWindowW(PANEL_CLASS, None) } {
-            Ok(panel) => unsafe {
-                let _ = PostMessageW(Some(panel), WM_CLOSE, WPARAM(0), LPARAM(0));
-            },
-            Err(_) => self.show_panel(&[]),
+        if panel_window().is_some() {
+            close_panel();
+        } else {
+            self.show_panel(&[]);
         }
     }
 
     fn show_panel(&self, arguments: &[&str]) {
-        if let Ok(panel) = unsafe { FindWindowW(PANEL_CLASS, None) } {
+        if let Some(panel) = panel_window() {
             unsafe {
                 let _ = SetForegroundWindow(panel);
+                if arguments.contains(&"--settings") {
+                    let _ = PostMessageW(Some(panel), OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                }
             }
             return;
         }

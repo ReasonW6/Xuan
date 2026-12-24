@@ -225,8 +225,8 @@ pub struct App {
     last_ticket: u64,
     /// The selection moved with the keyboard and has to be scrolled into view.
     pub reveal_selection: bool,
-    /// Entries that disappear for good when the undo message does.
-    deleted: Vec<i64>,
+    /// Entries that disappear for good when the undo message does, and when they were copied.
+    deleted: Vec<(i64, i64)>,
 
     pub source_icons: HashMap<i64, Option<Bitmap>>,
     pub file_icons: HashMap<PathBuf, Option<Bitmap>>,
@@ -391,6 +391,7 @@ impl App {
         let selected = self.selected_entry().map(|entry| entry.id);
         let was_first = self.selected == 0;
         self.entries = self.store.entries()?;
+        self.keep_copied_again();
         self.sources = self.store.sources()?;
         self.groups = self.store.groups()?;
         self.usage = self.store.usage()?;
@@ -406,6 +407,18 @@ impl App {
             })
             .unwrap_or(0);
         Ok(())
+    }
+
+    /// What was copied again after it had been deleted is there again.
+    fn keep_copied_again(&mut self) {
+        let entries = &self.entries;
+        self.deleted.retain(|deleted| {
+            let mut entries = entries.iter().map(|entry| (entry.id, entry.time));
+            entries.any(|entry| entry == *deleted)
+        });
+        if self.deleted.is_empty() {
+            self.toast.take_if(|toast| toast.undo);
+        }
     }
 
     /// Drops what is known about an entry whose content has changed.
@@ -456,7 +469,7 @@ impl App {
                 Filter::Favorites => entry.favorite,
                 Filter::Group(group) => entry.groups.contains(&group),
             };
-            if !filtered || self.deleted.contains(&entry.id) {
+            if !filtered || self.deleted.contains(&(entry.id, entry.time)) {
                 return false;
             }
             if self.terms.is_empty() {
@@ -941,11 +954,18 @@ impl App {
                 let result = self.load();
                 self.report(result);
             }
+            Event::OpenSettings => {
+                // What is being changed or asked comes first.
+                let is_free = matches!(self.view, View::List | View::Preview);
+                if is_free && self.dialog.is_none() {
+                    self.perform(Action::OpenSettings);
+                }
+            }
             Event::Loaded => self.take_loaded(),
             Event::ThemeChanged => self.apply_appearance(),
             Event::CaretBlink => {
                 // Nothing blinks in a panel that only stays beside the window that is used.
-                let blinks = !self.is_pinned || unsafe { GetForegroundWindow() } == self.window;
+                let blinks = !self.is_pinned || self.has_focus();
                 let was_visible = self.caret_visible;
                 self.caret_visible = blinks && !was_visible;
                 let changed = self.caret_visible != was_visible;
@@ -974,7 +994,11 @@ impl App {
     pub fn is_left(&self) -> bool {
         // While developing, the panel can stay open next to other windows.
         let stays = self.busy || self.is_pinned || self.arguments.trace.is_some();
-        !stays && unsafe { GetForegroundWindow() } != self.window
+        !stays && !self.has_focus()
+    }
+
+    pub fn has_focus(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.window }
     }
 
     /// Closes the panel unless that would throw changes away.
@@ -1023,7 +1047,7 @@ impl App {
     fn delete_for_good(&mut self) {
         let deleted = std::mem::take(&mut self.deleted);
         if !deleted.is_empty() {
-            let _ = self.store.delete(&deleted);
+            let _ = self.store.delete_unless_copied(&deleted);
             let _ = self.load();
         }
     }
@@ -1530,7 +1554,8 @@ impl App {
             }
             Action::Delete(id) => {
                 self.delete_for_good();
-                self.deleted.push(id);
+                let time = self.entry(id).map(|entry| (id, entry.time));
+                self.deleted.extend(time);
                 self.view = View::List;
                 self.set_focus(Some(Focus::Search));
                 self.update_shown();
@@ -1656,7 +1681,10 @@ impl App {
             self.hide();
             self.finished = true;
         }
-        let target = self.arguments.target();
+        let mut target = self.arguments.target();
+        if self.is_pinned {
+            target = paste::still_there(target);
+        }
         if !target.is_invalid() && paste::focus(target) && win::accepts_input_from_us(target) {
             paste::send_paste();
         } else {
@@ -2240,6 +2268,51 @@ pub mod tests {
             app.perform(Action::PinPanel);
             app.handle(Event::Deactivated);
             assert!(app.closing);
+        });
+    }
+
+    #[test]
+    fn what_is_copied_again_after_it_was_deleted_stays() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-copied-again", window, None);
+            let copy = |time: i64| {
+                let mut store =
+                    Store::open(&std::env::temp_dir().join("xuan-test/app-copied-again")).unwrap();
+                let entry = store.entries().unwrap().remove(0);
+                let content = Content::load(&store, entry.id, false).unwrap().unwrap();
+                let entry = content.into_entry().unwrap().unwrap();
+                let limit = Settings::default().limit();
+                store.add(&entry, None, time, limit).unwrap();
+            };
+            let id = app.entries[0].id;
+            for told in [true, false] {
+                app.perform(Action::Delete(id));
+                assert!(app.shown.is_empty() && app.toast.is_some());
+                copy(5);
+                if told {
+                    app.handle(Event::Refresh);
+                    assert!(app.shown.len() == 1 && app.toast.is_none());
+                }
+                app.delete_for_good();
+                assert_eq!(app.shown.len(), 1);
+            }
+            app.perform(Action::Delete(id));
+            app.delete_for_good();
+            assert!(app.entries.is_empty());
+        });
+    }
+
+    #[test]
+    fn an_open_panel_can_be_asked_for_the_settings() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-settings", window, None);
+            app.perform(Action::PinPanel);
+            app.view = View::Edit;
+            app.handle(Event::OpenSettings);
+            assert_eq!(app.view, View::Edit);
+            app.view = View::List;
+            app.handle(Event::OpenSettings);
+            assert_eq!(app.view, View::Settings);
         });
     }
 

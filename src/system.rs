@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-    WaitForSingleObject,
+    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -39,12 +39,27 @@ pub const DAEMON_CLASS: PCWSTR = w!("XuanDaemon");
 pub const PANEL_CLASS: PCWSTR = w!("XuanPanel");
 /// Tells the panel that the history or the pause changed.
 pub const REFRESH: u32 = WM_APP + 1;
+/// Asks an open panel to show the settings. The number before belongs to the panel itself.
+pub const OPEN_SETTINGS: u32 = WM_APP + 3;
 
 /// Lets an open panel show what changed.
 pub fn refresh_panel() {
     unsafe {
-        if let Ok(panel) = FindWindowW(PANEL_CLASS, None) {
+        if let Some(panel) = panel_window() {
             let _ = PostMessageW(Some(panel), REFRESH, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn panel_window() -> Option<HWND> {
+    unsafe { FindWindowW(PANEL_CLASS, None).ok() }
+}
+
+/// Closes an open panel. It asks first if a change would be lost.
+pub fn close_panel() {
+    if let Some(panel) = panel_window() {
+        unsafe {
+            let _ = PostMessageW(Some(panel), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -79,14 +94,28 @@ pub fn reload_daemon() -> Option<usize> {
     (result.0 != 0).then_some(answer)
 }
 
-/// Asks a running background process to end and waits until it has.
-pub fn stop_daemon() {
+/// Asks the background process and an open panel to end and waits until they have. Their files
+/// can be replaced or deleted then.
+pub fn stop() {
+    let panel = panel_window().and_then(|panel| unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, process_id(panel));
+        process.ok().map(Handle)
+    });
+    if daemon_window().is_none() {
+        close_panel();
+    }
     for _ in 0..50 {
-        if daemon_window().is_none() {
-            return;
+        if daemon_window().is_some() {
+            // It closes the panel as well.
+            tell_daemon(QUIT, 0, 0);
+        } else if panel_window().is_none() {
+            break;
         }
-        tell_daemon(QUIT, 0, 0);
         std::thread::sleep(Duration::from_millis(100));
+    }
+    if let Some(panel) = panel.filter(|_| panel_window().is_none()) {
+        // Its window is gone a little earlier than its hold on the files.
+        unsafe { WaitForSingleObject(panel.0, 2000) };
     }
 }
 

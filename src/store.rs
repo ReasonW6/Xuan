@@ -386,6 +386,19 @@ impl Store {
         self.release_space()
     }
 
+    /// Deletes entries that still are from the time given with them. Others were copied again.
+    pub fn delete_unless_copied(&mut self, entries: &[(i64, i64)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.database.transaction()?;
+        for (id, time) in entries {
+            transaction.execute("DELETE FROM entry WHERE id = ?1 AND time = ?2", [id, time])?;
+        }
+        transaction.commit()?;
+        self.release_space()
+    }
+
     /// Deletes everything except favorites, pinned and grouped entries.
     pub fn clear(&mut self) -> Result<()> {
         self.database

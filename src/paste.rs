@@ -83,20 +83,42 @@ pub fn target_window() -> HWND {
         if !foreground.is_invalid() && !belongs_to_shell(foreground) {
             return foreground;
         }
-        let mut found = HWND::default();
+        first_window()
+    }
+}
+
+/// The window in front of all others in which the user can work.
+fn first_window() -> HWND {
+    let mut found = HWND::default();
+    unsafe {
         let _ = EnumWindows(Some(find_window), LPARAM((&raw mut found) as isize));
-        found
+    }
+    found
+}
+
+/// The window itself, or another one if it has been closed or hidden since the user went there.
+pub fn still_there(window: HWND) -> HWND {
+    if is_shown(window) {
+        window
+    } else {
+        first_window()
+    }
+}
+
+/// Whether there is something to see of a window. Those of Store apps can be cloaked instead of
+/// hidden.
+fn is_shown(window: HWND) -> bool {
+    unsafe {
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+        IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() && cloaked == 0
     }
 }
 
 unsafe extern "system" fn find_window(window: HWND, found: LPARAM) -> BOOL {
     unsafe {
         let style = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
-        let usable = IsWindowVisible(window).as_bool()
-            && !IsIconic(window).as_bool()
-            && cloaked == 0
+        let usable = is_shown(window)
             && !style.contains(WS_EX_TOOLWINDOW)
             && !style.contains(WS_EX_NOACTIVATE)
             && process_id(window) != std::process::id()
@@ -111,7 +133,13 @@ unsafe extern "system" fn find_window(window: HWND, found: LPARAM) -> BOOL {
 /// Whether the user can be working in this window, and it did not just come up on the way to
 /// another one.
 pub fn is_target(window: HWND) -> bool {
-    !belongs_to_shell(window) && unsafe { IsWindowVisible(window) }.as_bool()
+    is_shown(window) && !belongs_to_shell(window) && !closes_by_itself(&class_name(window))
+}
+
+/// Start, search, notifications and similar parts of Windows, which are gone as soon as the user
+/// clicks somewhere else. Store apps are in a frame with another class.
+fn closes_by_itself(class: &str) -> bool {
+    matches!(class, "Windows.UI.Core.CoreWindow" | "ControlCenterWindow")
 }
 
 pub fn class_name(window: HWND) -> String {
@@ -210,5 +238,18 @@ pub fn accessible_caret(window: HWND) -> Option<RECT> {
             right: left + width,
             bottom: top + height,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_of_windows_that_close_by_themselves_are_no_targets() {
+        assert!(closes_by_itself("Windows.UI.Core.CoreWindow"));
+        assert!(!closes_by_itself("ApplicationFrameWindow"));
+        assert!(!closes_by_itself("Notepad"));
+        assert!(!is_target(HWND::default()));
     }
 }
