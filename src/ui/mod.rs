@@ -20,7 +20,9 @@ mod motion;
 mod options;
 mod overlay;
 mod preview;
+mod recent;
 mod sample;
+mod search;
 mod sketch;
 mod theme;
 mod widgets;
@@ -60,7 +62,7 @@ use glass::Pipeline;
 
 /// Posted by the loader when something it was asked for is ready.
 pub const LOADED: u32 = WM_APP + 2;
-const TIMER_CARET: usize = 1;
+pub const TIMER_CARET: usize = 1;
 pub const TIMER_TIP: usize = 2;
 const TIMER_UNCOVERED: usize = 3;
 const CARET_BLINK: u32 = 530;
@@ -179,7 +181,6 @@ pub fn run(arguments: Arguments) -> Result<()> {
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(Some(window));
         app.arguments.trace("accepts input");
-        SetTimer(Some(window), TIMER_CARET, CARET_BLINK, None);
         // Activation messages from showing the window say nothing about the user.
         EVENTS.with_borrow_mut(|events| {
             events.retain(|event| !matches!(event, Event::Deactivated | Event::Activated))

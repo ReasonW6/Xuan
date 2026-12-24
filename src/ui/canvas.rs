@@ -19,6 +19,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use super::glass::{Desktop, Lean, Lens, Mapping, Pipeline, overlap};
 use super::html::Emphasis;
 use super::icons::{self, Icon};
+use super::recent::Recent;
 use super::theme::Theme;
 use crate::image::Pixels;
 use crate::win::Result;
@@ -353,7 +354,7 @@ pub struct Canvas {
     records: bool,
     /// In device pixels.
     clips: Vec<RECT>,
-    layouts: HashMap<u64, Layout>,
+    layouts: Recent<u64, Layout>,
     pub scale: f32,
     /// Multiplies the opacity of everything drawn.
     pub opacity: f32,
@@ -474,7 +475,7 @@ impl Canvas {
                 content: None,
                 records: false,
                 clips: Vec::new(),
-                layouts: HashMap::new(),
+                layouts: Recent::new(600),
                 scale,
                 opacity: 1.0,
                 offset: (0.0, 0.0),
@@ -578,9 +579,7 @@ impl Canvas {
                 pipeline.retain_stills();
                 self.stills.retain(|name, _| pipeline.has_still(*name));
             }
-            if self.layouts.len() > 600 {
-                self.layouts.clear();
-            }
+            self.layouts.end_frame();
             Ok(())
         }
     }

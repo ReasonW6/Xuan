@@ -1,6 +1,7 @@
 //! The list page: search, filters and the entries of the history.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -23,6 +24,8 @@ use crate::image::Pixels;
 use crate::store::{Entry, Kind};
 use crate::win::now_ms;
 
+/// A search that is finished earlier shows nothing before its results.
+const SHORT_SEARCH: Duration = Duration::from_millis(300);
 /// Space within the slip of an entry: above and below, and at the sides.
 const PADDING: f32 = 8.0;
 pub const SIDE: f32 = 14.0;
@@ -276,7 +279,8 @@ impl App {
     /// begin near what is searched for if it would not be seen otherwise.
     fn look(&self, canvas: &mut Canvas, entry: &Entry) -> Look {
         let (lines, code_lines) = self.frame.most_lines();
-        let passage = self.passages.get(&entry.id);
+        let hit = self.found.get(&entry.id);
+        let passage = hit.and_then(|hit| hit.passage.as_ref());
         let (text, goes_on) = match passage {
             Some(passage) => (passage.text.as_str(), passage.goes_on),
             None => (entry.preview.as_str(), is_cut(entry)),
@@ -549,13 +553,20 @@ impl App {
             canvas.fade_edge(area, Edge::Bottom, MESSAGE_FADE, message);
         }
         self.draw_scrollbar(canvas, area, scroll, height);
+        self.pictures.end_frame();
         self.clip = clip;
     }
 
     fn draw_empty(&mut self, canvas: &mut Canvas) {
+        let searching = self.searching_time();
+        if searching.is_some_and(|time| time < SHORT_SEARCH) {
+            return;
+        }
         let area = self.frame.list();
         let theme = self.theme;
-        let (title, text) = if !self.search.is_empty() {
+        let (title, text) = if searching.is_some() {
+            ("正在搜索", "还有长文本没有查完")
+        } else if !self.search.is_empty() {
             let advice = match self.filter {
                 Filter::All => "换个词再试试",
                 _ => "换个词，或者切换到“全部”再试试",
@@ -1007,11 +1018,8 @@ impl App {
     fn picture(&mut self, canvas: &Canvas, entry: &Entry, framing: &Framing) -> Option<Bitmap> {
         for (ticket, mut pixels) in std::mem::take(&mut self.loaded_pictures) {
             // It may have been changed or drawn in another size since it was asked for.
-            let mut pictures = self.pictures.iter();
-            let Some(id) = pictures
-                .find(|(_, picture)| picture.awaits == Some(ticket))
-                .map(|(id, _)| *id)
-            else {
+            let is_awaited = |picture: &ListPicture| picture.awaits == Some(ticket);
+            let Some(id) = self.pictures.find(is_awaited).copied() else {
                 continue;
             };
             let is_faded = self.entry(id).is_some_and(|entry| {

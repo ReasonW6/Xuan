@@ -173,6 +173,31 @@ pub fn fold(text: &str, lines: usize) -> String {
     folded
 }
 
+/// The same as `str::to_lowercase`, but many times faster for long texts: only few characters
+/// outside of ASCII have a lower case, and none of the Chinese and Japanese ones.
+pub fn lowercase(text: &str) -> String {
+    let may_change = |byte: &u8| matches!(byte, 0xC3..=0xE2 | 0xEA..=0xF4);
+    let mut lower = String::with_capacity(text.len());
+    let (mut copied, mut at) = (0, 0);
+    while let Some(next) = text.as_bytes()[at..].iter().position(may_change) {
+        let start = at + next;
+        let character = text[start..].chars().next().unwrap_or_default();
+        at = start + character.len_utf8();
+        // Its lower case depends on what is around it.
+        if character == 'Σ' {
+            return text.to_lowercase();
+        }
+        if !character.to_lowercase().eq([character]) {
+            lower.push_str(&text[copied..start]);
+            lower.extend(character.to_lowercase());
+            copied = at;
+        }
+    }
+    lower.push_str(&text[copied..]);
+    lower.make_ascii_lowercase();
+    lower
+}
+
 /// A part of a long text around a found word.
 pub struct Passage {
     pub text: String,
@@ -184,21 +209,26 @@ pub struct Passage {
 }
 
 impl Passage {
-    /// `lower` is `text` in lower case, and has the first of `terms` at the place to show.
-    pub fn new(text: &str, lower: &str, terms: &[String]) -> Option<Self> {
-        let places = terms
-            .iter()
-            .filter_map(|term| Some((lower.find(term.as_str())?, term)));
-        let (place, term) = places.min()?;
-        // Lower case can have more characters.
+    /// `lower` is `text` in lower case, and has `term` at this place.
+    pub fn new(text: &str, lower: &str, place: usize, term: &str) -> Option<Self> {
         let mut before = lower[..place].chars().count();
         let is_late = before + AROUND_FOUND > PREVIEW_LENGTH;
-        let (place, _) = text.char_indices().find(|(_, character)| {
-            let count = character.to_lowercase().count();
-            let is_there = before < count;
-            before = before.saturating_sub(count);
-            is_there
-        })?;
+        let start = text.as_bytes().get(..place);
+        let is_same =
+            start.is_some_and(|text| text.eq_ignore_ascii_case(&lower.as_bytes()[..place]));
+        let place = if is_same {
+            place
+        } else {
+            // Lower case can have more characters.
+            let mut characters = text.char_indices();
+            let found = characters.find(|(_, character)| {
+                let count = character.to_lowercase().count();
+                let is_there = before < count;
+                before = before.saturating_sub(count);
+                is_there
+            });
+            found?.0
+        };
         let start = text[..place]
             .char_indices()
             .rev()
@@ -631,6 +661,15 @@ mod tests {
         words.split_whitespace().map(str::to_owned).collect()
     }
 
+    /// The one around the first of these words.
+    fn passage_around(text: &str, words: &str) -> Option<Passage> {
+        let lower = text.to_lowercase();
+        let places = words.split_whitespace();
+        let places = places.filter_map(|word| Some((lower.find(word)?, word)));
+        let (place, word) = places.min()?;
+        Passage::new(text, &lower, place, word)
+    }
+
     #[test]
     fn only_a_short_first_line_above_more_text_is_a_heading() {
         let text = "发布前检查清单\n每次发布前逐项确认，不要跳过：更新版本号";
@@ -719,7 +758,7 @@ mod tests {
     #[test]
     fn words_far_behind_the_preview_are_shown() {
         let text = format!("İ{}\n发票Needle{}", "字".repeat(900), "后".repeat(900));
-        let passage = Passage::new(&text, &text.to_lowercase(), &terms("needle")).unwrap();
+        let passage = passage_around(&text, "needle").unwrap();
         assert!(passage.text.starts_with("发票Needle后"));
         assert_eq!(passage.text.chars().count(), 8 + BEHIND_FOUND);
         assert!(passage.goes_on && passage.is_late);
@@ -727,17 +766,17 @@ mod tests {
         assert!(part.starts_with("…发票Needle后"));
 
         let text = format!("{}needle ", "字".repeat(900));
-        let passage = Passage::new(&text, &text, &terms("x needle")).unwrap();
+        let passage = passage_around(&text, "x needle").unwrap();
         assert_eq!(passage.text.chars().count(), AROUND_FOUND + 7);
         assert!(!passage.goes_on);
-        assert!(Passage::new(&text, &text, &terms("x")).is_none());
-        assert!(!Passage::new(&text, &text, &terms("字")).unwrap().is_late);
+        assert!(passage_around(&text, "x").is_none());
+        assert!(!passage_around(&text, "字").unwrap().is_late);
     }
 
     #[test]
     fn a_word_at_the_end_of_the_preview_has_what_follows_it() {
         let text = format!("{}needle and more", "字".repeat(PREVIEW_LENGTH - 8));
-        let passage = Passage::new(&text, &text, &terms("needle")).unwrap();
+        let passage = passage_around(&text, "needle").unwrap();
         assert!(passage.is_late);
         assert!(passage.text.ends_with("needle and more"));
     }
@@ -804,11 +843,20 @@ mod tests {
 
         // What follows a found word fills all lines.
         let words = terms("number_25");
-        let passage = Passage::new(&code, &code, &words).unwrap();
+        let passage = passage_around(&code, "number_25").unwrap();
         let part = with_end(&passage.text, passage.goes_on);
         let part = code_excerpt(&part, &words, |_| true).unwrap();
         assert!(part.lines().count() >= MOST_CODE_LINES);
         assert!(part.lines().all(|line| line.ends_with(';')), "{part}");
+    }
+
+    #[test]
+    fn lower_case_is_that_of_the_standard_library() {
+        let all: String = ('\0'..=char::MAX).filter(|letter| *letter != 'Σ').collect();
+        assert!(lowercase(&all) == all.to_lowercase());
+        for text in ["", "Aa 中文，ＡＢ。İ ẞ", "ΟΔΟΣ ΣΑ", "🎉 É"] {
+            assert_eq!(lowercase(text), text.to_lowercase());
+        }
     }
 
     #[test]

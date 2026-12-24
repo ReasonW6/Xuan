@@ -257,6 +257,41 @@ fn bench_list() {
     });
 }
 
+/// How much memory a list needs after all of its pictures were seen.
+#[test]
+#[ignore]
+fn bench_many_pictures() {
+    with_private_clipboard(|window| {
+        let mut app = plain_app("bench-many", window);
+        for index in 0..150 {
+            let pixels = screenshot(640, 361 + index);
+            let entry = picture_from_pixels(pixels, app.store.key()).unwrap();
+            let time = 2 + i64::from(index);
+            app.store.add(&entry, None, time, LIMIT).unwrap();
+        }
+        app.load().unwrap();
+        let mut canvas = hidden_canvas();
+        draw(&mut app, &mut canvas);
+        let meter = Meter::start();
+        let mut scroll = Steps::default();
+        for notches in [-1.0, 1.0] {
+            for _ in 0..500 {
+                scroll.step(|| {
+                    app.handle(Event::Wheel(notches));
+                    app.handle(Event::Loaded);
+                    draw(&mut app, &mut canvas);
+                });
+            }
+        }
+        println!(
+            "BENCH list of 150 pictures: scrolls in {:.1?} (at most {:.1?})",
+            scroll.average(),
+            scroll.longest,
+        );
+        meter.report("150 pictures");
+    });
+}
+
 /// How long the history takes to open while a large copy is recorded.
 #[test]
 #[ignore]

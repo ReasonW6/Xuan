@@ -1,14 +1,14 @@
 //! State of the panel and what happens on input.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, IsWindowVisible, KillTimer, SW_HIDE, SetTimer, ShowWindow,
+    GetForegroundWindow, IsWindowVisible, KillTimer, SW_HIDE, SW_SHOW, SetForegroundWindow,
+    SetTimer, ShowWindow,
 };
 
 use super::canvas::{Align, Backdrop, Bitmap, Canvas, Rect, rect};
@@ -19,24 +19,25 @@ use super::frame::{Frame, WindowDrag};
 use super::glass::overlap;
 use super::icons::Icon;
 use super::liquid::{TabRow, Touch};
-use super::list::file_name;
 use super::list::{ListPicture, Row};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
-use super::look::{Look, Passage, has_files, is_picture};
+use super::look::{Look, has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH, Spring};
 use super::options::{Choice, Options};
 use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
 use super::preview::Preview;
+use super::recent::Recent;
 use super::sample::Samples;
+use super::search::{self, Hit, Searcher};
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
-use super::{Event, KeyPress, TIMER_TIP, apply_material, screen_around};
+use super::{CARET_BLINK, Event, KeyPress, TIMER_CARET, TIMER_TIP, apply_material, screen_around};
 use crate::arguments::Arguments;
 use crate::clipboard::{self, Content};
 use crate::hint::Hint;
 use crate::image::Pixels;
 use crate::settings::Settings;
-use crate::store::{Entry, Format, Group, Kind, PREVIEW_LENGTH, Source, Store, Usage};
+use crate::store::{Entry, Format, Group, Kind, Source, Store, Usage};
 use crate::{image, paste, system, win};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +59,12 @@ pub enum Filter {
     Favorites,
     Group(i64),
 }
+
+/// So many decoded pictures of the list are kept while others are visible.
+const MOST_PICTURES: usize = 48;
+/// How long a frame waits for what is found in long texts. All of a usual history is searched
+/// within that time.
+const PATIENCE: Duration = Duration::from_millis(8);
 
 /// Text field that receives the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Hash)]
@@ -128,12 +135,6 @@ pub struct Toast {
     pub until: Instant,
 }
 
-/// The text of an entry that is longer than its preview.
-struct LongText {
-    text: String,
-    lower: String,
-}
-
 pub struct App {
     pub arguments: Arguments,
     pub window: HWND,
@@ -185,10 +186,12 @@ pub struct App {
     /// Counts lists that have nothing to do with the one before. Within one, entries glide to
     /// their new places.
     pub arrangement: u32,
-    /// Lowercase full text of long entries, read on the first search.
-    full_text: HashMap<i64, LongText>,
-    /// The parts of them around what is searched for.
-    pub passages: HashMap<i64, Passage>,
+    /// Searches long texts. Started with the first search.
+    searcher: Option<Searcher>,
+    /// The ticket of the search that is not finished, and since when it runs.
+    awaited: Option<(u64, Instant)>,
+    /// What was found in long texts.
+    pub found: HashMap<i64, Hit>,
     /// The file that is searched for, of entries with several ones.
     pub found_files: HashMap<i64, PathBuf>,
 
@@ -231,7 +234,7 @@ pub struct App {
     pub source_icons: HashMap<i64, Option<Bitmap>>,
     /// With the ticket of the request for each.
     file_icons: HashMap<PathBuf, (u64, Option<Bitmap>)>,
-    pub pictures: HashMap<i64, ListPicture>,
+    pub pictures: Recent<i64, ListPicture>,
     pub missing: HashMap<i64, bool>,
     /// Entries whose files are looked for or were, and the ticket of that request.
     requested: HashMap<i64, u64>,
@@ -263,6 +266,9 @@ pub struct App {
     pub text_layouts: Vec<(Focus, super::canvas::Layout, (f32, f32))>,
     pub caret: Option<Rect>,
     pub caret_visible: bool,
+    /// Whether the caret does so, and whether the timer for that runs.
+    blinks: bool,
+    timer_runs: bool,
     /// Area that can be seen and clicked, in window coordinates.
     pub clip: Rect,
     /// Off while drawing things that are covered by others.
@@ -326,8 +332,9 @@ impl App {
             anchor: None,
             entrance: 0,
             arrangement: 0,
-            full_text: HashMap::new(),
-            passages: HashMap::new(),
+            searcher: None,
+            awaited: None,
+            found: HashMap::new(),
             found_files: HashMap::new(),
             preview: None,
             editor: None,
@@ -352,7 +359,7 @@ impl App {
             deleted: Vec::new(),
             source_icons: HashMap::new(),
             file_icons: HashMap::new(),
-            pictures: HashMap::new(),
+            pictures: Recent::new(MOST_PICTURES),
             missing: HashMap::new(),
             requested: HashMap::new(),
             examined: HashMap::new(),
@@ -374,6 +381,8 @@ impl App {
             text_layouts: Vec::new(),
             caret: None,
             caret_visible: true,
+            blinks: true,
+            timer_runs: false,
             clip: frame.full(),
             interactive: true,
             busy: false,
@@ -392,8 +401,7 @@ impl App {
 
     /// Reads the history again, keeping the selection where it was.
     pub fn load(&mut self) -> win::Result<()> {
-        let selected = self.selected_entry().map(|entry| entry.id);
-        let was_first = self.selected == 0;
+        let selected = self.chosen_entry();
         let entries = self.store.entries()?;
         let before = std::mem::replace(&mut self.entries, entries);
         self.forget_copied_again(&before);
@@ -402,17 +410,24 @@ impl App {
         self.groups = self.store.groups()?;
         self.usage = self.store.usage()?;
         self.pictures
-            .retain(|id, _| self.entries.iter().any(|entry| entry.id == *id));
+            .retain(|id| self.entries.iter().any(|entry| entry.id == *id));
         self.update_shown();
-        self.selected = selected
-            .filter(|_| !was_first)
-            .and_then(|id| {
-                self.shown
-                    .iter()
-                    .position(|index| self.entries[*index].id == id)
-            })
-            .unwrap_or(0);
+        self.select_again(selected);
         Ok(())
+    }
+
+    /// The entry that is selected, unless that is only because it is the first one.
+    fn chosen_entry(&self) -> Option<i64> {
+        let selected = self.selected_entry().filter(|_| self.selected > 0);
+        selected.map(|entry| entry.id)
+    }
+
+    fn select_again(&mut self, chosen: Option<i64>) {
+        let place = chosen.and_then(|id| {
+            let mut shown = self.shown.iter();
+            shown.position(|index| self.entries[*index].id == id)
+        });
+        self.selected = place.unwrap_or(0);
     }
 
     /// A file may be back or have changed since the last copy.
@@ -549,8 +564,10 @@ impl App {
     /// The same if its files are as they were.
     fn forget_look(&mut self, id: i64) {
         self.pictures.remove(&id);
-        self.full_text.remove(&id);
-        self.passages.remove(&id);
+        self.found.remove(&id);
+        if let Some(searcher) = &self.searcher {
+            searcher.forget(id);
+        }
         self.found_files.remove(&id);
         self.examined.remove(&id);
         self.unreadable.remove(&id);
@@ -573,17 +590,112 @@ impl App {
     }
 
     pub fn update_shown(&mut self) {
-        self.terms = self
+        let terms: Vec<String> = self
             .search
             .text()
             .to_lowercase()
             .split_whitespace()
             .map(str::to_owned)
             .collect();
-        if !self.terms.is_empty() {
-            self.read_long_texts();
+        if terms != self.terms {
+            for hit in self.found.values_mut() {
+                hit.carry_over(&self.terms, &terms);
+            }
+            self.terms = terms;
         }
-        let matches = |entry: &Entry| {
+        self.search_long_texts();
+        self.choose_shown();
+    }
+
+    /// Has the texts searched of which nothing is known yet. That usually takes less than a moment,
+    /// and then the list changes only once.
+    fn search_long_texts(&mut self) {
+        self.awaited = None;
+        if self.terms.is_empty() {
+            if !self.found.is_empty() {
+                self.found.clear();
+                self.searcher.iter().for_each(Searcher::rest);
+            }
+            return;
+        }
+        let unknown = self.entries.iter().filter(|entry| self.is_unknown(entry));
+        let unknown = unknown.filter_map(|entry| Some((entry.id, search::long_format(entry)?)));
+        let unknown: Vec<_> = unknown.collect();
+        if unknown.is_empty() {
+            return;
+        }
+        let number = self.ticket();
+        let (window, archive) = (self.window, &self.loader.archive);
+        self.searcher
+            .get_or_insert_with(|| Searcher::start(window, archive.clone()))
+            .search(number, self.terms.clone(), unknown);
+        self.awaited = Some((number, Instant::now()));
+        self.await_found(PATIENCE, |app| app.awaited.is_some());
+    }
+
+    /// Whether the text of an entry still has to be searched.
+    fn is_unknown(&self, entry: &Entry) -> bool {
+        let hit = self.found.get(&entry.id);
+        search::long_format(entry).is_some() && hit.is_none_or(|hit| hit.is_guess)
+    }
+
+    /// Takes over what is found within this time, as long as it is needed. Returns whether there was
+    /// something.
+    fn await_found(&mut self, time: Duration, is_needed: impl Fn(&Self) -> bool) -> bool {
+        let until = Instant::now() + time;
+        let mut has_changed = false;
+        while is_needed(self) {
+            let searcher = self.searcher.as_ref();
+            let Some(found) = searcher.and_then(|searcher| searcher.next(until)) else {
+                break;
+            };
+            if self
+                .awaited
+                .is_some_and(|(number, _)| number == found.number)
+            {
+                self.awaited.take_if(|_| found.is_complete);
+                self.found.extend(found.hits);
+                has_changed = true;
+            }
+        }
+        has_changed
+    }
+
+    /// Shows what was found in long texts meanwhile.
+    fn take_found(&mut self) {
+        if self.await_found(Duration::ZERO, |app| app.awaited.is_some()) {
+            self.anchor_scroll();
+            let selected = self.chosen_entry();
+            self.choose_shown();
+            self.select_again(selected);
+        }
+    }
+
+    /// Lets a key act on the first entry only when it is known which one that is.
+    fn find_first(&mut self) {
+        let is_open = |app: &Self| {
+            let first = app.shown.first().filter(|_| app.from_sources != Some(0));
+            let before = first.map_or(app.entries.len(), |first| first + 1);
+            let mut before = app.entries[..before].iter();
+            app.awaited.is_some() && before.any(|entry| app.is_unknown(entry))
+        };
+        while self.selected == 0 && is_open(self) {
+            let number = self.awaited;
+            let is_same = |app: &Self| app.awaited == number;
+            if !self.await_found(Duration::from_secs(10), |app| is_same(app) && is_open(app)) {
+                return;
+            }
+            self.choose_shown();
+        }
+    }
+
+    /// How long the search runs that is not finished.
+    pub fn searching_time(&self) -> Option<Duration> {
+        self.awaited.map(|(_, since)| since.elapsed())
+    }
+
+    fn choose_shown(&mut self) {
+        let is_visible = |entry: &Entry| {
             let filtered = match self.filter {
                 Filter::All => true,
                 Filter::Text => entry.kind == Kind::Text,
@@ -593,95 +705,54 @@ impl App {
                 Filter::Favorites => entry.favorite,
                 Filter::Group(group) => entry.groups.contains(&group),
             };
-            if !filtered || self.deleted.contains(&(entry.id, entry.time)) {
-                return false;
+            filtered && !self.deleted.contains(&(entry.id, entry.time))
+        };
+        let (mut shown, mut others) = (Vec::new(), Vec::new());
+        for (index, entry) in self.entries.iter().enumerate() {
+            if !is_visible(entry) {
+                continue;
             }
             if self.terms.is_empty() {
-                return true;
+                shown.push(index);
+                continue;
             }
+            let preview = entry.preview.to_lowercase();
+            let hit = self.found.get(&entry.id);
+            let has = |(place, term): (usize, &String)| {
+                preview.contains(term) || hit.is_some_and(|hit| hit.words[place])
+            };
             let source = entry.source.and_then(|id| self.sources.get(&id));
             let source = source.map_or_else(String::new, |source| source.name.to_lowercase());
-            let text = self.searched_text(entry);
-            self.terms
-                .iter()
-                .all(|term| text.contains(term) || source.contains(term))
-        };
-        self.shown = (0..self.entries.len())
-            .filter(|index| matches(&self.entries[*index]))
-            .collect();
-        self.from_sources = None;
-        if !self.terms.is_empty() {
-            // Entries that only come from a program with such a name are at the end.
-            let (mut shown, others): (Vec<_>, Vec<_>) = self.shown.iter().partition(|index| {
-                let text = self.searched_text(&self.entries[**index]);
-                self.terms.iter().all(|term| text.contains(term))
-            });
-            self.from_sources = (!others.is_empty()).then_some(shown.len());
-            shown.extend(others);
-            self.shown = shown;
+            let mut terms = self.terms.iter().enumerate();
+            if terms.clone().all(has) {
+                shown.push(index);
+            } else if terms.all(|(place, term)| has((place, term)) || source.contains(term)) {
+                others.push(index);
+            }
         }
+        // Entries that only come from a program with such a name are at the end.
+        self.from_sources = (!others.is_empty()).then_some(shown.len());
+        shown.extend(others);
+        self.shown = shown;
         self.locate_found();
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
         self.rows.clear();
     }
 
-    /// What an entry contains, in lower case.
-    fn searched_text(&self, entry: &Entry) -> Cow<'_, str> {
-        match self.full_text.get(&entry.id) {
-            Some(text) => (&text.lower).into(),
-            None => entry.preview.to_lowercase().into(),
-        }
-    }
-
-    fn read_long_texts(&mut self) {
-        for entry in &self.entries {
-            let format = match entry.kind {
-                Kind::Text | Kind::Link if entry.length > PREVIEW_LENGTH => Format::Text,
-                Kind::Files if entry.length > 20 => Format::Files,
-                _ => continue,
-            };
-            if !self.full_text.contains_key(&entry.id)
-                && let Ok(Some(text)) = self.store.payload(entry.id, format)
-            {
-                // Previews begin at the same place.
-                let text = String::from_utf8_lossy(&text).trim_start().to_owned();
-                let lower = text.to_lowercase();
-                self.full_text.insert(entry.id, LongText { text, lower });
-            }
-        }
-    }
-
-    /// Notes where it is in long texts and in several files, so that the list can show it.
+    /// Notes which of several files was found, so that the list can show it.
     fn locate_found(&mut self) {
-        self.passages.clear();
         self.found_files.clear();
         if self.terms.is_empty() {
             return;
         }
         for index in &self.shown {
             let entry = &self.entries[*index];
-            let long = self.full_text.get(&entry.id);
-            if entry.kind == Kind::Files && entry.length > 1 {
-                let files = long.map_or(&entry.preview, |long| &long.text);
-                let has = |file: &&str, term: &String| {
-                    let name = file_name(Path::new(file)).to_lowercase();
-                    name.contains(term)
-                };
-                let found = files
-                    .lines()
-                    .find(|file| self.terms.iter().all(|term| has(file, term)))
-                    .or_else(|| {
-                        let mut files = files.lines();
-                        files.find(|file| self.terms.iter().any(|term| has(file, term)))
-                    });
-                if let Some(file) = found {
-                    self.found_files.insert(entry.id, file.into());
-                }
-            } else if let Some(long) = long
-                && let Some(passage) = Passage::new(&long.text, &long.lower, &self.terms)
-            {
-                self.passages.insert(entry.id, passage);
+            if entry.kind != Kind::Files || entry.length < 2 {
+                continue;
             }
+            let file = self.found.get(&entry.id).and_then(|hit| hit.file.clone());
+            let file = file.or_else(|| search::find_file(&entry.preview, &self.terms));
+            self.found_files.extend(file.map(|file| (entry.id, file)));
         }
     }
 
@@ -761,6 +832,7 @@ impl App {
     }
 
     pub fn draw(&mut self, canvas: &mut Canvas) -> win::Result<()> {
+        self.keep_time(self.has_focus());
         self.dirty = false;
         canvas.resize(self.size, self.scale)?;
         self.motion.begin();
@@ -1067,6 +1139,7 @@ impl App {
             }
             Event::Activated => {
                 self.dirty = was_dirty || self.theme.glass;
+                self.keep_time(true);
                 if let Some(shadow) = &mut self.shadow {
                     shadow.follow();
                 }
@@ -1091,15 +1164,18 @@ impl App {
                     self.perform(Action::OpenSettings);
                 }
             }
-            Event::Loaded => self.take_loaded(),
+            Event::Loaded => {
+                self.take_loaded();
+                self.take_found();
+            }
             Event::ThemeChanged => self.apply_appearance(),
             Event::CaretBlink => {
-                // Nothing blinks in a panel that only stays beside the window that is used.
-                let blinks = !self.is_pinned || self.has_focus();
-                let was_visible = self.caret_visible;
-                self.caret_visible = blinks && !was_visible;
-                let changed = self.caret_visible != was_visible;
-                self.dirty = was_dirty || (changed && self.focus.is_some());
+                self.dirty = was_dirty;
+                if self.blinks {
+                    self.caret_visible = !self.caret_visible;
+                    self.dirty |= self.focus.is_some();
+                }
+                self.keep_time(self.has_focus());
                 if self
                     .toast
                     .as_ref()
@@ -1117,6 +1193,26 @@ impl App {
                 self.tip_visible = self.tip.is_some();
             }
             Event::Close => self.close_or_ask(),
+        }
+    }
+
+    /// Runs the timer of the caret and of messages only while there is something for it to do.
+    /// Nothing blinks in a panel that only stays beside the window that is used.
+    fn keep_time(&mut self, has_focus: bool) {
+        let blinks = !self.is_pinned || has_focus;
+        if std::mem::replace(&mut self.blinks, blinks) != blinks {
+            self.dirty |= self.focus.is_some() && self.caret_visible != blinks;
+            self.caret_visible = blinks;
+        }
+        let runs = blinks || self.toast.is_some();
+        if std::mem::replace(&mut self.timer_runs, runs) != runs {
+            unsafe {
+                if runs {
+                    SetTimer(Some(self.window), TIMER_CARET, CARET_BLINK, None);
+                } else {
+                    let _ = KillTimer(Some(self.window), TIMER_CARET);
+                }
+            }
         }
     }
 
@@ -1158,6 +1254,17 @@ impl App {
             let _ = ShowWindow(self.window, SW_HIDE);
         }
         self.shadow = None;
+    }
+
+    /// Tells why something did not work, in a window that may be hidden already.
+    fn stay(&mut self, text: impl Into<String>) {
+        unsafe {
+            if !IsWindowVisible(self.window).as_bool() {
+                let _ = ShowWindow(self.window, SW_SHOW);
+                let _ = SetForegroundWindow(self.window);
+            }
+        }
+        self.notify(text);
     }
 
     /// Last work before the process ends.
@@ -1478,6 +1585,15 @@ impl App {
             control,
             ..
         } = press;
+        let acts_on_entry = match key {
+            VK_RETURN | VK_TAB | VK_DELETE | VK_APPS => true,
+            VK_F10 => shift,
+            VK_E | VK_D | VK_P | VIRTUAL_KEY(0x31..=0x39) => control,
+            _ => false,
+        };
+        if acts_on_entry {
+            self.find_first();
+        }
         let selected = self.selected_entry().map(|entry| entry.id);
         let composing = !self.search.composition.is_empty();
         match key {
@@ -1788,10 +1904,16 @@ impl App {
     }
 
     fn paste(&mut self, id: i64, plain: bool) {
+        // Something large takes a while to read and to decode, and the target needs the focus
+        // anyway. Only files are looked for before that, because they often are not there.
+        let has_files = self.entry(id).is_some_and(|it| it.kind == Kind::Files);
+        if !has_files && !self.is_pinned {
+            self.hide();
+        }
         let content = match Content::load(&self.store, id, plain) {
             Ok(Some(content)) => content,
-            Ok(None) => return self.notify("这个条目已经不在了"),
-            Err(error) => return self.notify(error.to_string()),
+            Ok(None) => return self.stay("这个条目已经不在了"),
+            Err(error) => return self.stay(error.to_string()),
         };
         if content.has_missing_files() {
             self.missing.insert(id, true);
@@ -1805,14 +1927,13 @@ impl App {
             self.anchor_scroll();
             self.update_shown();
         }
-        if let Err(error) = clipboard::write(&content) {
-            return self.notify(format!("无法写入剪贴板：{error}"));
-        }
         if !self.is_pinned {
-            // Disappear at once: the target must have the focus before it receives the keys.
             self.hide();
-            self.finished = true;
         }
+        if let Err(error) = clipboard::write(&content) {
+            return self.stay(format!("无法写入剪贴板：{error}"));
+        }
+        self.finished = !self.is_pinned;
         let target = self.target(paste::is_shown);
         let target = target.unwrap_or_else(paste::first_window);
         if !target.is_invalid() && paste::focus(target) && win::accepts_input_from_us(target) {
@@ -2464,6 +2585,29 @@ pub mod tests {
     }
 
     #[test]
+    fn a_pinned_panel_beside_the_used_window_does_not_wake_up() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-still", window, None);
+            let mut canvas = hidden_canvas();
+            let mut state = |app: &mut App| {
+                app.draw(&mut canvas).unwrap();
+                (app.timer_runs, app.caret_visible)
+            };
+            assert_eq!(state(&mut app), (true, true));
+            app.perform(Action::PinPanel);
+            assert_eq!(state(&mut app), (false, false));
+            app.notify("a message");
+            assert_eq!(state(&mut app), (true, false));
+            app.toast.as_mut().unwrap().until = Instant::now();
+            std::thread::sleep(Duration::from_millis(2));
+            app.handle(Event::CaretBlink);
+            assert_eq!(state(&mut app), (false, false));
+            app.handle(Event::Activated);
+            assert!(app.timer_runs && app.caret_visible);
+        });
+    }
+
+    #[test]
     fn a_window_that_is_gone_is_replaced_by_the_one_before() {
         with_private_clipboard(|window| {
             let mut app = app("app-target", window, None);
@@ -2708,6 +2852,41 @@ pub mod tests {
             app.load().unwrap();
             answer(&mut app, picture(30));
             assert_eq!(shown(&app), None);
+        });
+    }
+
+    #[test]
+    fn a_key_acts_on_the_first_entry_that_is_found() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-first-found", window, None);
+            let limit = app.settings.limit();
+            let mut add = |text: String, time| {
+                let content = Content {
+                    text: Some(text),
+                    ..Default::default()
+                };
+                let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+                app.store.add(&entry, None, time, limit).unwrap().unwrap()
+            };
+            let short = add("needle".to_owned(), 2);
+            let long = add("一行文字\n".repeat(400_000) + "needle", 3);
+            app.load().unwrap();
+            let press = |app: &mut App, key| {
+                app.handle(Event::Key(KeyPress {
+                    key,
+                    repeated: false,
+                    shift: false,
+                    control: false,
+                    alt: false,
+                }));
+            };
+            let previewed = |app: &App| app.preview.as_ref().map(|preview| preview.entry);
+            // The other one is there at once, but the long one is newer.
+            app.handle(Event::Committed("needle".to_owned()));
+            let first = app.selected_entry().unwrap().id;
+            assert_eq!(first == short, app.awaited.is_some());
+            press(&mut app, VK_TAB);
+            assert_eq!(previewed(&app), Some(long));
         });
     }
 
