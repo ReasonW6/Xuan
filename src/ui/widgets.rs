@@ -542,8 +542,11 @@ impl App {
         let bottom = (area.bottom() - 8.0).min(self.frame.height - self.theme.corner);
         let track = rect(area.right() - BORDER - 10.0, top, 10.0, bottom - top);
         let length = (track.height * area.height / height).max(32.0);
-        let progress = (scroll / (height - area.height)).clamp(0.0, 1.0);
-        let y = track.y + (track.height - length) * progress;
+        let (hidden, room) = (height - area.height, (track.height - length).max(1.0));
+        if self.interactive {
+            self.scroll_ratio = hidden / room;
+        }
+        let y = track.y + room * (scroll / hidden).clamp(0.0, 1.0);
         let dragging = matches!(self.drag, Some(Drag::Scrollbar(..)));
         let near = self.is_over(canvas, track) || dragging;
         let grow = self

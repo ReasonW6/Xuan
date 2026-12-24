@@ -239,6 +239,8 @@ pub struct App {
     pub pressed_at: (f32, f32),
     /// What the pieces of glass are doing, by their names.
     pub touches: HashMap<u64, Touch>,
+    /// How far the page scrolls when its scrollbar moves by one pixel, as it was drawn last.
+    pub scroll_ratio: f32,
     pub tab_row: TabRow,
     pub tab_drag: bool,
     /// Whether the mouse was used more recently than the keys that select entries.
@@ -347,6 +349,7 @@ impl App {
             last_mouse: None,
             pressed_at: (0.0, 0.0),
             touches: HashMap::new(),
+            scroll_ratio: 1.0,
             tab_row: TabRow::default(),
             tab_drag: false,
             by_mouse: false,
@@ -1056,8 +1059,7 @@ impl App {
             Some(Drag::Text(focus)) => self.place_caret(focus, (x, y), true),
             Some(Drag::Sketch) => self.drag_gesture(x, y),
             Some(Drag::Scrollbar(from, scroll)) => {
-                let ratio = self.scroll_ratio();
-                self.set_scroll(scroll + (y - from) * ratio);
+                self.set_scroll(scroll + (y - from) * self.scroll_ratio);
             }
             Some(Drag::Tint) => {
                 let tint = self.options.tint_at(x);
@@ -1139,20 +1141,6 @@ impl App {
             }
             _ => self.scroll = scroll,
         }
-    }
-
-    /// Content pixels per pixel the scrollbar moves.
-    fn scroll_ratio(&self) -> f32 {
-        let (content, visible) = match (self.view, &self.preview) {
-            (View::Preview, Some(preview)) => (preview.height, self.frame.sheet().height),
-            (View::Settings, _) => (self.options.height, self.frame.list().height),
-            (View::Edit, _) => {
-                let height = self.editor.as_ref().map_or(0.0, |editor| editor.height);
-                (height, self.frame.sheet().height)
-            }
-            _ => (self.estimated_height(), self.frame.list().height),
-        };
-        (content / visible.max(1.0)).max(1.0)
     }
 
     pub fn field(&mut self, focus: Focus) -> Option<&mut Field> {

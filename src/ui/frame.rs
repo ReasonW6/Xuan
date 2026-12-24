@@ -458,6 +458,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Event;
     use super::super::app::tests::{glass_app, hidden_canvas};
     use super::super::canvas::Backdrop;
     use super::*;
@@ -527,6 +528,35 @@ mod tests {
                         assert_eq!(app.edges((x, y)), (0, 0), "{x} {y}");
                     }
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn the_scrollbar_stays_below_the_mouse_that_drags_it() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("frame-scrolling", window);
+            let mut canvas = hidden_canvas();
+            let list = app.frame.list();
+            for (is_glass, height) in [(true, 900.0), (true, 40_000.0), (false, 40_000.0)] {
+                app.theme.corner = if is_glass { 26.0 } else { 0.0 };
+                let mut thumb = |app: &mut App| {
+                    app.hits.clear();
+                    let draw = |canvas: &mut Canvas| {
+                        app.draw_scrollbar(canvas, list, app.scroll, height);
+                    };
+                    canvas.frame(Backdrop::Glass(26.0), draw).unwrap();
+                    let is_thumb = |hit: &&(Rect, Action)| hit.1 == Action::Scrollbar;
+                    app.hits.iter().find(is_thumb).unwrap().0
+                };
+                app.scroll = 0.0;
+                let before = thumb(&mut app);
+                let (x, y) = (before.x + 2.0, before.y + 10.0);
+                app.handle(Event::MouseDown(x, y));
+                app.handle(Event::MouseMove(x, y + 60.0));
+                let moved = thumb(&mut app).y - before.y;
+                app.handle(Event::MouseUp(x, y + 60.0));
+                assert!((moved - 60.0).abs() < 0.1, "{height}: {moved}");
             }
         });
     }
