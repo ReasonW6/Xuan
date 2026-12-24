@@ -1,5 +1,6 @@
 //! Image conversion through the Windows Imaging Component. COM must be initialized.
 
+use std::ops::DerefMut;
 use std::path::Path;
 
 use windows::Win32::Graphics::Gdi::{HBITMAP, HPALETTE};
@@ -9,7 +10,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STATSTG, STGM_READ,
     STGM_SHARE_DENY_NONE, STREAM_SEEK_SET,
 };
-use windows::Win32::UI::Shell::{SHCreateMemStream, SHCreateStreamOnFileEx};
+use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::win::Result;
@@ -42,23 +43,29 @@ pub struct Pixels {
 
 /// A picture file, in memory or on a disk. From a disk, only the parts that are needed are read.
 pub trait File {
-    fn stream(&self) -> Result<IStream>;
+    /// # Safety
+    /// The stream reads from this file, so nothing may keep it for longer.
+    unsafe fn stream(&self, factory: &IWICImagingFactory) -> Result<IStream>;
 }
 
 impl File for [u8] {
-    fn stream(&self) -> Result<IStream> {
-        Ok(unsafe { SHCreateMemStream(Some(self)) }.ok_or("内存不足")?)
+    unsafe fn stream(&self, factory: &IWICImagingFactory) -> Result<IStream> {
+        unsafe {
+            let stream = factory.CreateStream()?;
+            stream.InitializeFromMemory(self)?;
+            Ok(stream.cast()?)
+        }
     }
 }
 
 impl File for Vec<u8> {
-    fn stream(&self) -> Result<IStream> {
-        self.as_slice().stream()
+    unsafe fn stream(&self, factory: &IWICImagingFactory) -> Result<IStream> {
+        unsafe { self.as_slice().stream(factory) }
     }
 }
 
 impl File for Path {
-    fn stream(&self) -> Result<IStream> {
+    unsafe fn stream(&self, _: &IWICImagingFactory) -> Result<IStream> {
         let mode = (STGM_READ | STGM_SHARE_DENY_NONE).0;
         let path = HSTRING::from(self.as_os_str());
         Ok(unsafe { SHCreateStreamOnFileEx(&path, mode, 0, false, None)? })
@@ -75,20 +82,24 @@ fn open(factory: &IWICImagingFactory, file: &(impl File + ?Sized)) -> Result<IWI
 }
 
 fn decoder(factory: &IWICImagingFactory, file: &(impl File + ?Sized)) -> Result<IWICBitmapDecoder> {
-    let (stream, options) = (file.stream()?, WICDecodeMetadataCacheOnDemand);
-    Ok(unsafe { factory.CreateDecoderFromStream(&stream, std::ptr::null(), options)? })
+    unsafe {
+        let (stream, options) = (file.stream(factory)?, WICDecodeMetadataCacheOnDemand);
+        Ok(factory.CreateDecoderFromStream(&stream, std::ptr::null(), options)?)
+    }
 }
 
 /// Whether a file contains more than what is shown of it, like an animation or several pages.
 pub fn has_more_frames(file: &(impl File + ?Sized)) -> bool {
     const HEAD: usize = 1 << 16;
-    let decoder = factory().and_then(|factory| decoder(&factory, file));
+    let Ok(factory) = factory() else {
+        return false;
+    };
     let has_more = |decoder: IWICBitmapDecoder| {
         let count = unsafe { decoder.GetFrameCount() };
         count.is_ok_and(|count| count > 1)
     };
-    let head = || file.stream().and_then(|stream| read_head(&stream, HEAD));
-    decoder.is_ok_and(has_more) || head().is_ok_and(|head| is_animated(&head))
+    let head = || read_head(&unsafe { file.stream(&factory) }?, HEAD);
+    decoder(&factory, file).is_ok_and(has_more) || head().is_ok_and(|head| is_animated(&head))
 }
 
 /// Windows shows only one frame of animated PNG and AVIF files and does not tell that there are
@@ -182,22 +193,27 @@ fn upright(
 }
 
 fn read(source: &IWICBitmapSource, format: *const windows::core::GUID) -> Result<Pixels> {
+    let ((width, height), length) = (size(source)?, length(source)?);
+    let mut data = vec![0; length];
     unsafe {
         let source = WICConvertBitmapSource(format, source)?;
-        let (mut width, mut height) = (0, 0);
-        source.GetSize(&mut width, &mut height)?;
-        let length = width as usize * height as usize * 4;
-        if length == 0 || u32::try_from(length).is_err() {
-            return Err("图片尺寸不受支持".into());
-        }
-        let mut data = vec![0; length];
         source.CopyPixels(std::ptr::null(), width * 4, &mut data)?;
-        Ok(Pixels {
-            width,
-            height,
-            data,
-        })
     }
+    Ok(Pixels {
+        width,
+        height,
+        data,
+    })
+}
+
+/// How many bytes the pixels of a picture take.
+fn length(source: &IWICBitmapSource) -> Result<usize> {
+    let (width, height) = size(source)?;
+    let length = width as usize * height as usize * 4;
+    if u32::try_from(length).is_err() {
+        return Err("图片尺寸不受支持".into());
+    }
+    Ok(length)
 }
 
 /// Decodes any image file format Windows knows.
@@ -257,14 +273,71 @@ pub fn to_png(file: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 pub fn encode_png(pixels: &Pixels) -> Result<Vec<u8>> {
-    let factory = factory()?;
-    encode(&factory, &bitmap(&factory, pixels)?)
+    /// As many rows are converted at a time.
+    const ROWS: usize = 32;
+    let row = pixels.width as usize * 4;
+    if pixels.data.is_empty() || pixels.data.len() != row * pixels.height as usize {
+        return Err("图片尺寸不受支持".into());
+    }
+    // Without transparency, the file gets smaller and is made faster.
+    let is_opaque = pixels.data.chunks_exact(4).all(|pixel| pixel[3] == 255);
+    unsafe {
+        let factory = factory()?;
+        let stream = CreateStreamOnHGlobal(Default::default(), true)?;
+        let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or("无法编码图片")?;
+        frame.Initialize(None)?;
+        frame.SetSize(pixels.width, pixels.height)?;
+        let (format, length) = match is_opaque {
+            true => (GUID_WICPixelFormat24bppBGR, 3),
+            false => (GUID_WICPixelFormat32bppBGRA, 4),
+        };
+        let mut accepted = format;
+        frame.SetPixelFormat(&mut accepted)?;
+        if accepted != format {
+            return Err("无法编码图片".into());
+        }
+        let mut opaque = Vec::new();
+        for rows in pixels.data.chunks(row * ROWS) {
+            let count = (rows.len() / row) as u32;
+            let rows = if is_opaque {
+                opaque.clear();
+                rows.chunks_exact(4)
+                    .for_each(|pixel| opaque.extend_from_slice(&pixel[..3]));
+                &opaque
+            } else {
+                rows
+            };
+            frame.WritePixels(count, pixels.width * length, rows)?;
+        }
+        frame.Commit()?;
+        encoder.Commit()?;
+        read_stream(&stream)
+    }
 }
 
 /// A PNG for the list; small images keep their size.
 pub fn thumbnail(pixels: &Pixels) -> Result<Vec<u8>> {
+    let (width, height) = (pixels.width, pixels.height);
+    let scale = (THUMBNAIL_WIDTH as f64 / width as f64)
+        .min(THUMBNAIL_HEIGHT as f64 / height as f64)
+        .min(1.0);
+    if scale == 1.0 {
+        return encode_png(pixels);
+    }
+    let scaled = |length: u32| ((length as f64 * scale).round() as u32).max(1);
     let factory = factory()?;
-    shrink(&factory, &bitmap(&factory, pixels)?)
+    let source = bitmap(&factory, pixels)?;
+    let small = unsafe {
+        let scaler = factory.CreateBitmapScaler()?;
+        let (width, height) = (scaled(width), scaled(height));
+        scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
+        read(&scaler.cast()?, &GUID_WICPixelFormat32bppBGRA)?
+    };
+    encode_png(&small)
 }
 
 /// The size of the picture in a file, which is known without decoding it.
@@ -284,24 +357,6 @@ fn size(source: &IWICBitmapSource) -> Result<(u32, u32)> {
         return Err("图片尺寸不受支持".into());
     }
     Ok((width, height))
-}
-
-fn shrink(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Vec<u8>> {
-    let (width, height) = size(source)?;
-    let scale = (THUMBNAIL_WIDTH as f64 / width as f64)
-        .min(THUMBNAIL_HEIGHT as f64 / height as f64)
-        .min(1.0);
-    let scaled = |length: u32| ((length as f64 * scale).round() as u32).max(1);
-    unsafe {
-        let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(
-            source,
-            scaled(width),
-            scaled(height),
-            WICBitmapInterpolationModeFant,
-        )?;
-        encode(factory, &scaler.cast()?)
-    }
 }
 
 /// Converts a bitmap of the shell to pixels for Direct2D and to a PNG file.
@@ -327,7 +382,7 @@ pub fn from_shell_bitmap(bitmap: HBITMAP) -> Result<(Pixels, Vec<u8>)> {
     };
     Ok((
         read(&bitmap, &GUID_WICPixelFormat32bppPBGRA)?,
-        encode(&factory, &bitmap)?,
+        encode_png(&read(&bitmap, &GUID_WICPixelFormat32bppBGRA)?)?,
     ))
 }
 
@@ -341,22 +396,6 @@ fn bitmap(factory: &IWICImagingFactory, pixels: &Pixels) -> Result<IWICBitmapSou
             &pixels.data,
         )?;
         Ok(bitmap.cast()?)
-    }
-}
-
-fn encode(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Vec<u8>> {
-    unsafe {
-        let stream = CreateStreamOnHGlobal(Default::default(), true)?;
-        let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let mut frame = None;
-        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.ok_or("无法编码图片")?;
-        frame.Initialize(None)?;
-        frame.WriteSource(source, std::ptr::null())?;
-        frame.Commit()?;
-        encoder.Commit()?;
-        read_stream(&stream)
     }
 }
 
@@ -386,19 +425,22 @@ fn read_head(stream: &IStream, length: usize) -> Result<Vec<u8>> {
     }
 }
 
-/// Wraps a clipboard bitmap (`CF_DIB`) into a BMP file.
-pub fn bmp_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
-    let number = |offset: usize, length: usize| -> Option<u32> {
-        let mut bytes = [0; 4];
-        bytes[..length].copy_from_slice(dib.get(offset..offset + length)?);
-        Some(u32::from_le_bytes(bytes))
-    };
-    const BI_BITFIELDS: u32 = 3;
-    let header = number(0, 4)?;
-    let (bits, compression, colors) = (number(14, 2)?, number(16, 4)?, number(32, 4)?);
-    let palette = match (bits, colors) {
+fn number(dib: &[u8], offset: usize, length: usize) -> Option<u32> {
+    let mut bytes = [0; 4];
+    bytes[..length].copy_from_slice(dib.get(offset..offset + length)?);
+    Some(u32::from_le_bytes(bytes))
+}
+
+const BI_RGB: u32 = 0;
+const BI_BITFIELDS: u32 = 3;
+
+/// Where the pixels of a clipboard bitmap begin.
+fn start_of_pixels(dib: &[u8]) -> Option<u32> {
+    let header = number(dib, 0, 4)?;
+    let (bits, compression) = (number(dib, 14, 2)?, number(dib, 16, 4)?);
+    let palette = match (bits, number(dib, 32, 4)?) {
         (1..=8, 0) => 1 << bits,
-        _ => colors,
+        (_, colors) => colors,
     };
     // The short header leaves the color masks outside of itself.
     let masks = if header == 40 && compression == BI_BITFIELDS {
@@ -406,32 +448,129 @@ pub fn bmp_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
     } else {
         0
     };
-    let offset = 14 + header + masks + palette.checked_mul(4)?;
-    let mut file = Vec::with_capacity(14 + dib.len());
-    file.extend(b"BM");
-    file.extend((14 + dib.len() as u32).to_le_bytes());
-    file.extend([0; 4]);
-    file.extend(offset.to_le_bytes());
-    file.extend(dib);
-    Some(file)
+    header
+        .checked_add(masks)?
+        .checked_add(palette.checked_mul(4)?)
 }
 
-/// Clipboard bitmap (`CF_DIB`) for programs without transparency support: blended onto white.
-pub fn dib_from_pixels(pixels: &Pixels) -> Vec<u8> {
-    let mut dib = Vec::with_capacity(40 + pixels.data.len());
-    dib.extend(40u32.to_le_bytes());
-    dib.extend((pixels.width as i32).to_le_bytes());
-    dib.extend((pixels.height as i32).to_le_bytes());
-    dib.extend(1u16.to_le_bytes());
-    dib.extend(32u16.to_le_bytes());
-    dib.extend([0; 24]);
-    for row in pixels.data.chunks_exact(pixels.width as usize * 4).rev() {
-        for pixel in row.chunks_exact(4) {
-            let alpha = pixel[3] as u32;
-            let blend = |channel: u8| ((channel as u32 * alpha + 255 * (255 - alpha)) / 255) as u8;
-            dib.extend([blend(pixel[0]), blend(pixel[1]), blend(pixel[2]), 255]);
+/// Wraps a clipboard bitmap (`CF_DIB`) into a BMP file.
+fn bmp_from_dib(mut dib: Vec<u8>) -> Option<Vec<u8>> {
+    let offset = start_of_pixels(&dib)?.checked_add(14)?;
+    let length = u32::try_from(dib.len()).ok()?.checked_add(14)?;
+    let numbers = [length, 0, offset].map(u32::to_le_bytes);
+    dib.splice(
+        0..0,
+        b"BM".iter().copied().chain(numbers.into_iter().flatten()),
+    );
+    Some(dib)
+}
+
+/// The size of a clipboard bitmap whose pixels can be taken as they are, and the bytes of each.
+/// Others have a palette, unusual masks, transparency or rows from top to bottom.
+fn plain_dib(dib: &[u8]) -> Option<(u32, u32, usize)> {
+    const HEADER: u32 = 40;
+    let (width, height) = (number(dib, 4, 4)? as i32, number(dib, 8, 4)? as i32);
+    let is_usual = number(dib, 0, 4)? == HEADER && width > 0 && height > 0;
+    let bytes = match (number(dib, 14, 2)?, number(dib, 16, 4)?) {
+        (24, BI_RGB) => 3,
+        (32, BI_RGB) => 4,
+        (32, BI_BITFIELDS) => {
+            let masks = [40, 44, 48].map(|offset| number(dib, offset, 4));
+            (masks == [Some(0xff0000), Some(0xff00), Some(0xff)]).then_some(4)?
+        }
+        _ => return None,
+    };
+    let row = (width as usize * bytes).next_multiple_of(4);
+    let end = row.checked_mul(height as usize)?;
+    let end = end.checked_add(start_of_pixels(dib)? as usize)?;
+    (is_usual && end <= dib.len()).then_some((width as u32, height as u32, bytes))
+}
+
+/// The picture in a clipboard bitmap (`CF_DIB`).
+pub fn decode_dib(mut dib: Vec<u8>) -> Result<Pixels> {
+    const UNKNOWN: &str = "无法识别的图片";
+    let Some((width, height, bytes)) = plain_dib(&dib) else {
+        return decode(&bmp_from_dib(dib).ok_or(UNKNOWN)?);
+    };
+    let start = start_of_pixels(&dib).ok_or(UNKNOWN)? as usize;
+    let (columns, rows) = (width as usize, height as usize);
+    if bytes == 4 {
+        // Large ones would not fit into memory twice, so they are turned over where they are.
+        dib.drain(..start);
+        dib.truncate(columns * rows * 4);
+        let (upper, lower) = dib.split_at_mut(rows / 2 * columns * 4);
+        let lower = lower.chunks_exact_mut(columns * 4).rev();
+        for (above, below) in upper.chunks_exact_mut(columns * 4).zip(lower) {
+            above.swap_with_slice(below);
+        }
+        dib.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+        return Ok(Pixels {
+            width,
+            height,
+            data: dib,
+        });
+    }
+    let mut data = Vec::with_capacity(columns * rows * 4);
+    let row = (columns * 3).next_multiple_of(4);
+    for row in dib[start..start + row * rows].chunks_exact(row).rev() {
+        for pixel in row[..columns * 3].chunks_exact(3) {
+            data.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
         }
     }
+    Ok(Pixels {
+        width,
+        height,
+        data,
+    })
+}
+
+const DIB_HEADER: usize = 40;
+
+/// Clipboard bitmap (`CF_DIB`) of a picture file for programs without transparency support:
+/// blended onto white. `place` makes the memory for so many bytes, all of them zero.
+pub fn dib_from_file<T: DerefMut<Target = [u8]>>(
+    file: &(impl File + ?Sized),
+    place: impl FnOnce(usize) -> Result<T>,
+) -> Result<T> {
+    let source = open(&factory()?, file)?;
+    let ((width, height), length) = (size(&source)?, length(&source)?);
+    let mut dib = place(DIB_HEADER + length)?;
+    unsafe {
+        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &source)?;
+        source.CopyPixels(std::ptr::null(), width * 4, &mut dib[DIB_HEADER..])?;
+    }
+    finish_dib(&mut dib, (width, height));
+    Ok(dib)
+}
+
+/// Turns pixels behind the place for a header into a clipboard bitmap.
+fn finish_dib(dib: &mut [u8], (width, height): (u32, u32)) {
+    let (header, pixels) = dib.split_at_mut(DIB_HEADER);
+    header[..4].copy_from_slice(&(DIB_HEADER as u32).to_le_bytes());
+    header[4..8].copy_from_slice(&width.to_le_bytes());
+    header[8..12].copy_from_slice(&height.to_le_bytes());
+    header[12..14].copy_from_slice(&1u16.to_le_bytes());
+    header[14..16].copy_from_slice(&32u16.to_le_bytes());
+    for pixel in pixels.chunks_exact_mut(4).filter(|pixel| pixel[3] < 255) {
+        let alpha = pixel[3] as u32;
+        for channel in &mut pixel[..3] {
+            *channel = ((*channel as u32 * alpha + 255 * (255 - alpha)) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    // The last row comes first.
+    let row = width as usize * 4;
+    let (upper, lower) = pixels.split_at_mut(height as usize / 2 * row);
+    let lower = lower.chunks_exact_mut(row).rev();
+    for (above, below) in upper.chunks_exact_mut(row).zip(lower) {
+        above.swap_with_slice(below);
+    }
+}
+
+#[cfg(test)]
+pub fn dib_from_pixels(pixels: &Pixels) -> Vec<u8> {
+    let mut dib = [&[0; DIB_HEADER], &pixels.data[..]].concat();
+    finish_dib(&mut dib, (pixels.width, pixels.height));
     dib
 }
 
@@ -511,8 +650,82 @@ pub mod tests {
         let pixels = sample();
         let png = decode(&encode_png(&pixels).unwrap()).unwrap();
         assert_eq!((png.width, png.height, &png.data), (3, 2, &pixels.data));
-        let bmp = decode(&bmp_from_dib(&dib_from_pixels(&pixels)).unwrap()).unwrap();
-        assert_eq!((bmp.width, bmp.height, &bmp.data), (3, 2, &pixels.data));
+        let dib = decode_dib(dib_from_pixels(&pixels)).unwrap();
+        assert_eq!((dib.width, dib.height, &dib.data), (3, 2, &pixels.data));
+        let file = encode_png(&pixels).unwrap();
+        let dib = dib_from_file(&file, |length| Ok(vec![0; length])).unwrap();
+        assert_eq!(dib, dib_from_pixels(&pixels));
+        // Transparent ones as well, with every value of every channel.
+        let pixels = Pixels {
+            width: 16,
+            height: 16,
+            data: (0..=255).flat_map(|i| [i, 255 - i, i ^ 85, i]).collect(),
+        };
+        let png = decode(&encode_png(&pixels).unwrap()).unwrap();
+        assert_eq!(png.data, pixels.data);
+    }
+
+    /// A clipboard bitmap with noise for pixels.
+    fn dib(header: u32, height: i32, bits: u16, compression: u32, masks: &[u32]) -> Vec<u8> {
+        const WIDTH: u32 = 5;
+        let mut dib = header.to_le_bytes().to_vec();
+        dib.extend(WIDTH.to_le_bytes());
+        dib.extend(height.to_le_bytes());
+        dib.extend(1u16.to_le_bytes());
+        dib.extend(bits.to_le_bytes());
+        dib.extend(compression.to_le_bytes());
+        dib.resize(40, 0);
+        dib.extend(masks.iter().flat_map(|mask| mask.to_le_bytes()));
+        dib.resize(dib.len().max(header as usize), 0);
+        let row = (WIDTH * u32::from(bits)).div_ceil(32) * 4;
+        let mut seed = 7u32;
+        dib.extend((0..row * height.unsigned_abs()).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        }));
+        dib
+    }
+
+    #[test]
+    fn bitmaps_look_the_same_as_windows_shows_them() {
+        initialize_com();
+        const USUAL: [u32; 4] = [0xff0000, 0xff00, 0xff, 0xff000000];
+        let mut plain = 0;
+        for (name, dib) in [
+            ("32", dib(40, 3, 32, BI_RGB, &[])),
+            ("32 even", dib(40, 4, 32, BI_RGB, &[])),
+            ("32 one row", dib(40, 1, 32, BI_RGB, &[])),
+            ("24", dib(40, 3, 24, BI_RGB, &[])),
+            ("32 with masks", dib(40, 3, 32, BI_BITFIELDS, &USUAL[..3])),
+            (
+                "32 with other masks",
+                dib(40, 3, 32, BI_BITFIELDS, &[0xff, 0xff00, 0xff0000]),
+            ),
+            ("32 from the top", dib(40, -3, 32, BI_RGB, &[])),
+            ("24 from the top", dib(40, -3, 24, BI_RGB, &[])),
+            ("16", dib(40, 3, 16, BI_RGB, &[])),
+            ("version 4", dib(108, 3, 32, BI_BITFIELDS, &USUAL)),
+            ("version 5", dib(124, 3, 32, BI_BITFIELDS, &USUAL)),
+            ("version 5 opaque", dib(124, 3, 32, BI_RGB, &[])),
+        ] {
+            plain += usize::from(plain_dib(&dib).is_some());
+            let expected = decode(&bmp_from_dib(dib.clone()).unwrap()).unwrap();
+            let read = decode_dib(dib).unwrap();
+            assert_eq!((read.width, read.height), (5, expected.height), "{name}");
+            assert_eq!(read.data, expected.data, "{name}");
+        }
+        assert_eq!(plain, 5);
+        // Some programs leave out what they do not have.
+        for length in [0, 10, 40, 60] {
+            let mut short = dib(40, 3, 32, BI_RGB, &[]);
+            short.truncate(length);
+            assert!(plain_dib(&short).is_none());
+            let _ = decode_dib(short);
+        }
+        let mut long = dib(40, 3, 32, BI_RGB, &[]);
+        let expected = decode_dib(long.clone()).unwrap().data;
+        long.extend([1; 9]);
+        assert_eq!(decode_dib(long).unwrap().data, expected);
     }
 
     #[test]

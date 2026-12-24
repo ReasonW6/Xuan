@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use crate::clipboard;
+use crate::clipboard::{self, Content};
 use crate::image::{self, Pixels};
 use crate::recorder::{Job, Recorder};
 use crate::settings::{Home, Settings};
@@ -420,4 +420,27 @@ fn bench_eager_source() {
             std::thread::sleep(Duration::from_millis(1));
         }
     });
+}
+
+/// Puts something on the clipboard as a paste does.
+#[test]
+#[ignore]
+fn bench_write() {
+    for (name, is_text) in [
+        ("write 100 MB of text", true),
+        ("write 195 MB bitmap", false),
+    ] {
+        with_private_clipboard(move |_| {
+            initialize_com();
+            let png = || image::encode_png(&screenshot(8192, 6240)).unwrap();
+            let content = Content {
+                text: is_text.then(|| long_text(50 << 20)),
+                png: (!is_text).then(png),
+                ..Default::default()
+            };
+            let meter = Meter::start();
+            clipboard::write(&content).unwrap();
+            meter.report(name);
+        });
+    }
 }

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::fs::OpenOptions;
+use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,9 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 
+use crate::crypt::Key;
 use crate::image::{self, Pixels};
 use crate::store::{Format, Kind, Limit, NewEntry, PREVIEW_LENGTH, Store};
-use crate::win::Result;
+use crate::win::{self, Result};
 
 /// Picture files with more bytes or pixels are only remembered by their path.
 const MAX_ORIGINAL: i64 = 32 << 20;
@@ -158,6 +160,73 @@ impl Drop for Owner {
     }
 }
 
+/// Memory in the form in which the clipboard takes it over.
+struct Global {
+    memory: HGLOBAL,
+    start: *mut u8,
+    length: usize,
+}
+
+impl Global {
+    /// So many zeros.
+    fn new(length: usize) -> Result<Self> {
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, length.max(1))?;
+            let start = GlobalLock(memory).cast();
+            let global = Self {
+                memory,
+                start,
+                length,
+            };
+            if start.is_null() {
+                return Err("内存不足".into());
+            }
+            Ok(global)
+        }
+    }
+
+    fn copy(data: &[u8]) -> Result<Self> {
+        let mut global = Self::new(data.len())?;
+        global.copy_from_slice(data);
+        Ok(global)
+    }
+
+    /// Text in UTF-16 with a zero at its end.
+    fn text(text: &str) -> Result<Self> {
+        let length = win::wide_length(text);
+        let global = Self::new((length + 1) * 2)?;
+        // SAFETY: Windows aligns the memory for everything, and nothing else refers to it.
+        let units = unsafe { std::slice::from_raw_parts_mut(global.start.cast(), length) };
+        win::write_wide(text, units);
+        Ok(global)
+    }
+}
+
+impl Deref for Global {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the memory is locked, so it stays there.
+        unsafe { std::slice::from_raw_parts(self.start, self.length) }
+    }
+}
+
+impl DerefMut for Global {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the same, and nothing else refers to it.
+        unsafe { std::slice::from_raw_parts_mut(self.start, self.length) }
+    }
+}
+
+impl Drop for Global {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = GlobalUnlock(self.memory);
+            let _ = GlobalFree(Some(self.memory));
+        }
+    }
+}
+
 /// These go in this order after the clipboard was closed.
 struct OpenedClipboard {
     #[cfg(test)]
@@ -218,23 +287,18 @@ impl OpenedClipboard {
         }
     }
 
-    fn set(&self, format: u32, data: &[u8]) -> Result<()> {
+    /// Replaces everything that is there.
+    fn fill(&self, data: Vec<(u32, Global)>) -> Result<()> {
         unsafe {
-            let memory = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1))?;
-            let start = GlobalLock(memory);
-            if start.is_null() {
-                let _ = GlobalFree(Some(memory));
-                return Err("内存不足".into());
+            EmptyClipboard()?;
+            for (format, data) in data {
+                let _ = GlobalUnlock(data.memory);
+                SetClipboardData(format, Some(HANDLE(data.memory.0)))?;
+                // The clipboard owns the memory now.
+                std::mem::forget(data);
             }
-            std::ptr::copy_nonoverlapping(data.as_ptr(), start.cast(), data.len());
-            let _ = GlobalUnlock(memory);
-            // On success the clipboard owns the memory.
-            if let Err(error) = SetClipboardData(format, Some(HANDLE(memory.0))) {
-                let _ = GlobalFree(Some(memory));
-                return Err(error.into());
-            }
-            Ok(())
         }
+        Ok(())
     }
 }
 
@@ -361,17 +425,7 @@ fn is_blank(units: &[u16]) -> bool {
 /// The text before the first zero.
 fn text_of(units: &[u16]) -> String {
     let end = units.iter().position(|unit| *unit == 0);
-    let units = &units[..end.unwrap_or(units.len())];
-    // Without its length, the text would be moved several times while it grows.
-    let length = units.iter().map(|unit| match unit {
-        ..0x80 => 1,
-        ..0x800 | 0xd800..0xe000 => 2,
-        _ => 3,
-    });
-    let mut text = String::with_capacity(length.sum());
-    let characters = char::decode_utf16(units.iter().copied());
-    text.extend(characters.map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER)));
-    text
+    win::from_wide(&units[..end.unwrap_or(units.len())])
 }
 
 /// Everything on the clipboard. If it `may_wait`, formatting that takes long is left out, and
@@ -458,16 +512,16 @@ pub fn state_if_ours() -> Option<u32> {
 
 /// Replaces the clipboard content.
 pub fn write(content: &Content) -> Result<()> {
-    let dib = bitmap(content)?;
-    fill(&OpenedClipboard::to_write()?, content, dib)
+    let data = prepare(content)?;
+    OpenedClipboard::to_write()?.fill(data)
 }
 
 /// Writes `content` only if the clipboard still is in this state.
 pub fn write_over(content: &Content, expected: u32) -> Result<()> {
-    let dib = bitmap(content)?;
+    let data = prepare(content)?;
     let clipboard = OpenedClipboard::to_write()?;
     if state() == expected {
-        fill(&clipboard, content, dib)?;
+        clipboard.fill(data)?;
     }
     Ok(())
 }
@@ -480,7 +534,7 @@ pub fn exchange(
     known: Option<u32>,
     seen: impl Fn(u32) -> bool,
 ) -> Result<Option<Content>> {
-    let dib = bitmap(content)?;
+    let data = prepare(content)?;
     let mut clipboard = OpenedClipboard::to_write()?;
     for _ in 0..5 {
         if is_ours() || seen(state()) {
@@ -491,50 +545,43 @@ pub fn exchange(
         clipboard = OpenedClipboard::to_write()?;
     }
     let before = (known != Some(state())).then(|| raw_contents(&clipboard, false).0);
-    fill(&clipboard, content, dib)?;
+    clipboard.fill(data)?;
     drop(clipboard);
     Ok(before.map(Content::from))
 }
 
-/// The bitmap that belongs to a picture. Decoding takes a while, so this comes before the
+/// Everything that is written for some content. Making it takes a while, so this comes before the
 /// clipboard is opened, which keeps other programs from using it.
-fn bitmap(content: &Content) -> Result<Option<Cow<'_, [u8]>>> {
-    Ok(match (&content.dib, &content.png) {
-        (Some(dib), _) => Some(dib.into()),
-        (None, Some(png)) => Some(image::dib_from_pixels(&image::decode(png)?).into()),
-        (None, None) => None,
-    })
-}
-
-fn fill(clipboard: &OpenedClipboard, content: &Content, dib: Option<Cow<[u8]>>) -> Result<()> {
+fn prepare(content: &Content) -> Result<Vec<(u32, Global)>> {
     let formats = formats();
-    unsafe { EmptyClipboard()? };
-    clipboard.set(formats.marker, &[1])?;
+    let mut data = vec![(formats.marker, Global::copy(&[1])?)];
     if !content.files.is_empty() {
-        clipboard.set(CF_HDROP.0 as u32, &drop_files(&content.files))?;
         let effect: u32 = if content.cut { 2 } else { 5 };
-        clipboard.set(formats.drop_effect, &effect.to_le_bytes())?;
+        let files = Global::copy(&drop_files(&content.files))?;
+        data.push((CF_HDROP.0 as u32, files));
+        data.push((formats.drop_effect, Global::copy(&effect.to_le_bytes())?));
     }
     if let Some(text) = &content.text {
-        let data: Vec<u8> = text
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        clipboard.set(CF_UNICODETEXT.0 as u32, &data)?;
+        data.push((CF_UNICODETEXT.0 as u32, Global::text(text)?));
     }
-    for (format, data) in [(formats.html, &content.html), (formats.rtf, &content.rtf)] {
-        if let Some(data) = data {
-            clipboard.set(format, &[data, [0].as_slice()].concat())?;
+    for (format, text) in [(formats.html, &content.html), (formats.rtf, &content.rtf)] {
+        if let Some(text) = text {
+            // It ends with a zero.
+            let mut global = Global::new(text.len() + 1)?;
+            global[..text.len()].copy_from_slice(text);
+            data.push((format, global));
         }
     }
     if let Some(png) = &content.png {
-        clipboard.set(formats.png, png)?;
+        data.push((formats.png, Global::copy(png)?));
     }
-    if let Some(dib) = &dib {
-        clipboard.set(CF_DIB.0 as u32, dib)?;
-    }
-    Ok(())
+    let dib = match (&content.dib, &content.png) {
+        (Some(dib), _) => Some(Global::copy(dib)?),
+        (None, Some(png)) => Some(image::dib_from_file(png, Global::new)?),
+        (None, None) => None,
+    };
+    data.extend(dib.map(|dib| (CF_DIB.0 as u32, dib)));
+    Ok(data)
 }
 
 fn drop_files(files: &[PathBuf]) -> Vec<u8> {
@@ -585,7 +632,12 @@ impl Content {
     }
 
     /// Prepares the content for the history. `None` if there is nothing worth recording.
-    pub fn into_entry(self) -> Result<Option<NewEntry>> {
+    pub fn into_entry(self, key: &Key) -> Result<Option<NewEntry>> {
+        self.into_draft(key)?.map(Draft::finish).transpose()
+    }
+
+    /// The same, but for what takes long and the history may have already.
+    pub fn into_draft(self, key: &Key) -> Result<Option<Draft>> {
         if !self.files.is_empty() {
             let lines: Vec<_> = self
                 .files
@@ -595,54 +647,65 @@ impl Content {
             let list = lines.join("\n");
             let preview = listed(&lines).join("\n");
             let picture = match self.original {
-                Some(file) => original_entry(file).map(Some),
-                None => picture_entry(self.png, self.dib),
+                Some(file) => original_entry(file, key).map(|entry| Some(entry.into())),
+                None => picture_draft(self.png, self.dib, key),
             };
             // If the picture is not readable, the file still is worth recording.
-            if let Ok(Some(mut entry)) = picture {
+            if let Ok(Some(mut draft)) = picture {
+                let entry = &mut draft.entry;
                 entry.preview = preview;
                 entry.payloads.push((Format::Files, list.into_bytes()));
                 let stamp = self.stamp.map(|stamp| (Format::Stamp, stamp.bytes()));
                 entry.payloads.extend(stamp);
-                return Ok(Some(entry));
+                return Ok(Some(draft));
             }
-            return Ok(Some(NewEntry {
+            let entry = NewEntry {
                 kind: Kind::Files,
-                identity: identity("files", list.to_lowercase().into_bytes()),
+                fingerprint: key.fingerprint(&[list.to_lowercase().as_bytes(), b"files"])?,
                 preview,
                 length: self.files.len(),
                 width: 0,
                 height: 0,
                 payloads: vec![(Format::Files, list.into_bytes())],
+                known: Vec::new(),
                 later: Vec::new(),
-            }));
+            };
+            return Ok(Some(entry.into()));
         }
         if let Some(text) = self.text.filter(|text| !text.trim().is_empty()) {
-            let mut payloads = Vec::new();
+            let kind = if is_link(&text) {
+                Kind::Link
+            } else {
+                Kind::Text
+            };
+            let preview = text.trim_start().chars().take(PREVIEW_LENGTH).collect();
+            let length = text.chars().count();
+            let mut payloads = vec![(Format::Text, text.into_bytes())];
+            let fingerprint = key.fingerprint(&[&payloads[0].1, b"text"])?;
             payloads.extend(self.html.map(|html| (Format::Html, html)));
             payloads.extend(self.rtf.map(|rtf| (Format::Rtf, rtf)));
-            payloads.push((Format::Text, text.clone().into_bytes()));
-            return Ok(Some(NewEntry {
-                kind: if is_link(&text) {
-                    Kind::Link
-                } else {
-                    Kind::Text
-                },
-                preview: text.trim_start().chars().take(PREVIEW_LENGTH).collect(),
-                length: text.chars().count(),
-                identity: identity("text", text.into_bytes()),
+            let entry = NewEntry {
+                kind,
+                fingerprint,
+                preview,
+                length,
                 width: 0,
                 height: 0,
                 payloads,
+                known: Vec::new(),
                 later: Vec::new(),
-            }));
+            };
+            return Ok(Some(entry.into()));
         }
-        picture_entry(self.png, self.dib)
+        picture_draft(self.png, self.dib, key)
     }
 
     /// Loads an entry for pasting. `None` if the entry no longer exists.
     pub fn load(store: &Store, entry: i64, plain: bool) -> Result<Option<Self>> {
-        let text = |data: Vec<u8>| String::from_utf8_lossy(&data).into_owned();
+        let text = |data: Vec<u8>| {
+            String::from_utf8(data)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        };
         let mut content = Self {
             text: store.payload(entry, Format::Text)?.map(text),
             files: store
@@ -726,48 +789,90 @@ fn is_unchanged(file: &Path, stamp: Option<&[u8]>, original: Option<&[u8]>) -> b
     }
 }
 
-fn picture_entry(png: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> Result<Option<NewEntry>> {
-    let file = match (&png, &dib) {
-        (Some(png), _) => png.clone(),
-        (None, Some(dib)) => image::bmp_from_dib(dib).ok_or("无法识别的图片")?,
-        (None, None) => return Ok(None),
-    };
-    let pixels = image::decode(&file)?;
-    let png = match png {
-        Some(png) => png,
-        None => image::encode_png(&pixels)?,
-    };
-    entry_of_pixels(pixels, (Format::Png, png)).map(Some)
+/// A copy that is ready for the history, but for what takes long to make.
+pub struct Draft {
+    /// Says what is missing in `known`, so it can be recorded if the history has that already.
+    pub entry: NewEntry,
+    /// The picture and, if there is one, the file that it came in.
+    picture: Option<(Pixels, Option<Vec<u8>>)>,
 }
 
-fn original_entry(file: Vec<u8>) -> Result<NewEntry> {
-    let pixels = image::decode(&file)?;
-    // Animations may begin with the same picture and still be different.
-    let whole = image::has_more_frames(&file).then(|| identity("animation", file.clone()));
-    let mut entry = entry_of_pixels(pixels, (Format::Original, file))?;
-    if let Some(whole) = whole {
-        entry.identity = whole;
+impl From<NewEntry> for Draft {
+    /// Nothing is missing.
+    fn from(entry: NewEntry) -> Self {
+        Self {
+            entry,
+            picture: None,
+        }
     }
+}
+
+impl Draft {
+    pub fn is_finished(&self) -> bool {
+        self.picture.is_none()
+    }
+
+    pub fn finish(self) -> Result<NewEntry> {
+        let mut entry = self.entry;
+        if let Some((pixels, png)) = self.picture {
+            let png = png.map_or_else(|| image::encode_png(&pixels), Ok)?;
+            let thumbnail = image::thumbnail(&pixels)?;
+            let files = [(Format::Png, png), (Format::Thumbnail, thumbnail)];
+            entry.payloads.extend(files);
+            entry.known.clear();
+        }
+        Ok(entry)
+    }
+}
+
+fn picture_draft(png: Option<Vec<u8>>, dib: Option<Vec<u8>>, key: &Key) -> Result<Option<Draft>> {
+    let pixels = match (&png, dib) {
+        (Some(png), _) => image::decode(png)?,
+        (None, Some(dib)) => image::decode_dib(dib)?,
+        (None, None) => return Ok(None),
+    };
+    draft_of_pixels(pixels, png, key).map(Some)
+}
+
+fn draft_of_pixels(pixels: Pixels, png: Option<Vec<u8>>, key: &Key) -> Result<Draft> {
+    let mut entry = entry_of_pixels(&pixels, key)?;
+    entry.known = vec![Format::Png, Format::Thumbnail];
+    Ok(Draft {
+        entry,
+        picture: Some((pixels, png)),
+    })
+}
+
+fn original_entry(file: Vec<u8>, key: &Key) -> Result<NewEntry> {
+    let pixels = image::decode(&file)?;
+    let mut entry = entry_of_pixels(&pixels, key)?;
+    // Animations may begin with the same picture and still be different.
+    if image::has_more_frames(&file) {
+        entry.fingerprint = key.fingerprint(&[&file, b"animation"])?;
+    }
+    let thumbnail = image::thumbnail(&pixels)?;
+    entry.payloads = vec![(Format::Original, file), (Format::Thumbnail, thumbnail)];
     Ok(entry)
 }
 
 /// A picture that was made in the panel, for the history.
-pub fn picture_from_pixels(pixels: Pixels) -> Result<NewEntry> {
-    let png = image::encode_png(&pixels)?;
-    entry_of_pixels(pixels, (Format::Png, png))
+pub fn picture_from_pixels(pixels: Pixels, key: &Key) -> Result<NewEntry> {
+    draft_of_pixels(pixels, None, key)?.finish()
 }
 
-fn entry_of_pixels(pixels: Pixels, file: (Format, Vec<u8>)) -> Result<NewEntry> {
-    let thumbnail = image::thumbnail(&pixels)?;
+/// What is known about a picture before there is a file of it.
+fn entry_of_pixels(pixels: &Pixels, key: &Key) -> Result<NewEntry> {
     let (width, height) = (pixels.width, pixels.height);
+    let kind = format!("image {width}x{height}");
     Ok(NewEntry {
         kind: Kind::Image,
-        identity: identity(&format!("image {width}x{height}"), pixels.data),
+        fingerprint: key.fingerprint(&[&pixels.data, kind.as_bytes()])?,
         preview: String::new(),
         length: 0,
         width,
         height,
-        payloads: vec![file, (Format::Thumbnail, thumbnail)],
+        payloads: Vec::new(),
+        known: Vec::new(),
         later: Vec::new(),
     })
 }
@@ -849,12 +954,6 @@ pub fn exists(file: &Path) -> bool {
     std::fs::symlink_metadata(file).is_ok()
 }
 
-/// The kind goes last, so large image data does not have to be moved.
-fn identity(kind: &str, mut data: Vec<u8>) -> Vec<u8> {
-    data.extend(kind.as_bytes());
-    data
-}
-
 fn is_link(text: &str) -> bool {
     let text = text.trim();
     if text.len() > 4096 || text.contains(char::is_whitespace) {
@@ -927,7 +1026,11 @@ pub mod tests {
                 ..Default::default()
             })
             .unwrap();
-            let entry = read().unwrap().into_entry().unwrap().unwrap();
+            let entry = read()
+                .unwrap()
+                .into_entry(&Key::for_tests())
+                .unwrap()
+                .unwrap();
             assert_eq!((entry.kind, entry.width, entry.height), (Kind::Image, 2, 2));
 
             let mut store = Store::open(&test_dir("clipboard-image")).unwrap();
@@ -937,7 +1040,12 @@ pub mod tests {
             let again = read().unwrap();
             assert!(again.png.is_some());
             let same = store
-                .add(&again.into_entry().unwrap().unwrap(), None, 2, LIMIT)
+                .add(
+                    &again.into_entry(&Key::for_tests()).unwrap().unwrap(),
+                    None,
+                    2,
+                    LIMIT,
+                )
                 .unwrap();
             assert_eq!(same, Some(id));
             pixels.data
@@ -964,7 +1072,11 @@ pub mod tests {
                 ..Default::default()
             };
             write(&copied).unwrap();
-            let entry = read().unwrap().into_entry().unwrap().unwrap();
+            let entry = read()
+                .unwrap()
+                .into_entry(&Key::for_tests())
+                .unwrap()
+                .unwrap();
             assert_eq!((entry.kind, entry.width), (Kind::Image, 2));
             assert_eq!(entry.preview, file.to_string_lossy());
 
@@ -980,7 +1092,7 @@ pub mod tests {
             std::fs::write(&file, b"first").unwrap();
             let mut content = copied.clone();
             content.read_picture_file(LIMIT);
-            let entry = content.into_entry().unwrap().unwrap();
+            let entry = content.into_entry(&Key::for_tests()).unwrap().unwrap();
             assert_eq!(store.add(&entry, None, 2, LIMIT).unwrap(), Some(id));
             let files = || Content::load(&store, id, false).unwrap().unwrap().files;
             assert_eq!(files(), std::slice::from_ref(&file));
@@ -993,7 +1105,10 @@ pub mod tests {
                 files: vec![file],
                 ..Default::default()
             };
-            assert_eq!(broken.into_entry().unwrap().unwrap().kind, Kind::Files);
+            assert_eq!(
+                broken.into_entry(&Key::for_tests()).unwrap().unwrap().kind,
+                Kind::Files
+            );
         });
     }
 
@@ -1018,7 +1133,7 @@ pub mod tests {
                 ..Default::default()
             };
             content.read_picture_file(LIMIT);
-            let entry = content.into_entry().unwrap().unwrap();
+            let entry = content.into_entry(&Key::for_tests()).unwrap().unwrap();
             assert_eq!(entry.kind, Kind::Image);
             store.add(&entry, None, time, LIMIT).unwrap().unwrap()
         };
@@ -1131,7 +1246,7 @@ pub mod tests {
                 files: names.chain([last.to_owned()]).map(PathBuf::from).collect(),
                 ..Default::default()
             };
-            content.into_entry().unwrap().unwrap()
+            content.into_entry(&Key::for_tests()).unwrap().unwrap()
         };
         let (pictures, mixed) = (entry("C:\\24.png"), entry("C:\\24.pdf"));
         assert_eq!((pictures.length, mixed.length), (25, 25));
@@ -1164,7 +1279,7 @@ pub mod tests {
                 ..Default::default()
             };
             content.read_picture_file(LIMIT);
-            let entry = content.into_entry().unwrap().unwrap();
+            let entry = content.into_entry(&Key::for_tests()).unwrap().unwrap();
             store.add(&entry, None, 1, LIMIT).unwrap().unwrap()
         };
         let (first, second) = (animation([0, 255]), animation([0, 0]));
@@ -1192,9 +1307,14 @@ pub mod tests {
             data: (0..24).map(|part| part * 10).collect(),
         };
         let png = image::encode_png(&pixels).unwrap();
-        let copied = picture_entry(Some(png), None).unwrap().unwrap();
-        let made = picture_from_pixels(pixels).unwrap();
-        assert_eq!(made.identity, copied.identity);
+        let content = Content {
+            png: Some(png),
+            ..Default::default()
+        };
+        let key = Key::for_tests();
+        let copied = content.into_entry(&key).unwrap().unwrap();
+        let made = picture_from_pixels(pixels, &key).unwrap();
+        assert_eq!(made.fingerprint, copied.fingerprint);
         assert_eq!(made.payloads, copied.payloads);
     }
 
@@ -1289,7 +1409,11 @@ pub mod tests {
             html: Some(b"<b>a</b>".to_vec()),
             ..Default::default()
         };
-        let entry = content.clone().into_entry().unwrap().unwrap();
+        let entry = content
+            .clone()
+            .into_entry(&Key::for_tests())
+            .unwrap()
+            .unwrap();
         let id = store.add(&entry, None, 1, LIMIT).unwrap().unwrap();
         assert_eq!(Content::load(&store, id, false).unwrap().unwrap(), content);
         assert_eq!(Content::load(&store, id, true).unwrap().unwrap().html, None);
@@ -1323,6 +1447,6 @@ pub mod tests {
             text: Some(" \r\n".into()),
             ..Default::default()
         };
-        assert!(content.into_entry().unwrap().is_none());
+        assert!(content.into_entry(&Key::for_tests()).unwrap().is_none());
     }
 }

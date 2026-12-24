@@ -308,7 +308,7 @@ impl App {
             glass_at: None,
             shadow: None,
             motion: Motion::new(),
-            loader: Loader::start(window),
+            loader: Loader::start(window, store.key().clone()),
             entries: Vec::new(),
             sources: HashMap::new(),
             groups: Vec::new(),
@@ -2243,7 +2243,7 @@ pub mod tests {
             height: 2,
             data: vec![255; 24],
         };
-        let entry = picture_from_pixels(pixels).unwrap();
+        let entry = picture_from_pixels(pixels, store.key()).unwrap();
         store.add(&entry, None, 1, settings.limit()).unwrap();
         let arguments = Arguments {
             trace,
@@ -2481,7 +2481,7 @@ pub mod tests {
                     Store::open(&std::env::temp_dir().join("xuan-test/app-copied-again")).unwrap();
                 let entry = store.entries().unwrap().remove(0);
                 let content = Content::load(&store, entry.id, false).unwrap().unwrap();
-                let entry = content.into_entry().unwrap().unwrap();
+                let entry = content.into_entry(store.key()).unwrap().unwrap();
                 let limit = Settings::default().limit();
                 store.add(&entry, None, time, limit).unwrap();
             };
@@ -2508,12 +2508,13 @@ pub mod tests {
         with_private_clipboard(|window| {
             let mut app = app("app-file-again", window, None);
             let file = test_dir("app-file-again-file").join("notes.txt");
+            let key = app.store.key().clone();
             let entry = || {
                 let content = Content {
                     files: vec![file.clone()],
                     ..Default::default()
                 };
-                content.into_entry().unwrap().unwrap()
+                content.into_entry(&key).unwrap().unwrap()
             };
             let limit = app.settings.limit();
             let id = app.store.add(&entry(), None, 2, limit).unwrap().unwrap();
@@ -2564,7 +2565,7 @@ pub mod tests {
                     files: vec![file.clone()],
                     ..Default::default()
                 };
-                let entry = content.into_entry().unwrap().unwrap();
+                let entry = content.into_entry(app.store.key()).unwrap().unwrap();
                 let id = app.store.add(&entry, None, time, limit).unwrap().unwrap();
                 app.load().unwrap();
                 assert_eq!(app.entry(id).unwrap().width, 0);
@@ -2618,7 +2619,7 @@ pub mod tests {
             // Copied once more, but the panel was not told yet.
             let entry = app.store.entries().unwrap().remove(0);
             let content = Content::load(&app.store, entry.id, false).unwrap().unwrap();
-            let again = content.into_entry().unwrap().unwrap();
+            let again = content.into_entry(app.store.key()).unwrap().unwrap();
             app.store.add(&again, None, 7, limit).unwrap();
             answer(&mut app, fifth, id, read());
             assert_eq!(app.entry(id).unwrap().width, 0);
@@ -2658,7 +2659,7 @@ pub mod tests {
                 files: vec![file.clone()],
                 ..Default::default()
             };
-            let entry = content.into_entry().unwrap().unwrap();
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
             let limit = app.settings.limit();
             let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
             app.load().unwrap();
@@ -2708,7 +2709,7 @@ pub mod tests {
                 files: vec![test_dir("app-missing-picture-file").join("gone.png")],
                 ..Default::default()
             };
-            let entry = content.into_entry().unwrap().unwrap();
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
             let limit = app.settings.limit();
             let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
             app.load().unwrap();
@@ -2769,7 +2770,7 @@ pub mod tests {
                 files: files.to_vec(),
                 ..Default::default()
             };
-            let entry = content.into_entry().unwrap().unwrap();
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
             let limit = app.settings.limit();
             let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
             app.load().unwrap();
@@ -2818,7 +2819,7 @@ pub mod tests {
                 files: vec![file.clone()],
                 ..Default::default()
             };
-            let entry = content.into_entry().unwrap().unwrap();
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
             let limit = app.settings.limit();
             let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
             app.load().unwrap();
@@ -2851,7 +2852,7 @@ pub mod tests {
                 files: files.to_vec(),
                 ..Default::default()
             };
-            let entry = content.into_entry().unwrap().unwrap();
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
             let limit = app.settings.limit();
             let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
             app.load().unwrap();
@@ -2890,7 +2891,7 @@ pub mod tests {
                     files: files.clone(),
                     ..Default::default()
                 };
-                let entry = content.into_entry().unwrap().unwrap();
+                let entry = content.into_entry(app.store.key()).unwrap().unwrap();
                 let limit = app.settings.limit();
                 let id = app.store.add(&entry, None, time, limit).unwrap().unwrap();
                 app.load().unwrap();
@@ -2932,7 +2933,7 @@ pub mod tests {
                 height: 2,
                 data: vec![90; 16],
             };
-            let entry = picture_from_pixels(pixels).unwrap();
+            let entry = picture_from_pixels(pixels, app.store.key()).unwrap();
             app.store
                 .add(&entry, None, 2, app.settings.limit())
                 .unwrap();

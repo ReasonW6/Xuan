@@ -2,6 +2,7 @@
 //! current user account (DPAPI).
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::*;
@@ -12,6 +13,15 @@ use crate::win::Result;
 const KEY_LENGTH: usize = 32;
 const NONCE_LENGTH: usize = 12;
 const TAG_LENGTH: usize = 16;
+/// How much longer encrypted data is.
+pub const OVERHEAD: usize = NONCE_LENGTH + TAG_LENGTH;
+
+/// Tells whether two copies are the same without revealing what they are.
+pub type Fingerprint = [u8; 32];
+
+/// The file with a key and the key that was in it last. Windows asks another process for that,
+/// which takes longer than everything else that a small copy needs.
+static LAST: Mutex<Option<(Vec<u8>, [u8; KEY_LENGTH])>> = Mutex::new(None);
 
 pub struct Key {
     secret: [u8; KEY_LENGTH],
@@ -31,11 +41,23 @@ impl Key {
         Ok(Self { secret, handle })
     }
 
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self::new(std::array::from_fn(|index| index as u8)).unwrap()
+    }
+
     /// Reads the protected key from `path`, creating it if the file does not exist yet.
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if path.exists() {
-            let secret = unprotect(&std::fs::read(path)?)?;
-            return Self::new(secret.try_into().map_err(|_| "密钥长度不正确")?);
+            let file = std::fs::read(path)?;
+            let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some((_, secret)) = last.as_ref().filter(|(known, _)| *known == file) {
+                return Self::new(*secret);
+            }
+            let secret = unprotect(&file)?;
+            let secret = secret.try_into().map_err(|_| "密钥长度不正确")?;
+            *last = Some((file, secret));
+            return Self::new(secret);
         }
         let mut secret = [0; KEY_LENGTH];
         random(&mut secret)?;
@@ -45,11 +67,20 @@ impl Key {
 
     /// Output layout: nonce, tag, ciphertext.
     pub fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>> {
-        let mut output = vec![0; NONCE_LENGTH + TAG_LENGTH + plain.len()];
+        self.encrypt_as(&[], plain)
+    }
+
+    pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_as(&[], data)
+    }
+
+    /// Encrypts something that can only be decrypted as the same `role`, which tells what it is.
+    pub fn encrypt_as(&self, role: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        let mut output = vec![0; OVERHEAD + plain.len()];
         let (nonce, rest) = output.split_at_mut(NONCE_LENGTH);
         let (tag, body) = rest.split_at_mut(TAG_LENGTH);
         random(nonce)?;
-        let info = cipher_info(nonce, tag);
+        let info = cipher_info(role, nonce, tag);
         let mut written = 0;
         unsafe {
             BCryptEncrypt(
@@ -66,14 +97,14 @@ impl Key {
         Ok(output)
     }
 
-    pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
-        if data.len() < NONCE_LENGTH + TAG_LENGTH {
+    pub fn decrypt_as(&self, role: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+        if data.len() < OVERHEAD {
             return Err("加密数据不完整".into());
         }
         let mut nonce = data[..NONCE_LENGTH].to_vec();
-        let mut tag = data[NONCE_LENGTH..NONCE_LENGTH + TAG_LENGTH].to_vec();
-        let body = &data[NONCE_LENGTH + TAG_LENGTH..];
-        let info = cipher_info(&mut nonce, &mut tag);
+        let mut tag = data[NONCE_LENGTH..OVERHEAD].to_vec();
+        let body = &data[OVERHEAD..];
+        let info = cipher_info(role, &mut nonce, &mut tag);
         let mut output = vec![0; body.len()];
         let mut written = 0;
         unsafe {
@@ -91,19 +122,28 @@ impl Key {
         Ok(output)
     }
 
-    /// Keyed fingerprint, so equal content can be found without revealing what it is.
-    pub fn fingerprint(&self, content: &[u8]) -> Result<[u8; 32]> {
+    /// Keyed fingerprint of everything in `content`, one after another.
+    pub fn fingerprint(&self, content: &[&[u8]]) -> Result<Fingerprint> {
         let mut output = [0; 32];
+        let mut hash = BCRYPT_HASH_HANDLE::default();
+        let (algorithm, secret) = (BCRYPT_HMAC_SHA256_ALG_HANDLE, Some(self.secret.as_slice()));
         unsafe {
-            BCryptHash(
-                BCRYPT_HMAC_SHA256_ALG_HANDLE,
-                Some(&self.secret),
-                content,
-                &mut output,
-            )
-            .ok()?
-        };
+            BCryptCreateHash(algorithm, &mut hash, None, secret, 0).ok()?;
+            let hashed = content
+                .iter()
+                .try_for_each(|data| BCryptHashData(hash, data, 0).ok())
+                .and_then(|()| BCryptFinishHash(hash, &mut output, 0).ok());
+            let _ = BCryptDestroyHash(hash);
+            hashed?;
+        }
         Ok(output)
+    }
+}
+
+impl Clone for Key {
+    /// The new key has a handle of its own, because threads must not share one.
+    fn clone(&self) -> Self {
+        Self::new(self.secret).expect("no memory for a key")
     }
 }
 
@@ -115,7 +155,11 @@ impl Drop for Key {
     }
 }
 
-fn cipher_info(nonce: &mut [u8], tag: &mut [u8]) -> BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+fn cipher_info(
+    role: &[u8],
+    nonce: &mut [u8],
+    tag: &mut [u8],
+) -> BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
         cbSize: size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
         dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
@@ -123,6 +167,8 @@ fn cipher_info(nonce: &mut [u8], tag: &mut [u8]) -> BCRYPT_AUTHENTICATED_CIPHER_
         cbNonce: nonce.len() as u32,
         pbTag: tag.as_mut_ptr(),
         cbTag: tag.len() as u32,
+        pbAuthData: role.as_ptr().cast_mut(),
+        cbAuthData: role.len() as u32,
         ..Default::default()
     }
 }
@@ -205,5 +251,38 @@ mod tests {
         let mut sealed = key.encrypt(b"hello").unwrap();
         *sealed.last_mut().unwrap() ^= 1;
         assert!(key.decrypt(&sealed).is_err());
+        let sealed = key.encrypt_as(b"one", b"hello").unwrap();
+        assert_eq!(key.decrypt_as(b"one", &sealed).unwrap(), b"hello");
+        assert!(key.decrypt_as(b"two", &sealed).is_err() && key.decrypt(&sealed).is_err());
+    }
+
+    #[test]
+    fn another_key_in_the_same_place_is_noticed() {
+        let path = test_dir("crypt-other").join("key");
+        let sealed = Key::load_or_create(&path)
+            .unwrap()
+            .encrypt(b"hello")
+            .unwrap();
+        assert!(Key::load_or_create(&path).unwrap().decrypt(&sealed).is_ok());
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..2 {
+            let other = Key::load_or_create(&path).unwrap();
+            assert!(other.decrypt(&sealed).is_err());
+        }
+    }
+
+    #[test]
+    fn fingerprints_are_the_same_as_in_older_histories() {
+        let key = Key::for_tests();
+        // HMAC-SHA-256 of "你好text", as every version has computed it.
+        let expected = [
+            0x3c, 0xdc, 0x67, 0xf3, 0xad, 0xac, 0x68, 0x8e, 0x98, 0x28, 0xa9, 0xe5, 0xe3, 0x0e,
+            0x70, 0xd7, 0x9a, 0xfb, 0x07, 0xa5, 0x4f, 0x84, 0x71, 0x62, 0x7b, 0x66, 0xe4, 0xd0,
+            0xff, 0xc8, 0xce, 0x0d,
+        ];
+        let whole = key.fingerprint(&["你好text".as_bytes()]).unwrap();
+        assert_eq!(whole, expected);
+        let parts = ["你".as_bytes(), "好".as_bytes(), b"", b"text"];
+        assert_eq!(key.fingerprint(&parts).unwrap(), expected);
     }
 }

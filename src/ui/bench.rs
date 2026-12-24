@@ -10,6 +10,7 @@ use super::app::{Action, App};
 use super::canvas::Canvas;
 use crate::bench::{Meter, long_text, put, screenshot, wide};
 use crate::clipboard::{Content, picture_from_pixels};
+use crate::crypt::Key;
 use crate::recorder::{Job, Recorder};
 use crate::settings::{Home, Settings};
 use crate::store::Limit;
@@ -66,7 +67,7 @@ fn settle(app: &mut App, canvas: &mut Canvas, steps: &mut Steps, time: Duration)
 fn preview(name: &'static str, content: impl FnOnce() -> Content + Send + 'static) {
     with_private_clipboard(move |window: HWND| {
         let mut app = plain_app(&format!("bench-{name}"), window);
-        let entry = content().into_entry().unwrap().unwrap();
+        let entry = content().into_entry(app.store.key()).unwrap().unwrap();
         let id = app.store.add(&entry, None, 2, LIMIT).unwrap().unwrap();
         drop(entry);
         app.load().unwrap();
@@ -153,7 +154,7 @@ fn bench_preview_html() {
 fn bench_preview_picture() {
     preview("picture 8K", || {
         initialize_com();
-        let entry = picture_from_pixels(screenshot(7680, 4320)).unwrap();
+        let entry = picture_from_pixels(screenshot(7680, 4320), &Key::for_tests()).unwrap();
         let (_, png) = entry.payloads.into_iter().next().unwrap();
         Content {
             png: Some(png),
@@ -169,7 +170,7 @@ fn bench_search() {
         let mut app = plain_app("bench-search", window);
         for index in 0..10 {
             let entry = text(format!("{index} {}", long_text(5 << 20)));
-            let entry = entry.into_entry().unwrap().unwrap();
+            let entry = entry.into_entry(app.store.key()).unwrap().unwrap();
             app.store.add(&entry, None, 2 + index, LIMIT).unwrap();
         }
         app.load().unwrap();
@@ -215,7 +216,7 @@ fn bench_list() {
             } else {
                 (1920, 1080 + index)
             };
-            let entry = picture_from_pixels(screenshot(width, height)).unwrap();
+            let entry = picture_from_pixels(screenshot(width, height), app.store.key()).unwrap();
             app.store
                 .add(&entry, None, 2 + i64::from(index), LIMIT)
                 .unwrap();

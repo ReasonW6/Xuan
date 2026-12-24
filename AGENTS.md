@@ -50,7 +50,8 @@ cargo fmt
 
 - `Kind` 是条目的类型，`Format` 是它的各份数据（`payload` 表）。两者的数值写在数据库里，只能新增，不能改动已有的值。
 - 复制内容、来源、分组名等都用 `crypt.rs` 加密后存入，密钥由 DPAPI 保护，所以不能用 SQL 搜索内容；搜索在面板的内存中进行。
-- 是否合并由 `identity` 的带密钥指纹决定（`entry.hash`，唯一）。
+- 是否合并由内容的带密钥指纹决定（`Key::fingerprint`，存在 `entry.hash`，唯一）。算法不能改变，否则旧历史不再合并。历史中已有的图片不重新编码（`clipboard::Draft`），已有的文本不重写。
+- 超过 1 MB 的数据在 `part` 表中分段加密，读取用 `Store::payload`，或用 `Store::read_parts` 逐段处理，见 [ADR 0005](docs/adr/0005-large-content-in-parts.md)。处理大内容时不要多留一份拷贝：内存占用以剪贴板中数据的 2 倍为限，用 `src/bench.rs` 中的基准测试检查。
 - 数据库没有迁移机制，表结构只有 `CREATE TABLE IF NOT EXISTS`。
 
 ### 面板

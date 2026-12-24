@@ -736,7 +736,7 @@ impl App {
                     text: Some(body.stored(body.field.text())),
                     ..Default::default()
                 };
-                let entry = content.into_entry();
+                let entry = content.into_entry(self.store.key());
                 let entry = entry.and_then(|entry| Ok(entry.ok_or("内容不能为空")?));
                 self.store_changes(entry, false);
             }

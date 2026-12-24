@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_ICONONLY,
@@ -24,6 +25,7 @@ use crate::clipboard::{
     Content, Refusal, exists, is_in_cloud, is_on_network, is_too_large, picture_from_pixels,
     read_picture,
 };
+use crate::crypt::Key;
 use crate::image::{self, Pixels};
 use crate::store::{Kind, Limit, NewEntry};
 use crate::win::{Result, initialize_com};
@@ -41,10 +43,12 @@ pub enum Original {
 }
 
 impl image::File for Original {
-    fn stream(&self) -> Result<IStream> {
-        match self {
-            Self::Data(file) => file.stream(),
-            Self::File(path) => path.as_path().stream(),
+    unsafe fn stream(&self, factory: &IWICImagingFactory) -> Result<IStream> {
+        unsafe {
+            match self {
+                Self::Data(file) => file.stream(factory),
+                Self::File(path) => path.as_path().stream(factory),
+            }
         }
     }
 }
@@ -101,7 +105,7 @@ pub enum PictureFile {
 }
 
 impl PictureFile {
-    fn read(path: PathBuf, limit: Limit) -> Self {
+    fn read(path: PathBuf, limit: Limit, key: &Key) -> Self {
         match read_picture(&path, limit) {
             Ok((file, stamp)) => {
                 let content = Content {
@@ -110,7 +114,7 @@ impl PictureFile {
                     stamp: Some(stamp),
                     ..Default::default()
                 };
-                match content.into_entry() {
+                match content.into_entry(key) {
                     Ok(Some(entry)) if entry.kind == Kind::Image => Self::Entry(entry),
                     _ => Self::Unreadable,
                 }
@@ -219,7 +223,8 @@ impl Request {
         }
     }
 
-    fn perform(self) -> Loaded {
+    /// `key` is that of the history.
+    fn perform(self, key: &Key) -> Loaded {
         match self {
             Self::SourceIcon(id, path) => {
                 Loaded::SourceIcon(id, shell_image(&path, ICON_SIZE, SIIGBF_ICONONLY).ok())
@@ -254,7 +259,7 @@ impl Request {
                 Loaded::Picture(ticket, picture.flatten())
             }
             Self::PictureFile(ticket, id, path, limit) => {
-                Loaded::PictureFile(ticket, id, PictureFile::read(path, limit))
+                Loaded::PictureFile(ticket, id, PictureFile::read(path, limit, key))
             }
             Self::View {
                 ticket,
@@ -263,7 +268,7 @@ impl Request {
                 size,
             } => Loaded::View(ticket, View::read(&path, expected, size).ok()),
             Self::Open(ticket, original) => Loaded::Open(ticket, open(&original)),
-            Self::Save(ticket, pixels) => Loaded::Saved(ticket, picture_from_pixels(pixels)),
+            Self::Save(ticket, pixels) => Loaded::Saved(ticket, picture_from_pixels(pixels, key)),
             Self::MissingFiles(ticket, id, files) => {
                 Loaded::MissingFiles(ticket, id, !files.iter().all(|file| exists(file)))
             }
@@ -281,6 +286,7 @@ impl Request {
 struct Clerk {
     results: Sender<Loaded>,
     window: isize,
+    key: Key,
 }
 
 impl Clerk {
@@ -288,7 +294,7 @@ impl Clerk {
         std::thread::spawn(move || {
             initialize_com();
             for request in requests {
-                if self.results.send(request.perform()).is_err() {
+                if self.results.send(request.perform(&self.key)).is_err() {
                     return;
                 }
                 let window = Some(HWND(self.window as *mut _));
@@ -312,11 +318,12 @@ pub struct Loader {
 }
 
 impl Loader {
-    pub fn start(window: HWND) -> Self {
+    pub fn start(window: HWND, key: Key) -> Self {
         let (sender, results) = channel();
         let clerk = Clerk {
             results: sender,
             window: window.0 as isize,
+            key,
         };
         let (requests, queue) = channel::<Request>();
         // Even asking what kind of drive a file is on may take a moment.
@@ -402,6 +409,7 @@ mod tests {
         let view = View::read(&file, (40, 40), (20, 20)).unwrap();
         assert!(view.size == (4, 2) && view.pixels.is_none() && view.length > 0);
         // The list keeps the small version that it has.
+        let key = Key::for_tests();
         let picture = |expected| {
             let request = Request::Picture {
                 ticket: 1,
@@ -410,7 +418,7 @@ mod tests {
                 size: (2, 1),
                 area: (0, 0, 2, 1),
             };
-            matches!(request.perform(), Loaded::Picture(1, Some(_)))
+            matches!(request.perform(&key), Loaded::Picture(1, Some(_)))
         };
         assert!(picture((4, 2)) && !picture((40, 40)));
     }

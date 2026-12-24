@@ -14,11 +14,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
 
 use crate::clipboard::{self, Content};
+use crate::crypt::Fingerprint;
 use crate::hint::Hint;
 use crate::paste;
 use crate::round::Round;
 use crate::settings::{Home, Settings};
-use crate::store::{Format, Store};
+use crate::store::{Format, NewEntry, Store};
 use crate::system::{HINT, refresh_panel};
 use crate::win::{self, Lock, Result, now_ms};
 
@@ -85,6 +86,7 @@ impl Recorder {
                 round: Round::default(),
                 pending: None,
                 awaits: None,
+                program: None,
                 taken,
             }
             .run(&work);
@@ -292,7 +294,9 @@ struct Worker {
     pending: Option<Pending>,
     /// The entry to which formats still have to be added: the number of its copy, its id and its
     /// fingerprint.
-    awaits: Option<(u64, i64, Vec<u8>)>,
+    awaits: Option<(u64, i64, Fingerprint)>,
+    /// The last program that copied, and its name.
+    program: Option<(PathBuf, String)>,
     /// The same as in the [`Listener`].
     taken: Arc<AtomicU32>,
 }
@@ -351,22 +355,42 @@ impl Worker {
         // waited here since before that paste, and then it is what has to return.
         self.pending = self.pending.take().filter(Pending::is_there);
         let (mut content, now) = (copy.content, copy.time);
-        content.read_picture_file(self.settings.limit());
-        let Some(mut entry) = content.into_entry()? else {
+        let limit = self.settings.limit();
+        content.read_picture_file(limit);
+        let key = {
+            let _lock = Lock::acquire(STORE_LOCK)?;
+            Store::key_of(&self.home.data())?
+        };
+        let Some(mut draft) = content.into_draft(&key)? else {
             return Ok(());
         };
-        entry.later = copy.later;
-        let program = copy.program.as_deref();
-        let name = program.map(win::program_name);
-        let source = program.zip(name.as_deref());
-        let (_lock, mut store) = self.open()?;
-        if let Some(id) = store.add(&entry, source, now, self.settings.limit())? {
+        draft.entry.later = copy.later;
+        let last = self.program.take();
+        let program = copy.program.map(|program| match last {
+            Some(last) if last.0 == program => last,
+            _ => {
+                let name = win::program_name(&program);
+                (program, name)
+            }
+        });
+        let source = program.as_ref().map(|(path, name)| (&**path, &**name));
+        let add = |entry: &NewEntry| -> Result<Option<i64>> {
+            let (_lock, mut store) = self.open()?;
+            store.add(entry, source, now, limit)
+        };
+        let (fingerprint, awaits) = (draft.entry.fingerprint, !draft.entry.later.is_empty());
+        // A picture that the history has already does not have to be encoded once more.
+        let mut id = add(&draft.entry)?;
+        if id.is_none() && !draft.is_finished() {
+            id = add(&draft.finish()?)?;
+        }
+        if let Some(id) = id {
             self.round.copied(id, now);
-            if !entry.later.is_empty() {
-                let fingerprint = store.fingerprint(id)?;
-                self.awaits = fingerprint.map(|fingerprint| (copy.number, id, fingerprint));
+            if awaits {
+                self.awaits = Some((copy.number, id, fingerprint));
             }
         }
+        self.program = program;
         refresh_panel();
         Ok(())
     }
@@ -447,6 +471,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::{self, Pixels};
     use crate::win::{initialize_com, test_dir, with_private_clipboard};
     use std::path::Path;
 
@@ -480,6 +505,7 @@ mod tests {
             round: Round::default(),
             pending: None,
             awaits: None,
+            program: None,
             taken: Arc::default(),
         }
     }
@@ -768,6 +794,40 @@ mod tests {
             assert!(listener.read_later().is_none());
             assert_eq!(listener.time_to_wait(), None);
             assert!(listener.take(None, 4).is_some());
+        });
+    }
+
+    #[test]
+    fn a_picture_that_is_copied_again_is_there_even_if_it_was_deleted() {
+        with_private_clipboard(|window| {
+            let (mut listener, mut worker) = (listener(), worker("recorder-picture", window));
+            let pixels = Pixels {
+                width: 3,
+                height: 2,
+                data: (0..24).map(|part| part | 3).collect(),
+            };
+            let dib = image::dib_from_pixels(&pixels);
+            let mut record = |worker: &mut Worker, time| {
+                unsafe {
+                    OpenClipboard(None).unwrap();
+                    EmptyClipboard().unwrap();
+                    give(8, &dib);
+                    CloseClipboard().unwrap();
+                }
+                worker.record(listener.take(None, time).unwrap()).unwrap();
+                let (_lock, store) = worker.open().unwrap();
+                let entry = store.entries().unwrap().remove(0);
+                let formats = [Format::Png, Format::Thumbnail];
+                let files = formats.map(|format| store.payload(entry.id, format).unwrap());
+                let picture = image::decode(files[0].as_ref().unwrap()).unwrap();
+                assert_eq!((picture.width, picture.height, entry.time), (3, 2, time));
+                (entry.id, files)
+            };
+            let first = record(&mut worker, 1);
+            assert_eq!(record(&mut worker, 2), first);
+            worker.open().unwrap().1.delete(&[first.0]).unwrap();
+            let again = record(&mut worker, 3);
+            assert!(again.0 != first.0 && again.1 == first.1);
         });
     }
 

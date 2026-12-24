@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Globalization::{CP_UTF8, MultiByteToWideChar, WideCharToMultiByte};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -103,6 +104,50 @@ pub fn accepts_input_from_us(window: HWND) -> bool {
             Ok(process) => !token_is_elevated(Handle(process).0).unwrap_or(true),
             Err(_) => false,
         }
+    }
+}
+
+/// Text from UTF-16, with a sign in place of what is no character. For long texts, Windows is ten
+/// times as fast as the standard library.
+pub fn from_wide(units: &[u16]) -> String {
+    let convert = |text: Option<&mut [u8]>| unsafe {
+        WideCharToMultiByte(CP_UTF8, 0, units, text, None, None) as usize
+    };
+    if i32::try_from(units.len()).is_ok() {
+        let mut text = vec![0; convert(None)];
+        if convert(Some(&mut text)) == text.len()
+            && let Ok(text) = String::from_utf8(text)
+        {
+            return text;
+        }
+    }
+    String::from_utf16_lossy(units)
+}
+
+/// How many units [`write_wide`] writes.
+pub fn wide_length(text: &str) -> usize {
+    match i32::try_from(text.len()) {
+        Ok(_) => unsafe {
+            MultiByteToWideChar(CP_UTF8, Default::default(), text.as_bytes(), None) as usize
+        },
+        Err(_) => text.encode_utf16().count(),
+    }
+}
+
+/// Writes text as UTF-16, as fast as [`from_wide`] reads it.
+pub fn write_wide(text: &str, units: &mut [u16]) {
+    let written = match i32::try_from(text.len()) {
+        Ok(_) => unsafe {
+            MultiByteToWideChar(CP_UTF8, Default::default(), text.as_bytes(), Some(units)) as usize
+        },
+        Err(_) => 0,
+    };
+    if written != units.len() {
+        let text = text.encode_utf16();
+        units
+            .iter_mut()
+            .zip(text)
+            .for_each(|(unit, value)| *unit = value);
     }
 }
 
