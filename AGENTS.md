@@ -54,6 +54,8 @@ cargo fmt
 - 超过 1 MB 的数据在 `part` 表中分段加密，读取用 `Store::payload`，或用 `Store::read_parts` 逐段处理，见 [ADR 0005](docs/adr/0005-large-content-in-parts.md)。处理大内容时不要多留一份拷贝：内存占用以剪贴板中数据的 2 倍为限，用 `src/bench.rs` 中的基准测试检查。
 - 数据库没有迁移机制，表结构只有 `CREATE TABLE IF NOT EXISTS`。
 
+- 来源在收到剪贴板通知时由 `daemon.rs` 的 `source_program` 判断，因为写入剪贴板的辅助程序可能随即退出。很多工具借用剪贴板粘贴后会放回原来的内容，`recorder.rs` 的 `Trail` 按指纹认出它们，不当作复制，所以不记录的内容（`Copied::is_left_out`）和启动时已有的内容（`Job::Found`）也要读取；后台应用（`Program::is_behind`）也不会成为已有条目的来源。
+
 ### 面板
 
 - 窗口过程只把消息放进 `EVENTS` 队列，随后由 `App::handle` 依次处理，避免 Windows 回调时重入。

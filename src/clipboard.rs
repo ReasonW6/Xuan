@@ -368,6 +368,11 @@ impl Origin {
         }
     }
 
+    /// Whether the clipboard has not changed since, not even by the same program.
+    pub fn is_unchanged(self) -> bool {
+        self.state == state()
+    }
+
     /// Whether another program has filled the clipboard since. Windows tells about that as well.
     pub fn is_over(self) -> bool {
         let now = Self::now();

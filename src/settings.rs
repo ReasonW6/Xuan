@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::store::{self, Limit, Store};
-use crate::win::Result;
+use crate::win::{Result, is_same_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
@@ -166,10 +166,8 @@ impl Settings {
     }
 
     pub fn excludes(&self, program: &Path) -> bool {
-        let program = program.to_string_lossy().to_lowercase();
-        self.excluded
-            .iter()
-            .any(|path| path.to_string_lossy().to_lowercase() == program)
+        let mut excluded = self.excluded.iter();
+        excluded.any(|path| is_same_path(path, program))
     }
 
     fn each_field(

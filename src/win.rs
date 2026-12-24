@@ -12,10 +12,14 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -66,6 +70,54 @@ pub fn process_path(id: u32) -> Option<PathBuf> {
         Some(PathBuf::from(String::from_utf16_lossy(
             &buffer[..length as usize],
         )))
+    }
+}
+
+/// Windows does not care about the case of a path, and may report either.
+pub fn is_same_path(one: &Path, other: &Path) -> bool {
+    lowercase(one) == lowercase(other)
+}
+
+fn lowercase(path: &Path) -> PathBuf {
+    path.to_string_lossy().to_lowercase().into()
+}
+
+/// The app that a running program is a part of, if it is another program. Such a part has no icon,
+/// is installed with the app and was started by it.
+pub fn app_of(id: u32, program: &Path) -> Option<PathBuf> {
+    if has_icon(program) {
+        return None;
+    }
+    let app = process_path(parent_id(id)?)?;
+    (is_part(program, &app) && has_icon(&app)).then_some(app)
+}
+
+fn is_part(program: &Path, app: &Path) -> bool {
+    let folder = app.parent().map(lowercase);
+    folder.is_some_and(|folder| lowercase(program).starts_with(folder))
+}
+
+fn has_icon(program: &Path) -> bool {
+    const COUNT: i32 = -1;
+    unsafe { ExtractIconExW(&HSTRING::from(program.as_os_str()), COUNT, None, None, 0) > 0 }
+}
+
+/// The process that has started another one. It may have ended since.
+fn parent_id(id: u32) -> Option<u32> {
+    unsafe {
+        let processes = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
+        let mut process = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = Process32FirstW(processes.0, &mut process);
+        while found.is_ok() {
+            if process.th32ProcessID == id {
+                return Some(process.th32ParentProcessID);
+            }
+            found = Process32NextW(processes.0, &mut process);
+        }
+        None
     }
 }
 
@@ -407,4 +459,45 @@ pub fn with_private_clipboard<T: Send + 'static>(
     })
     .join()
     .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_of_an_app_is_told_from_other_programs_that_it_starts() {
+        let app = Path::new("D:\\Apps\\Typist\\typist.exe");
+        for (program, expected) in [
+            ("D:\\Apps\\Typist\\helper.exe", true),
+            ("d:\\apps\\typist\\resources\\helper.exe", true),
+            ("D:\\Apps\\Typist 2\\helper.exe", false),
+            ("D:\\Apps\\helper.exe", false),
+        ] {
+            assert_eq!(is_part(Path::new(program), app), expected, "{program}");
+        }
+    }
+
+    #[test]
+    fn programs_without_an_icon_are_recognized() {
+        let windows = PathBuf::from(std::env::var("SystemRoot").unwrap());
+        assert!(has_icon(&windows.join("explorer.exe")));
+        assert!(!has_icon(&windows.join("System32\\clip.exe")));
+        assert!(!has_icon(&windows.join("missing.exe")));
+    }
+
+    #[test]
+    fn the_process_that_started_another_one_is_found() {
+        use std::process::{Command, Stdio};
+        // It takes a minute, unless it is ended.
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let parent = parent_id(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(parent, Some(std::process::id()));
+    }
 }

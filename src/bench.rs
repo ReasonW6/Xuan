@@ -1,7 +1,6 @@
 //! Measures what large content costs. Each one is meant to run in a process of its own:
 //! `cargo test --release bench_text -- --ignored --nocapture`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -17,7 +16,7 @@ use windows::core::w;
 
 use crate::clipboard::{self, Content};
 use crate::image::{self, Pixels};
-use crate::recorder::{Job, Recorder, Source};
+use crate::recorder::{Job, Program, Recorder, Source};
 use crate::settings::{Home, Settings};
 use crate::store::Store;
 use crate::win::{initialize_com, test_dir, with_private_clipboard};
@@ -248,7 +247,11 @@ fn bench_small() {
         let meter = Meter::start();
         for index in 0..100 {
             put(&[(TEXT, &wide(&format!("copy {index}")))]);
-            let program = PathBuf::from("C:\\Windows\\explorer.exe");
+            let program = Program {
+                path: "C:\\Windows\\explorer.exe".into(),
+                app: None,
+                is_behind: false,
+            };
             recorder.send(Job::Copied(Source::find(|| Some(program))));
             std::thread::sleep(Duration::from_millis(3));
         }

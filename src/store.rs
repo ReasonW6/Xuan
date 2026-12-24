@@ -660,6 +660,18 @@ impl Store {
         Ok(self.database.last_insert_rowid())
     }
 
+    /// Path and name of the source of the entry with this content.
+    pub fn source_of(&self, fingerprint: &Fingerprint) -> Result<Option<(PathBuf, String)>> {
+        let mut statement = self.database.prepare(
+            "SELECT path, name FROM source WHERE id = (SELECT source FROM entry WHERE hash = ?1)",
+        )?;
+        let mut rows = statement.query([fingerprint.as_slice()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some((self.text(row, 0)?.into(), self.text(row, 1)?)))
+    }
+
     pub fn sources(&self) -> Result<HashMap<i64, Source>> {
         let mut statement = self
             .database

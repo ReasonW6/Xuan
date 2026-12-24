@@ -15,13 +15,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCSTR, PCWSTR, Result as WinResult, w};
 
 use crate::arguments::Arguments;
+use crate::clipboard::Origin;
 use crate::hint::{self, Hint};
 use crate::paste;
-use crate::recorder::{Job, Recorder, Source};
+use crate::recorder::{Job, Program, Recorder, Source};
 use crate::settings::{Settings, Shortcut};
 use crate::store::Store;
 use crate::system::*;
-use crate::win::{self, Lock, Result, process_id, process_path};
+use crate::win::{self, Lock, Result, is_same_path, process_id, process_path};
 
 const TRAY: u32 = WM_APP + 20;
 const TRAY_ID: u32 = 1;
@@ -111,6 +112,7 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
             daemon.update_tray(NIM_ADD);
         });
         AddClipboardFormatListener(window)?;
+        with(|daemon| daemon.recorder.send(Job::Found(Origin::now())));
         if first_run {
             with(|daemon| daemon.show_panel(&[]));
         }
@@ -405,7 +407,7 @@ fn allow_dark_menus() {
 }
 
 /// The program that just wrote to the clipboard, as far as Windows can tell.
-fn source_program() -> Option<PathBuf> {
+fn source_program() -> Option<Program> {
     // These write to the clipboard on behalf of the program the user sees.
     const HELPERS: [&str; 6] = [
         "msedgewebview2.exe",
@@ -415,20 +417,33 @@ fn source_program() -> Option<PathBuf> {
         "textinputhost.exe",
         "applicationframehost.exe",
     ];
+    let is_helper = |path: &PathBuf| {
+        path.file_name()
+            .is_some_and(|name| HELPERS.contains(&name.to_string_lossy().to_lowercase().as_str()))
+    };
+    let owner = unsafe { GetClipboardOwner() }.ok();
+    let owner = owner.filter(|window| !window.is_invalid()).map(process_id);
+    let writer = owner.and_then(|id| Some((id, process_path(id)?)));
+    let foreground = foreground_program();
+    let Some((id, path)) = writer.filter(|(_, path)| !is_helper(path)) else {
+        return foreground.map(|path| Program {
+            path,
+            app: None,
+            is_behind: false,
+        });
+    };
+    let is_behind = !foreground.is_some_and(|foreground| is_same_path(&foreground, &path));
+    Some(Program {
+        // What the user is in is an app of its own.
+        app: is_behind.then(|| win::app_of(id, &path)).flatten(),
+        path,
+        is_behind,
+    })
+}
+
+/// The program that the user is in.
+fn foreground_program() -> Option<PathBuf> {
     unsafe {
-        let program = |window: HWND| process_path(process_id(window));
-        let owner = GetClipboardOwner()
-            .ok()
-            .filter(|window| !window.is_invalid())
-            .and_then(program);
-        let is_helper = |path: &PathBuf| {
-            path.file_name().is_some_and(|name| {
-                HELPERS.contains(&name.to_string_lossy().to_lowercase().as_str())
-            })
-        };
-        if let Some(owner) = owner.filter(|path| !is_helper(path)) {
-            return Some(owner);
-        }
         let foreground = GetForegroundWindow();
         // Store apps are hosted in a frame that belongs to another process.
         let content = FindWindowExW(
@@ -437,6 +452,6 @@ fn source_program() -> Option<PathBuf> {
             w!("Windows.UI.Core.CoreWindow"),
             None,
         );
-        program(content.unwrap_or(foreground))
+        process_path(process_id(content.unwrap_or(foreground)))
     }
 }
