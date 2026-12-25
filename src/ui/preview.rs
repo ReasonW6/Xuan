@@ -13,7 +13,7 @@ use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
 use super::list::{BESIDE_ICON, SOURCE_ICON, describe_day, describe_time, file_name, local_time};
 use super::loader::{Original, Request, View};
-use super::look::{Look, has_files, is_code, split_link};
+use super::look::{Look, has_files, is_code, is_cut, split_link};
 use super::motion::{FAST, SMOOTH};
 use super::table::{self, Grid, Table};
 use super::widgets::{BUTTON, Button, MARGIN, draw_dot};
@@ -90,10 +90,11 @@ impl Text {
         let plain = String::from_utf8(plain)
             .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         let html = store.payload(entry.id, Format::Html)?;
-        Ok(Self::new(entry, &plain, html))
+        Ok(Self::new(entry, &plain, html, false))
     }
 
-    fn new(entry: &Entry, plain: &str, html: Option<Vec<u8>>) -> Self {
+    /// `is_cut` tells that this is not all of the text.
+    fn new(entry: &Entry, plain: &str, html: Option<Vec<u8>>, is_cut: bool) -> Self {
         if let Look::Color(color, text) = Look::of(entry) {
             let is_shown = notations(color).iter().any(|(_, value)| *value == text);
             return Self {
@@ -107,7 +108,7 @@ impl Text {
             let page = Page::Short(plain.trim().to_owned());
             return Self { page, details };
         }
-        let goes_on = entry.length > MAX_LENGTH;
+        let goes_on = is_cut || entry.length > MAX_LENGTH;
         if goes_on {
             details += " · 只显示开头";
         }
@@ -115,7 +116,10 @@ impl Text {
         if is_code(plain) {
             let code = plain.chars().take(MAX_LENGTH).collect();
             let count = plain.trim_end().lines().count();
-            let details = format!("{count} 行 · {details}");
+            // How many lines there are is only known from all of them.
+            if !is_cut {
+                details = format!("{count} 行 · {details}");
+            }
             let page = Page::Code(Script::code(code));
             return Self { page, details };
         }
@@ -128,8 +132,12 @@ impl Text {
         let is_rich = entry.rich && html.is_none();
         let table = html.as_deref().and_then(html::table);
         let table = table.or_else(|| Some((table::of_text(beginning, goes_on, is_rich)?, goes_on)));
-        if let Some((table, is_cut)) = table {
-            let goes_on = goes_on || is_cut;
+        if let Some((table, ends_early)) = table {
+            if is_cut {
+                let page = Page::Table(table);
+                return Self { page, details };
+            }
+            let goes_on = goes_on || ends_early;
             let (rows, columns) = table.size();
             let rows = match goes_on {
                 // Cells can have several lines.
@@ -272,7 +280,7 @@ impl Preview {
                 let (text, html) = (length(Format::Text)?, length(Format::Html)?);
                 let is_long = text + html > LONG || html > LONG_HTML;
                 let text = if is_long {
-                    Text::new(entry, &entry.preview, None)
+                    Text::new(entry, &entry.preview, None, is_cut(entry))
                 } else {
                     Text::read(store, entry)?
                 };
@@ -1125,6 +1133,35 @@ fn notations(color: Color) -> [(&'static str, String); 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::Content;
+    use crate::win::test_dir;
+
+    #[test]
+    fn a_table_with_much_formatting_is_one_from_the_first_frame() {
+        let mut store = Store::open(&test_dir("preview-table")).unwrap();
+        let style = "x".repeat(400);
+        // The preview ends at another place within a row each time.
+        for length in 1..12 {
+            let name = "名".repeat(length);
+            let rows = (0..500).map(|row| format!("{name}{row}\t{row}\r\n"));
+            let cells =
+                (0..500).map(|row| format!("<tr class=\"{style}\"><td>{name}{row}<td>{row}</tr>"));
+            let html = format!("<body><table>{}</table></body>", cells.collect::<String>());
+            let content = Content {
+                text: Some(rows.collect()),
+                html: Some(html.into_bytes()),
+                ..Default::default()
+            };
+            let entry = content.into_entry(store.key()).unwrap().unwrap();
+            let limit = crate::settings::Settings::default().limit();
+            store.add(&entry, None, length as i64, limit).unwrap();
+            let entry = store.entries().unwrap().remove(0);
+            // Before the loader has read all of it.
+            let preview = Preview::load(&store, &entry, false).unwrap();
+            assert!(preview.is_waiting && preview.shown_table().is_some());
+            assert!(preview.details.ends_with(" 个字符 · 只显示开头"));
+        }
+    }
 
     #[test]
     fn colors_tell_how_well_texts_can_be_read_on_them() {
