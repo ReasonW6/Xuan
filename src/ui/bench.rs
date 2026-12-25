@@ -2,19 +2,18 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::HWND;
 
 use super::Event;
 use super::app::tests::{glass_app, hidden_canvas, plain_app};
 use super::app::{Action, App};
 use super::canvas::Canvas;
-use super::desktop::Screen;
 use super::frame::Frame;
 use super::live::Painter;
 use crate::bench::{Meter, long_text, processor_time, put, screenshot, wide};
 use crate::clipboard::{Content, picture_from_pixels};
 use crate::crypt::Key;
-use crate::image::{self, encode_png};
+use crate::image::{self, Pixels, encode_png};
 use crate::recorder::{Job, Recorder, Source};
 use crate::settings::{Home, Settings};
 use crate::store::{Limit, SiteIcon};
@@ -467,64 +466,54 @@ fn live_glass((width, height): (u32, u32), scale: f32) {
         (app.size, app.scale) = ((width, height), scale);
         app.frame = Frame::new(app.size, scale);
         let mut canvas = hidden_canvas();
-        let place = app.window_area();
-        let size = RECT {
-            left: place.left,
-            top: place.top,
-            right: place.left + width as i32,
-            bottom: place.top + height as i32,
-        };
-        let area = Screen::seen_in(size);
-        let (columns, rows) = (area.right - area.left, area.bottom - area.top);
-        let plain = screenshot(columns as u32, rows as u32);
-        let pictures: Vec<Screen> = (0..PICTURES)
+        let plain = screenshot(width, height);
+        let pictures: Vec<Pixels> = (0..PICTURES)
             .map(|index| {
                 let mut pixels = plain.clone();
                 for pixel in pixels.data.chunks_exact_mut(4) {
                     pixel[0] = pixel[0].wrapping_add(index as u8 * 50);
                 }
-                Screen::new(area, pixels)
+                pixels
             })
             .collect();
-        app.show_below(Screen::new(area, plain));
         let settling = Duration::from_millis(400);
         settle(&mut app, &mut canvas, &mut Steps::default(), settling);
 
         let whole = app.frame.full();
         let lens = app.theme.panel(whole, app.settings.glass_tint);
-        let mut painter = Painter::new(&lens, scale, (width, height), 64);
+        let mut painter = Painter::new(&lens, scale, (width, height));
         let mut painting = Steps::default();
-        let mut panels = Vec::new();
+        let mut rims = Vec::new();
         for index in 0..20 {
             painting.step(|| {
-                let desktop = pictures[index % PICTURES].below(size);
-                assert!(painter.look(&desktop));
-                let panel = painter.paint();
-                if panels.len() < PICTURES {
-                    panels.push(panel);
+                assert!(painter.look(&pictures[index % PICTURES]));
+                let rim = painter.paint();
+                if rims.len() < PICTURES {
+                    rims.push(rim);
                 }
             });
         }
         println!(
-            "BENCH a panel at {scale} is painted in {:.2?}",
+            "BENCH a rim at {scale} is painted in {:.2?}",
             painting.average()
         );
 
-        // Without a change, painted before, and with shaders.
+        // Without a change, with another desktop, and as if nothing was drawn before.
         for name in ["still", "followed", "anew"] {
             let mut steps = Steps::default();
             let mut processor = Duration::ZERO;
             for index in 0..60 {
                 if name == "anew" {
-                    app.show_below(pictures[index % PICTURES].clone());
+                    canvas.forget_page();
                 }
                 app.redraw();
                 let before = processor_time();
                 steps.step(|| {
                     if name == "followed" {
-                        canvas.update_panel(&panels[index % PICTURES]);
+                        canvas.show_rim(rims[index % PICTURES].clone()).unwrap();
+                    } else {
+                        draw(&mut app, &mut canvas);
                     }
-                    draw(&mut app, &mut canvas);
                 });
                 processor += processor_time() - before;
                 // As often as it is painted.

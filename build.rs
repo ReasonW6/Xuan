@@ -32,7 +32,7 @@ fn main() {
     // Only the panel needs these, and only later. The background process should stay small, and the
     // panel should start fast.
     for library in [
-        "magnification.dll",
+        "coremessaging.dll",
         "normaliz.dll",
         "winhttp.dll",
         "ws2_32.dll",

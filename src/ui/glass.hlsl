@@ -86,9 +86,9 @@ cbuffer Lens : register(b0) {
     // The part of it that can be read, in pixels.
     float4 bounds;
 
-    // Where a pixel of the target is in the blurred picture.
-    float2 frostOffset;
-    float2 unused2;
+    // Whether it lies on nothing but the panel.
+    float isOnPanel;
+    float3 unused2;
 };
 
 Texture2D below : register(t0);
@@ -101,13 +101,31 @@ float4 cover(uint index : SV_VertexID) : SV_Position {
 
 // ---- what lies below ----
 
-// What was drawn so far in front of the panel itself.
+// What the panel itself looks like is only known to the compositor of Windows, which blurs what is
+// behind the window. Here it has the plain color of its surface, and the fourth channel is how much
+// of it can be seen. In the end that much of the color is replaced by nothing, so that the real panel
+// shows there.
+//
+// What was drawn so far in front of the panel.
 float4 merge(float4 at : SV_Position) : SV_Target {
     // The pixels at its edges continue outside of it, for the smaller levels.
     int3 place = int3(min(at.xy, bounds.zw - 0.5), 0);
     float4 content = below.Load(place);
-    return float4(content.rgb + (1.0 - content.a) * frosted.Load(place).rgb, 1.0);
+    float through = 1.0 - content.a;
+    return float4(content.rgb + through * surface, through);
 }
+
+float4 over(float3 shown, float through) {
+    float3 own = clamp(shown - through * surface, 0.0, 1.0);
+    // Light on dark glass is brighter than its opacity alone would allow.
+    return float4(own, max(1.0 - through, max(max(own.r, own.g), own.b)));
+}
+
+struct Covered {
+    float4 color : SV_Target0;
+    // How much of what was there before is replaced.
+    float4 cover : SV_Target1;
+};
 
 // The next smaller level, in which every pixel is the average of four. The texture may be larger
 // than what is in it, and nothing from out there may get in.
@@ -119,8 +137,12 @@ float2 readable(float2 pixel) {
     return (clamp(pixel, bounds.xy + 0.5, bounds.zw - 0.5) + belowOffset);
 }
 
-float3 backdrop(float2 local, float level) {
-    return below.SampleLevel(linearClamp, readable(center + local * unit) * belowScale, level).rgb;
+float4 backdrop(float2 local, float level) {
+    [branch]
+    if (isOnPanel > 0.5) {
+        return float4(surface, 1.0);
+    }
+    return below.SampleLevel(linearClamp, readable(center + local * unit) * belowScale, level);
 }
 
 // A blur gathered from 32 places on a spiral. Each one is read from a level about as coarse as the
@@ -129,7 +151,7 @@ float4 frost(float4 at : SV_Position) : SV_Target {
     float2 pixel = at.xy * frostScale;
     float sigma = frostBlur * unit;
     float level = max(log2(sigma * 0.8) - 0.5, 0.0);
-    float3 sum = 0.0;
+    float4 sum = 0.0;
     float total = 0.0;
     [loop] for (int i = 0; i < 32; i++) {
         float f = float(i) + 0.5;
@@ -137,14 +159,14 @@ float4 frost(float4 at : SV_Position) : SV_Target {
         float a = f * 2.39996323;
         float w = exp(-0.5 * r * r / (sigma * sigma));
         float2 place = readable(pixel + r * float2(cos(a), sin(a))) * belowScale;
-        sum += below.SampleLevel(linearClamp, place, level).rgb * w;
+        sum += below.SampleLevel(linearClamp, place, level) * w;
         total += w;
     }
-    return float4(sum / total, 1.0);
+    return sum / total;
 }
 
-float3 frostAt(float2 local) {
-    return frosted.SampleLevel(linearClamp, (center + local * unit + frostOffset) * frostScale, 0.0).rgb;
+float4 frostAt(float2 local) {
+    return frosted.SampleLevel(linearClamp, (center + local * unit) * frostScale, 0.0);
 }
 
 // ---- shape ----
@@ -192,23 +214,23 @@ float3 dim(float3 k) { return pow(clamp(k, 0.0, 1.0), 1.0 / 2.2); }
 
 float luminance(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
-float3 bent(float2 p, float2 bend, float split, float level) {
-    return float3(
-        backdrop(p + bend * (1.0 + split), level).r,
-        backdrop(p + bend, level).g,
-        backdrop(p + bend * (1.0 - split), level).b);
+float4 bent(float2 p, float2 bend, float split, float level) {
+    float4 seen = backdrop(p + bend, level);
+    seen.r = backdrop(p + bend * (1.0 + split), level).r;
+    seen.b = backdrop(p + bend * (1.0 - split), level).b;
+    return seen;
 }
 
 // What surrounds the glass at a point, blurred over the softness of the mirror.
 float3 around(float2 p) {
-    return backdrop(p, min(log2(max(softness * unit, 1.0)), 4.0));
+    return backdrop(p, min(log2(max(softness * unit, 1.0)), 4.0)).rgb;
 }
 
 float3 gathered(float2 at, float2 across) {
     return around(at) * 0.4 + around(at + across) * 0.3 + around(at - across) * 0.3;
 }
 
-float4 lens(float4 position : SV_Position) : SV_Target {
+Covered lens(float4 position : SV_Position) {
     float2 local = (position.xy - center) / unit;
     float dist = shape(local);
     float ny = local.y / halfSize.y;
@@ -231,27 +253,34 @@ float4 lens(float4 position : SV_Position) : SV_Target {
     float mask = 1.0 - smoothstep(-aa, aa, dist);
     [branch]
     if (mask <= 0.0) {
-        return outsideColor * opacity;
+        Covered outside = { outsideColor * opacity, outsideColor.aaaa * opacity };
+        return outside;
     }
 
     // Behind the bevel it is flat, and most of a large piece is.
     [branch]
     if (-dist > bevel && glow.w + pressLight.w + magnify <= 0.0 && radial.x <= 0.0) {
         float3 flat = color;
+        float through = 0.0;
         [branch]
         if (isClear > 0.5 && tint < 1.0) {
+            float4 behind;
             [branch]
             if (frostBlur > 0.0) {
-                flat = frostAt(local);
+                behind = frostAt(local);
             } else {
-                flat = backdrop(local, max(blurCenter + blurShift, 0.0));
+                behind = backdrop(local, max(blurCenter + blurShift, 0.0));
             }
+            flat = behind.rgb;
+            through = behind.a;
             flat = max(lerp(luminance(flat).xxx, flat, saturation), 0.0);
         }
         float shine = (1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * topReflection * 0.6 + topBase;
-        flat *= dim(1.0 - float3(1.0, 1.0, 0.72) * shine);
-        flat = lerp(flat, color, tint * step(0.5, isClear));
-        return float4(clamp(flat, 0.0, 1.0), 1.0) * opacity;
+        float3 dimmed = dim(1.0 - float3(1.0, 1.0, 0.72) * shine);
+        flat = lerp(flat * dimmed, color, tint * step(0.5, isClear));
+        through *= dimmed.g * (1.0 - tint);
+        Covered middle = { over(clamp(flat, 0.0, 1.0), through) * opacity, opacity.xxxx };
+        return middle;
     }
 
     // Normal of the surface, from the height of the bevel.
@@ -266,6 +295,7 @@ float4 lens(float4 position : SV_Position) : SV_Target {
     float2 dir = slope(local, dist, e, false);
 
     float3 glass;
+    float through = 0.0;
     [branch]
     if (isClear < 0.5) {
         // Tinted glass: its own color in the middle, thinner towards the rim.
@@ -296,24 +326,29 @@ float4 lens(float4 position : SV_Position) : SV_Target {
         float level = radial.x > 0.0
             ? max(blurShift, 0.0)
             : max(lerp(blurCenter, blurEdge, pow(bendEdge, 1.3)) + blurShift, 0.0);
+        float4 behind;
         [branch]
         if (frostBlur > 0.0) {
-            glass = frostAt(at + bend);
+            behind = frostAt(at + bend);
             [branch]
             if (frostMix < 1.0) {
-                glass = lerp(bent(at, bend, split, level), glass, frostMix);
+                behind = lerp(bent(at, bend, split, level), behind, frostMix);
             }
         } else {
-            glass = bent(at, bend, split, level);
+            behind = bent(at, bend, split, level);
         }
+        glass = behind.rgb;
+        through = behind.a;
         glass = max(lerp(luminance(glass).xxx, glass, saturation), 0.0);
     }
 
     float top = (1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * topReflection * 0.6 + topBase;
-    glass *= dim(1.0 - float3(1.0, 1.0, 0.72) * top);
+    float3 dimmed = dim(1.0 - float3(1.0, 1.0, 0.72) * top);
+    glass *= dimmed;
 
     // At rest a thumb is flat and has its own color.
     glass = lerp(glass, lerp(color, colorEdge, pow(depth, 1.6)), tint * step(0.5, isClear));
+    through *= dimmed.g * (1.0 - tint);
 
     // Inner shading: just inside the rim, a wide band on the left, a deep ring.
     float up = clamp(-dir.y, 0.0, 1.0);
@@ -322,12 +357,14 @@ float4 lens(float4 position : SV_Position) : SV_Target {
     float down = clamp(dir.y, 0.0, 1.0);
     if (innerShade > 0.0) {
         float inner = smoothstep(bevel * -0.19, bevel * -0.024, dist);
-        glass *= dim(1.0 - inner * (up + left * 0.6 + right * 0.3 + down * 0.15) * innerShade * 2.2);
+        float shaded = dim(1.0 - inner * (up + left * 0.6 + right * 0.3 + down * 0.15) * innerShade * 2.2);
         float deep = smoothstep(bevel * -0.73, bevel * -0.13, dist);
-        glass *= dim(1.0 - deep * left * innerShade * 2.0);
+        shaded *= dim(1.0 - deep * left * innerShade * 2.0);
         float hx = (dist + bevel * 0.45) / (bevel * 0.26);
         float ring = exp(-hx * hx);
-        glass *= dim(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * innerShade * 1.5);
+        shaded *= dim(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * innerShade * 1.5);
+        glass *= shaded;
+        through *= shaded;
     }
 
     // Light on the rim, which leans a little towards the mouse.
@@ -397,15 +434,21 @@ float4 lens(float4 position : SV_Position) : SV_Target {
     if (pressLight.w > 0.0) {
         float white = pressLight.w * max(1.0 - length(local - pressLight.xy) / max(pressLight.z, 1e-3), 0.0);
         glass = lerp(glass, 1.0, min(white, 1.0));
+        through *= 1.0 - min(white, 1.0);
     }
 
     glass += float3(1.0, 0.92, 0.86) * smoothstep(0.72, 0.98, depth) * down * caustic;
 
-    glass = lerp(glass, border.rgb,
-        smoothstep(-borderWidth - aa, -borderWidth + aa, dist) * border.a * step(1e-4, borderWidth));
-    glass = lerp(glass, outline.rgb,
-        smoothstep(-outlineWidth - aa, -outlineWidth + aa, dist) * outline.a * step(1e-4, outlineWidth));
-    return lerp(outsideColor, float4(clamp(glass, 0.0, 1.0), 1.0), mask) * opacity;
+    float bordered = smoothstep(-borderWidth - aa, -borderWidth + aa, dist) * border.a
+        * step(1e-4, borderWidth);
+    float outlined = smoothstep(-outlineWidth - aa, -outlineWidth + aa, dist) * outline.a
+        * step(1e-4, outlineWidth);
+    glass = lerp(lerp(glass, border.rgb, bordered), outline.rgb, outlined);
+    through *= (1.0 - bordered) * (1.0 - outlined);
+    Covered result;
+    result.color = lerp(outsideColor, over(clamp(glass, 0.0, 1.0), through), mask) * opacity;
+    result.cover = lerp(outsideColor.a, 1.0, mask) * opacity;
+    return result;
 }
 
 // ---- the panel leans in ----
@@ -432,12 +475,12 @@ cbuffer Lean : register(b1) {
     float2 leanUnused2;
 };
 
-float3 page(float2 pixel, float level) {
-    return below.SampleLevel(linearClamp, clamp(pixel, 0.5, bounds.zw - 0.5) * leanTexture, level).rgb;
+float4 page(float2 pixel, float level) {
+    return below.SampleLevel(linearClamp, clamp(pixel, 0.5, bounds.zw - 0.5) * leanTexture, level);
 }
 
 // What is around a point is drawn in towards it; then it lets go, and a ripple runs outwards.
-float4 lean(float4 at : SV_Position) : SV_Target {
+Covered lean(float4 at : SV_Position) {
     float2 d = at.xy - leanPoint;
     float distance = length(d);
     float2 dir = distance > 0.001 ? d / distance : 0.0;
@@ -464,7 +507,7 @@ float4 lean(float4 at : SV_Position) : SV_Target {
     }
     float2 from = at.xy + move;
     float level = max(log2(max(blur, 0.01) / 5.0), 0.0);
-    float3 sum = page(from, level);
+    float4 sum = page(from, level);
     if (blur > 0.5) {
         [loop] for (int i = 1; i <= 16; i++) {
             float a = float(i) * 2.39996;
@@ -477,5 +520,6 @@ float4 lean(float4 at : SV_Position) : SV_Target {
         sum.r = lerp(sum.r, page(from + dir * split, level).r, 0.5);
         sum.b = lerp(sum.b, page(from - dir * split, level).b, 0.5);
     }
-    return float4(sum, 1.0) * shown;
+    Covered result = { over(sum.rgb, sum.a) * shown, shown.xxxx };
+    return result;
 }

@@ -3,6 +3,7 @@
 mod app;
 #[cfg(test)]
 mod bench;
+mod blur;
 mod canvas;
 mod desktop;
 mod edit;
@@ -18,12 +19,16 @@ mod live;
 mod loader;
 mod look;
 mod motion;
+mod optics;
 mod options;
 mod overlay;
 mod preview;
 mod recent;
+mod record;
 mod sample;
 mod search;
+#[cfg(test)]
+mod shades;
 mod sites;
 mod sketch;
 mod table;
@@ -58,18 +63,17 @@ use crate::system::{OPEN_SETTINGS, PANEL_CLASS, READ_FORMATS, REFRESH, tell_daem
 use crate::win::{Lock, Result, initialize_com};
 use crate::{paste, recorder};
 use app::App;
-use canvas::{Canvas, Pane, rect};
+use canvas::{Canvas, rect};
 use desktop::Screen;
 use frame::MINIMUM;
-use glass::Pipeline;
+use live::Painter;
 
 /// Posted by the loader when something it was asked for is ready.
 pub const LOADED: u32 = WM_APP + 2;
-/// Posted when the panel of glass was painted anew, see `live`.
+/// Posted when the rim of a panel of glass was painted anew, see `live`.
 pub const BELOW: u32 = WM_APP + 4;
 pub const TIMER_CARET: usize = 1;
 pub const TIMER_TIP: usize = 2;
-const TIMER_UNCOVERED: usize = 3;
 const CARET_BLINK: u32 = 530;
 
 /// A pressed key with the state of the others at that moment. By the time the event is handled,
@@ -109,9 +113,7 @@ pub enum Event {
     WentTo(HWND),
     /// The panel got the focus, or the screens changed.
     Activated,
-    /// What is below the panel may look different since then.
-    Uncovered,
-    /// What is below the panel has changed or stopped doing so.
+    /// There is another rim for a panel of glass.
     Below,
     /// The history or the pause changed in the background process.
     Refresh,
@@ -135,6 +137,13 @@ thread_local! {
 
 pub fn run(arguments: Arguments) -> Result<()> {
     initialize_com();
+    let result = show_panel(arguments);
+    // Everything that was drawn with is gone by now.
+    blur::end_queue();
+    result
+}
+
+fn show_panel(arguments: Arguments) -> Result<()> {
     // The slow parts of the start do not depend on each other.
     std::thread::spawn(Canvas::load_fonts);
     std::thread::spawn(load_input_method);
@@ -153,33 +162,44 @@ pub fn run(arguments: Arguments) -> Result<()> {
         PanelSize::default()
     };
     let (area, scale) = placement(&arguments, size, centered);
-    // Before the panel covers it.
-    let screen = (settings.material == Material::Glass)
-        .then(|| std::thread::spawn(move || Screen::capture_below(area, screen_around(area), &[])));
     SCALE.set(scale);
-    let window = create_window(area)?;
-    apply_material(window, &settings, theme::Theme::new(&settings).dark);
+    let whole = rect(
+        0.0,
+        0.0,
+        (area.right - area.left) as f32 / scale,
+        (area.bottom - area.top) as f32 / scale,
+    );
     let size = (
         (area.right - area.left) as u32,
         (area.bottom - area.top) as u32,
     );
-    // If this fails, the first frame tries it again.
-    let glass = screen.and_then(|screen| {
-        let screen = screen.join().ok()?.ok()?;
-        let whole = rect(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);
-        let lens = theme::Theme::new(&settings).panel(whole, settings.glass_tint);
-        let pipeline = Pipeline::new(&device).ok()?;
-        let pane = Pane::new(pipeline, &screen.below(area), &lens, size, scale);
-        Some((screen, pane.ok()?))
+    let look = theme::Theme::new(&settings);
+    let rim = look.glass.then(|| {
+        let lens = look.panel(whole, settings.glass_tint);
+        std::thread::spawn(move || {
+            // Before the panel covers it.
+            let screen = Screen::capture_below(area, screen_around(area), &[]).ok()?;
+            let mut painter = Painter::new(&lens, scale, size);
+            painter.look(&screen.below(area));
+            let rim = painter.paint();
+            Some((painter, rim))
+        })
     });
+    let window = create_window(area)?;
+    apply_material(window, &settings, look.dark);
     let mut canvas = Canvas::new(device, window, size, scale)?;
     arguments.trace("canvas ready");
     let mut app = App::new(arguments, window, size, scale, store, settings)?;
-    if let Some((screen, pane)) = glass {
-        canvas.set_pane(pane)?;
-        app.begin_on(screen);
-    }
+    // Without it, there is one soon after the panel has opened.
+    let rim = rim.and_then(|rim| rim.join().ok()?);
+    let rim = rim.map(|(painter, rim)| {
+        app.begin_on(painter);
+        rim
+    });
     app.draw(&mut canvas)?;
+    if let Some(rim) = rim {
+        canvas.show_rim(rim)?;
+    }
     app.arguments.trace("first frame drawn");
 
     unsafe {
@@ -194,7 +214,6 @@ pub fn run(arguments: Arguments) -> Result<()> {
         EVENTS.with_borrow_mut(|events| {
             events.retain(|event| !matches!(event, Event::Deactivated | Event::Activated))
         });
-        let _ = KillTimer(Some(window), TIMER_UNCOVERED);
         app.appear();
         // What is pasted takes the place of what is on the clipboard. The program that has copied
         // it may be busy with that for long, and could not tell where its caret is before.
@@ -218,6 +237,7 @@ pub fn run(arguments: Arguments) -> Result<()> {
                 app.handle(event);
             }
             app.take_pictures();
+            app.show_rim(&mut canvas)?;
             if app.is_finished() {
                 app.finish();
                 return Ok(());
@@ -230,6 +250,7 @@ pub fn run(arguments: Arguments) -> Result<()> {
                 place_input_method(window, app.caret_area(), app.scale);
                 let _ = DwmFlush();
             } else {
+                app.show_page(&mut canvas);
                 let _ = WaitMessage();
             }
         }
@@ -594,8 +615,6 @@ extern "system" fn window_proc(
             WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => push(Event::Deactivated),
             WM_ACTIVATE | WM_DISPLAYCHANGE => {
                 push(Event::Activated);
-                // The window that had the focus may still be fading out.
-                SetTimer(Some(window), TIMER_UNCOVERED, 300, None);
                 DefWindowProcW(window, message, wparam, lparam)
             }
             WM_MOUSEMOVE => {
@@ -660,10 +679,6 @@ extern "system" fn window_proc(
             WM_IME_ENDCOMPOSITION => push(Event::Composition(String::new())),
             WM_SETTINGCHANGE => push(Event::ThemeChanged),
             WM_TIMER if wparam.0 == TIMER_TIP => push(Event::TipDue),
-            WM_TIMER if wparam.0 == TIMER_UNCOVERED => {
-                let _ = KillTimer(Some(window), TIMER_UNCOVERED);
-                push(Event::Uncovered)
-            }
             WM_TIMER => push(Event::CaretBlink),
             WM_CLOSE => push(Event::Close),
             WM_DESTROY => {

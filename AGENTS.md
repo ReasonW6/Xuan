@@ -59,15 +59,16 @@ cargo fmt
 ### 面板
 
 - 窗口过程只把消息放进 `EVENTS` 队列，随后由 `App::handle` 依次处理，避免 Windows 回调时重入。
-- 界面是即时模式：`App::draw` 每帧重新画出全部内容，控件在绘制时用 `on_click(区域, Action)` 登记自己可以点击的位置，后画的在上层。没有控件树，状态都在 `App` 中。`App` 的方法按页面分在 `list.rs`、`preview.rs`、`edit.rs`、`options.rs` 和 `overlay.rs`。
+- 界面是即时模式：`App::draw` 每帧重新说出全部内容，控件在绘制时用 `on_click(区域, Action)` 登记自己可以点击的位置，后画的在上层。没有控件树，状态都在 `App` 中。`Canvas` 只把这些记成 `Step`（`record.rs`），和上一帧比较后只重画变化的区域，没有变化就不提交。因此新增的绘制方法要通过 `add` 登记，并给出它可能改变的区域；结果由 `a_frame_that_is_only_drawn_where_it_changes_looks_like_a_new_one` 检查。`App` 的方法按页面分在 `list.rs`、`preview.rs`、`edit.rs`、`options.rs` 和 `overlay.rs`。
 - 动画值按名称保存在 `Motion` 中，绘制时取当前值；没有动画也没有变化时不绘制。
-- 液态玻璃（`Material::Glass`）的着色器在 `glass.hlsl`，由 `build.rs` 编译，`glass.rs` 负责调用；控件的玻璃样式和触感在 `liquid.rs`，面板下面的桌面和阴影在 `desktop.rs`，让它实时变化的线程在 `live.rs`。玻璃折射它之前画的内容，所以绘制顺序会影响结果；下面只有面板的玻璃用 `still_glass`，不变时不重画。见 [ADR 0004](docs/adr/0004-liquid-glass-on-a-desktop-picture.md)。
+- 液态玻璃（`Material::Glass`）的样子由 `glass.hlsl` 决定。面板本身由系统的合成器模糊和着色（`blur.rs`），只有弯曲的边缘由 `live.rs` 的线程画在单独的一层上；面板上的控件、菜单、提示消息和它荡开的波纹由 `optics.rs` 在处理器上画，`glass.rs` 负责读写画布。着色器只在测试中运行（`shades.rs`），用来核对。控件的玻璃样式和触感在 `liquid.rs`，截取屏幕和阴影在 `desktop.rs`。玻璃折射它之前画的内容，所以绘制顺序会影响结果；下面只有面板的玻璃用 `still_glass`，不变时不重画。见 [ADR 0004](docs/adr/0004-liquid-glass-on-a-desktop-picture.md) 和 [ADR 0007](docs/adr/0007-only-draw-what-changes.md)。
 - 界面坐标是与缩放无关的像素。`scale` 只用于换算窗口大小、对齐到实际像素，以及按显示大小准备图片。
 - 界面线程处理一次输入不超过 16 毫秒，用 `src/ui/bench.rs` 中的基准测试检查。读取磁盘、网络路径、系统图标和很大的内容等慢操作交给 `loader.rs` 的线程，结果以 `Loaded` 返回。这些线程用 `Archive` 自己打开历史，搬动数据文件夹时要先等它们读完。返回时条目可能已被修改、删除或合并，使用前要检查；图片、文件图标和“已失效”的请求和结果带同一个编号（`App::ticket`），编号不再有人等待的结果直接丢弃。大图和长文本逐个读取，文件图标、访问网络驱动器和保存图片各用单独的线程，都不会让其他请求等待。
 - 预览中的长文本由 `flow.rs` 分块排版，只排到需要的地方，只画看得见的块。各种文字样式的行高固定，所以分块和整份排版逐像素相同；新增样式也要保持这一点。
 - 搜索分两步：预览文字在 `App::choose_shown` 中当场匹配；比预览长的文本由 `search.rs` 的线程查找，每帧最多等它 8 毫秒，没查完时先沿用上一次搜索的结果（`Hit::is_guess`）。
 - 为绘制准备的排版和图片放在 `Recent` 中，太多时只丢掉当前这一帧没有用到的。
-- `live.rs` 的 `Painter` 在处理器上画面板自己的玻璃，要和 `glass.hlsl` 的 `lens` 一致；改动着色器或面板玻璃的参数后运行 `a_panel_painted_without_shaders_looks_the_same`。发布构建为体积优化，不会自动向量化，所以这里手写 SSE2。
+- `live.rs` 的 `Painter` 和 `optics.rs` 的 `Glass` 都在处理器上画玻璃，要和 `glass.hlsl` 的 `lens` 和 `lean` 一致；改动着色器或玻璃的参数后运行 `without_shaders`（三个测试）。发布构建为体积优化，不会自动向量化，所以这里手写 SSE2。
+- 面板下面的画面从自己的面板读回（`Painter::look_through`）：屏幕上看到的减去画上去的。因此提交新内容后要用 `Watch::forget_page` 和 `show_page` 告诉它。
 - 条目看起来像什么（代码、表格、颜色、链接、图片等）由 `look.rs` 判断，比 `Kind` 更细。表格的识别和绘制在 `table.rs`，从 HTML 取出单元格在 `html.rs`。
 - 只有 `sites.rs` 联网，只为获取网站图标，约束见 [ADR 0006](docs/adr/0006-site-icons-from-the-sites.md)。测试中不联网。只有面板用得到的系统库在 `build.rs` 中设为延迟加载。
 

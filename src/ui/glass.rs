@@ -1,20 +1,19 @@
 //! Liquid glass: rounded pieces that bend, blur and light what was drawn below them.
 //!
-//! Direct2D cannot do that, so shaders draw them (`glass.hlsl`) into the same surface. The shaders
-//! and the values here come from Liquid Glass UI (https://github.com/bilalgursen/liquid-glass),
-//! MIT License, Copyright (c) 2026 Bilal Abdullah Gürşen, see LICENSES.md.
+//! Direct2D cannot do that, so the processor paints them (`optics.rs`) into the same surface. What
+//! they look like is written down as shaders (`glass.hlsl`). These and the values here come from
+//! Liquid Glass UI (https://github.com/bilalgursen/liquid-glass), MIT License, Copyright (c) 2026 Bilal Abdullah Gürşen, see LICENSES.md.
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource1, IDXGISurface};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::core::Interface;
 
 use super::canvas::{Color, Rect, rect};
+use super::optics::{Below, Glass};
 use crate::image::Pixels;
 use crate::win::Result;
 
@@ -26,15 +25,14 @@ const LEVELS: u32 = 5;
 /// Areas begin and end at whole pixels of the smallest level.
 const COARSE: i32 = 1 << (LEVELS - 1);
 
-/// How far the panel may be from what glass on it shows of it, of 255, and the time between two
-/// corrections while it changes. Most of that glass is colored, so much less can be seen of it.
-const LAG: u8 = 3;
-const BETWEEN_STILLS: Duration = Duration::from_millis(150);
-/// Distance of the pixels that are compared for that.
-const SAMPLES: usize = 16;
-
 /// How far around it glass mirrors, as a share of its height, and its limits in pixels.
 const REACH: (f32, f32, f32) = (0.55, 24.0, 96.0);
+
+/// Less than this makes no pixel any brighter.
+const LEAST_LIGHT: f32 = 0.002;
+
+/// How bright red, green and blue are, as in `glass.hlsl`.
+pub const GRAY: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 /// Light that comes up where something was pressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -181,7 +179,7 @@ impl Lens {
     }
 
     /// The body and what has come off it.
-    fn extent(&self) -> Rect {
+    pub fn extent(&self) -> Rect {
         let Some(droplet) = self.droplet else {
             return self.area;
         };
@@ -208,11 +206,17 @@ impl Lens {
     }
 
     /// What its rim shows lies further inside, and beyond the opposite edge if it is low.
-    fn beyond(&self) -> f32 {
+    pub fn beyond(&self) -> f32 {
         let (across, down) = self.radial;
         (across - self.area.width)
             .max(down - self.area.height)
             .max(0.0)
+    }
+
+    /// Everything that decides what it looks like at `place`.
+    pub fn numbers(&self, place: &Mapping) -> [f32; NUMBERS] {
+        // It consists of nothing else.
+        unsafe { std::mem::transmute(Constants::new(self, place)) }
     }
 
     /// Everything that can be seen in it.
@@ -234,7 +238,7 @@ pub struct Mapping {
 }
 
 impl Mapping {
-    fn pixels(&self, area: Rect) -> RECT {
+    pub fn pixels(&self, area: Rect) -> RECT {
         RECT {
             left: (area.x * self.factor + self.x).floor() as i32,
             top: (area.y * self.factor + self.y).floor() as i32,
@@ -243,6 +247,8 @@ impl Mapping {
         }
     }
 }
+
+const NUMBERS: usize = size_of::<Constants>() / size_of::<f32>();
 
 /// `Lens` in `glass.hlsl`.
 #[repr(C)]
@@ -302,8 +308,8 @@ pub struct Constants {
     pub below_scale: [f32; 2],
     pub frost_scale: [f32; 2],
     pub bounds: [f32; 4],
-    pub frost_offset: [f32; 2],
-    pub unused2: [f32; 2],
+    pub is_on_panel: f32,
+    pub unused2: [f32; 3],
 }
 
 impl Constants {
@@ -314,7 +320,6 @@ impl Constants {
         let (width, height) = (lens.area.width / 2.0, lens.area.height / 2.0);
         let least = width.min(height);
         let strength = lens.strength;
-        let rgb = |color: Color| [color.r, color.g, color.b];
         let line = |line: Option<Line>| {
             line.map_or(([0.0; 4], 0.0), |line| {
                 let Color { r, g, b, a } = line.color;
@@ -322,6 +327,10 @@ impl Constants {
             })
         };
         let light = |light: Light| {
+            // Where it is still going to can make no difference then.
+            if light.amount < LEAST_LIGHT {
+                return [0.0, 0.0, 1.0, 0.0];
+            }
             [
                 light.x / unit,
                 light.y / unit,
@@ -412,25 +421,6 @@ impl Constants {
     }
 }
 
-/// `Lean` in `glass.hlsl`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct LeanConstants {
-    point: [f32; 2],
-    reach: f32,
-    scale: f32,
-    span: f32,
-    pull: f32,
-    haze: f32,
-    crest_front: f32,
-    crest_width: f32,
-    crest_strength: f32,
-    unit: f32,
-    corner: f32,
-    texture: [f32; 2],
-    unused2: [f32; 2],
-}
-
 /// How the whole panel leans in to a point, in pixels of the canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lean {
@@ -445,299 +435,64 @@ pub struct Lean {
     pub crest: (f32, f32, f32),
     /// How round the panel is.
     pub corner: f32,
+    /// The color of the panel.
+    pub surface: Color,
+}
+
+impl Lean {
+    pub fn numbers(&self) -> [f32; 12] {
+        let Color { r, g, b, .. } = self.surface;
+        let (front, width, strength) = self.crest;
+        [
+            self.point.0,
+            self.point.1,
+            self.span,
+            self.pull,
+            self.haze,
+            front,
+            width,
+            strength,
+            self.corner,
+            r,
+            g,
+            b,
+        ]
+    }
 }
 
 struct Surface {
     texture: ID3D11Texture2D,
     target: ID3D11RenderTargetView,
-    view: ID3D11ShaderResourceView,
     size: (u32, u32),
-}
-
-struct Levels {
-    texture: ID3D11Texture2D,
-    all: ID3D11ShaderResourceView,
-    /// To draw into a level and to read only from it.
-    each: Vec<(ID3D11RenderTargetView, ID3D11ShaderResourceView)>,
-    size: (u32, u32),
-}
-
-/// What is on the screen below the panel, with some of what is around it.
-pub struct Desktop {
-    pub pixels: Pixels,
-    /// How far the panel is inside of it, in pixels.
-    pub margin: u32,
 }
 
 pub struct Pipeline {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    cover: ID3D11VertexShader,
-    merge: ID3D11PixelShader,
-    halve: ID3D11PixelShader,
-    frost: ID3D11PixelShader,
-    lens: ID3D11PixelShader,
-    lean: ID3D11PixelShader,
-    constants: ID3D11Buffer,
-    lean_constants: ID3D11Buffer,
-    sampler: ID3D11SamplerState,
-    over: ID3D11BlendState,
-    clipped: ID3D11RasterizerState,
-    below: Option<Levels>,
-    desktop: Option<Levels>,
-    frosted: Option<Surface>,
-    /// The panel itself without anything on it, and how often it was made.
-    panel: Option<Levels>,
-    panels: u32,
-    /// Some pixels of the panel as it was when `panels` was counted last, and when that was.
-    samples: Vec<u8>,
-    sampled: Instant,
-    /// The panel has changed since then.
-    lags: bool,
+    /// From which the processor can read what was drawn.
+    copy: Option<(ID3D11Texture2D, (u32, u32))>,
     stills: HashMap<u64, Still>,
+    /// How many paint a piece of glass.
+    pub threads: usize,
 }
 
 /// Glass that lies on nothing but the panel. It is kept as long as it looks the same, because most
 /// of it does not change from one frame to the next.
 struct Still {
     surface: Surface,
-    state: (Constants, u32),
-    /// Another frame has been drawn since it was used.
-    is_old: bool,
-}
-
-macro_rules! shader {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso"))
-    };
+    state: Constants,
 }
 
 impl Pipeline {
     pub fn new(device: &IDXGIDevice) -> Result<Self> {
         let device: ID3D11Device = device.cast()?;
-        unsafe {
-            let context = device.GetImmediateContext()?;
-            let pixel = |code: &[u8]| {
-                let mut shader = None;
-                device.CreatePixelShader(code, None, Some(&mut shader))?;
-                Ok::<_, crate::win::Error>(shader.ok_or("无法创建着色器")?)
-            };
-            let mut cover = None;
-            device.CreateVertexShader(shader!("cover"), None, Some(&mut cover))?;
-            let buffer = |size: usize| {
-                let description = D3D11_BUFFER_DESC {
-                    ByteWidth: size as u32,
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                    ..Default::default()
-                };
-                let mut buffer = None;
-                device.CreateBuffer(&description, None, Some(&mut buffer))?;
-                Ok::<_, crate::win::Error>(buffer.ok_or("无法创建着色器")?)
-            };
-            let description = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                MaxLOD: D3D11_FLOAT32_MAX,
-                ..Default::default()
-            };
-            let mut sampler = None;
-            device.CreateSamplerState(&description, Some(&mut sampler))?;
-            let mut description = D3D11_BLEND_DESC::default();
-            description.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: true.into(),
-                SrcBlend: D3D11_BLEND_ONE,
-                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ONE,
-                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            };
-            let mut over = None;
-            device.CreateBlendState(&description, Some(&mut over))?;
-            let description = D3D11_RASTERIZER_DESC {
-                FillMode: D3D11_FILL_SOLID,
-                CullMode: D3D11_CULL_NONE,
-                DepthClipEnable: true.into(),
-                ScissorEnable: true.into(),
-                ..Default::default()
-            };
-            let mut clipped = None;
-            device.CreateRasterizerState(&description, Some(&mut clipped))?;
-            Ok(Self {
-                cover: cover.ok_or("无法创建着色器")?,
-                merge: pixel(shader!("merge"))?,
-                halve: pixel(shader!("halve"))?,
-                frost: pixel(shader!("frost"))?,
-                lens: pixel(shader!("lens"))?,
-                lean: pixel(shader!("lean"))?,
-                constants: buffer(size_of::<Constants>())?,
-                lean_constants: buffer(size_of::<LeanConstants>())?,
-                sampler: sampler.ok_or("无法创建着色器")?,
-                over: over.ok_or("无法创建着色器")?,
-                clipped: clipped.ok_or("无法创建着色器")?,
-                below: None,
-                desktop: None,
-                frosted: None,
-                panel: None,
-                panels: 0,
-                samples: Vec::new(),
-                sampled: Instant::now(),
-                lags: false,
-                stills: HashMap::new(),
-                context,
-                device,
-            })
-        }
-    }
-
-    /// Makes the picture of the panel itself: `lens` over the desktop. Returns it for Direct2D.
-    pub fn make_panel(
-        &mut self,
-        desktop: &Desktop,
-        lens: &Lens,
-        place: &Mapping,
-        (width, height): (u32, u32),
-    ) -> Result<IDXGISurface> {
-        let pixels = &desktop.pixels;
-        let size = (pixels.width, pixels.height);
-        if !self
-            .desktop
-            .as_ref()
-            .is_some_and(|levels| fits(levels.size, size))
-        {
-            self.desktop = Some(Levels::new(&self.device, size)?);
-        }
-        if !self
-            .panel
-            .as_ref()
-            .is_some_and(|panel| fits(panel.size, (width, height)))
-        {
-            self.panel = Some(Levels::new(&self.device, (width, height))?);
-        }
-        let (Some(levels), Some(panel)) = (self.desktop.take(), self.panel.take()) else {
-            unreachable!("made above");
-        };
-        let source = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: size.0,
-            bottom: size.1,
-            back: 1,
-        };
-        unsafe {
-            self.context.UpdateSubresource(
-                &levels.texture,
-                0,
-                Some(&source),
-                pixels.data.as_ptr().cast(),
-                size.0 * 4,
-                0,
-            );
-        }
-        self.shrink(&levels, whole(size), size);
-        let margin = desktop.margin as f32;
-        let mut constants = Constants::new(lens, place);
-        constants.below_offset = [margin; 2];
-        constants.bounds = [
-            -margin,
-            -margin,
-            size.0 as f32 - margin,
-            size.1 as f32 - margin,
-        ];
-        let area = whole((width, height));
-        let result = self.draw_lens(lens, &levels, &panel, area, constants);
-        self.shrink(&panel, area, (width, height));
-        self.panels += 1;
-        (self.samples, self.lags) = (Vec::new(), false);
-        let surface = panel.surface();
-        (self.desktop, self.panel) = (Some(levels), Some(panel));
-        self.release();
-        result?;
-        surface
-    }
-
-    /// Replaces the picture of the panel by another one of the same size. Glass that lies on it is
-    /// not drawn anew for changes that can hardly be seen in it, or more often than would be
-    /// noticed. [`catch_up`](Self::catch_up) does that for the last one.
-    pub fn update_panel(&mut self, pixels: &Pixels) {
-        let size = (pixels.width, pixels.height);
-        let Some(panel) = self.panel.as_ref().filter(|panel| fits(panel.size, size)) else {
-            return;
-        };
-        let area = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: size.0,
-            bottom: size.1,
-            back: 1,
-        };
-        unsafe {
-            let data = pixels.data.as_ptr().cast();
-            self.context
-                .UpdateSubresource(&panel.texture, 0, Some(&area), data, size.0 * 4, 0);
-        }
-        let row = size.0 as usize * 4;
-        let lines = pixels.data.chunks_exact(row).skip(SAMPLES / 2);
-        let samples = lines.step_by(SAMPLES).flat_map(|line| {
-            let pixels = line.chunks_exact(4).skip(SAMPLES / 2);
-            pixels.step_by(SAMPLES).flat_map(|pixel| &pixel[..3])
-        });
-        let samples: Vec<u8> = samples.copied().collect();
-        let differs = |(one, other): (&u8, &u8)| one.abs_diff(*other) > LAG;
-        let is_far =
-            samples.len() != self.samples.len() || samples.iter().zip(&self.samples).any(differs);
-        self.lags |= samples != self.samples;
-        if is_far && self.sampled.elapsed() >= BETWEEN_STILLS {
-            self.samples = samples;
-            self.renew_stills(size);
-        }
-    }
-
-    /// Lets all glass that lies on the panel show it as it is now.
-    pub fn catch_up(&mut self, size: (u32, u32)) {
-        if self.lags {
-            self.samples.clear();
-            self.renew_stills(size);
-        }
-    }
-
-    fn renew_stills(&mut self, size: (u32, u32)) {
-        if let Some(panel) = self.panel.take() {
-            self.shrink(&panel, whole(size), size);
-            self.panel = Some(panel);
-            self.release();
-        }
-        self.panels += 1;
-        (self.sampled, self.lags) = (Instant::now(), false);
-    }
-
-    fn draw_lens(
-        &mut self,
-        lens: &Lens,
-        levels: &Levels,
-        panel: &Levels,
-        area: RECT,
-        mut constants: Constants,
-    ) -> Result<()> {
-        let Color { r, g, b, .. } = lens.color;
-        unsafe {
-            self.context
-                .ClearRenderTargetView(&panel.each[0].0, &[r, g, b, 1.0]);
-        }
-        self.draw_frost(lens, levels, panel.size, area, &mut constants)?;
-        constants.below_scale = inverse(levels.size);
-        let views = [Some(levels.all.clone()), self.frost_view()];
-        let target = &panel.each[0].0;
-        self.pass(
-            &self.lens, target, panel.size, area, &views, &constants, true,
-        );
-        Ok(())
+        Ok(Self {
+            context: unsafe { device.GetImmediateContext()? },
+            device,
+            copy: None,
+            stills: HashMap::new(),
+            threads: 1,
+        })
     }
 
     /// Draws `lens` over the panel alone into a picture of its own, unless that was done before.
@@ -748,93 +503,84 @@ impl Pipeline {
         name: u64,
         lens: &Lens,
         place: &Mapping,
-        size: (u32, u32),
         begin: impl FnOnce(),
     ) -> Result<(Option<IDXGISurface>, (i32, i32))> {
         let area = place.pixels(lens.drawn());
-        let (left, top) = (area.left, area.top);
-        let needed = ((area.right - left) as u32, (area.bottom - top) as u32);
-        let mut constants = Constants::new(lens, place);
-        constants.opacity = 1.0;
-        constants.bounds = [0.0, 0.0, size.0 as f32, size.1 as f32];
-        let state = (constants, self.panels);
-        let at = (left, top);
-        if let Some(still) = self.stills.get_mut(&name)
-            && still.state == state
-        {
-            still.is_old = false;
+        let at = (area.left, area.top);
+        let needed = (
+            (area.right - area.left) as u32,
+            (area.bottom - area.top) as u32,
+        );
+        // Everything is seen from the corner of the picture.
+        let place = Mapping {
+            x: place.x - at.0 as f32,
+            y: place.y - at.1 as f32,
+            clip: whole(needed),
+            opacity: 1.0,
+            ..*place
+        };
+        // Below it is the same color everywhere, which looks the same blurred, and in a mirror.
+        let state = Constants {
+            is_on_panel: 1.0,
+            frost_blur: 0.0,
+            mirror: [0.0; 4],
+            ..Constants::new(lens, &place)
+        };
+        let before = self.stills.remove(&name);
+        if let Some(still) = before.as_ref().filter(|still| still.state == state) {
+            debug_assert!(fits(still.surface.size, needed));
+            self.stills.extend(before.map(|still| (name, still)));
             return Ok((None, at));
         }
-        let Some(panel) = self.panel.take() else {
-            return Ok((None, at));
-        };
         begin();
-        let before = self.stills.remove(&name);
         let before = before.filter(|still| fits(still.surface.size, needed));
         let is_new = before.is_none();
         let surface = match before {
             Some(still) => still.surface,
             None => Surface::new(&self.device, needed)?,
         };
-        let body = overlap(place.pixels(lens.extent().inset(-2.0)), whole(size));
-        let result = if lens.is_clear {
-            self.draw_frost(lens, &panel, size, body, &mut constants)
-        } else {
-            Ok(())
-        };
-        // From here on, everything is seen from the corner of the picture.
-        let [x, y] = [left as f32, top as f32];
-        constants.center = [constants.center[0] - x, constants.center[1] - y];
-        constants.bounds = [-x, -y, size.0 as f32 - x, size.1 as f32 - y];
-        constants.below_offset = [x, y];
-        constants.frost_offset = [x, y];
-        constants.below_scale = inverse(panel.size);
-        let views = [Some(panel.all.clone()), self.frost_view()];
-        unsafe {
-            self.context
-                .ClearRenderTargetView(&surface.target, &[0.0; 4]);
-        }
         let target = &surface.target;
-        self.pass(
-            &self.lens,
-            target,
-            surface.size,
-            whole(needed),
-            &views,
-            &constants,
-            true,
-        );
-        self.release();
-        self.panel = Some(panel);
+        unsafe { self.context.ClearRenderTargetView(target, &[0.0; 4]) };
+        let mut pixels = Pixels {
+            width: needed.0,
+            height: needed.1,
+            data: vec![0; needed.0 as usize * needed.1 as usize * 4],
+        };
+        Glass::new(state, None).paint(&mut pixels, (0, 0), place.clip, self.threads);
+        self.write(&surface.texture, &pixels, (0, 0), place.clip);
         let picture = is_new.then(|| surface.texture.cast()).transpose()?;
-        let is_old = false;
-        self.stills.insert(
-            name,
-            Still {
-                surface,
-                state,
-                is_old,
-            },
-        );
-        result?;
+        self.stills.insert(name, Still { surface, state });
         Ok((picture, at))
-    }
-
-    pub fn has_still(&self, name: u64) -> bool {
-        self.stills.contains_key(&name)
     }
 
     pub fn forget_stills(&mut self) {
         self.stills.clear();
     }
 
-    /// Forgets pictures that were not used for a frame.
-    pub fn retain_stills(&mut self) {
-        self.stills
-            .retain(|_, still| !std::mem::replace(&mut still.is_old, true));
+    /// Forgets all pictures but these.
+    pub fn retain_stills(&mut self, names: &HashSet<u64>) {
+        self.stills.retain(|name, _| names.contains(name));
     }
 
-    /// Draws `lens` on `target`, which has this size and can be read as `content`.
+    /// What it can change on a surface of this size, and what has to be drawn before because it can
+    /// be seen in it.
+    pub fn reach(lens: &Lens, place: &Mapping, size: (u32, u32)) -> (RECT, Option<RECT>) {
+        let all = whole(size);
+        let drawn = overlap(overlap(place.pixels(lens.drawn()), place.clip), all);
+        let is_clear = lens.is_clear && !is_empty(drawn);
+        // One pixel of the smallest level more, because pixels are read together with others.
+        let coarse = |value: i32, more: i32| (value.div_euclid(COARSE) + more) * COARSE;
+        let seen = place.pixels(lens.seen());
+        let seen = RECT {
+            left: coarse(seen.left, -1),
+            top: coarse(seen.top, -1),
+            right: coarse(seen.right, 2),
+            bottom: coarse(seen.bottom, 2),
+        };
+        (drawn, is_clear.then_some(overlap(seen, all)))
+    }
+
+    /// Draws `lens` on `content`, which has this size.
     pub fn draw(
         &mut self,
         content: &ID3D11Texture2D,
@@ -842,276 +588,81 @@ impl Pipeline {
         lens: &Lens,
         place: &Mapping,
     ) -> Result<()> {
-        let all = whole(size);
-        let area = overlap(overlap(place.pixels(lens.drawn()), place.clip), all);
+        let (area, seen) = Self::reach(lens, place, size);
         if is_empty(area) || place.opacity <= 0.0 {
             return Ok(());
         }
-        let target = target_view(&self.device, content, None)?;
-        let mut constants = Constants::new(lens, place);
-        constants.bounds = [0.0, 0.0, size.0 as f32, size.1 as f32];
-        if !lens.is_clear {
-            self.pass(&self.lens, &target, size, area, &[], &constants, true);
-            self.release();
-            return Ok(());
-        }
-        self.look_below(content, size, place.pixels(lens.seen()))?;
-        let Some(levels) = self.below.take() else {
-            return Ok(());
+        let constants = Constants::new(lens, place);
+        let around = seen.map_or(area, |seen| RECT {
+            left: area.left.min(seen.left),
+            top: area.top.min(seen.top),
+            right: area.right.max(seen.right),
+            bottom: area.bottom.max(seen.bottom),
+        });
+        let around = RECT {
+            left: around.left.div_euclid(COARSE) * COARSE,
+            top: around.top.div_euclid(COARSE) * COARSE,
+            ..around
         };
-        let body = lens.extent().inset(-2.0 - lens.beyond());
-        let body = overlap(place.pixels(body), all);
-        let frost = self.draw_frost(lens, &levels, size, body, &mut constants);
-        constants.below_scale = inverse(levels.size);
-        let views = [Some(levels.all.clone()), self.frost_view()];
-        self.pass(&self.lens, &target, size, area, &views, &constants, true);
-        self.below = Some(levels);
-        self.release();
-        frost
-    }
-
-    /// Bends the whole panel with everything on it.
-    pub fn lean(
-        &mut self,
-        content: &ID3D11Texture2D,
-        size: (u32, u32),
-        lean: &Lean,
-        scale: f32,
-    ) -> Result<()> {
-        let target = target_view(&self.device, content, None)?;
-        self.look_below(content, size, whole(size))?;
-        let Some(levels) = &self.below else {
-            return Ok(());
-        };
-        let (front, width, strength) = lean.crest;
-        let constants = LeanConstants {
-            point: [lean.point.0 * scale, lean.point.1 * scale],
-            reach: lean.span * 1.15 * scale,
-            scale: (lean.span / 600.0).clamp(0.25, 1.0),
-            span: lean.span * scale,
-            pull: lean.pull,
-            haze: lean.haze * scale,
-            crest_front: front * scale,
-            crest_width: width * scale,
-            crest_strength: strength,
-            unit: scale,
-            corner: lean.corner * scale,
-            texture: inverse(levels.size),
-            ..Default::default()
-        };
-        unsafe {
-            let data = (&raw const constants).cast();
-            self.context
-                .UpdateSubresource(&self.lean_constants, 0, None, data, 0, 0);
-            self.context
-                .PSSetConstantBuffers(1, Some(&[Some(self.lean_constants.clone())]));
-        }
-        let bounds = Constants {
-            bounds: [0.0, 0.0, size.0 as f32, size.1 as f32],
-            ..Default::default()
-        };
-        let views = [Some(levels.all.clone())];
-        self.pass(
-            &self.lean,
-            &target,
-            size,
-            whole(size),
-            &views,
-            &bounds,
-            true,
-        );
-        self.release();
+        let mut pixels = self.read(content, size, around)?;
+        let corner = (around.left, around.top);
+        let below = seen.map(|_| Below::new(&pixels, corner, constants.surface));
+        Glass::new(constants, below.as_ref()).paint(&mut pixels, corner, area, self.threads);
+        self.write(content, &pixels, corner, area);
         Ok(())
     }
 
-    /// Puts together what was drawn so far and the panel, at least in `area`, in all levels.
-    fn look_below(
+    /// The pixels in a part of a texture of this size.
+    pub fn read(
         &mut self,
-        content: &ID3D11Texture2D,
+        texture: &ID3D11Texture2D,
         size: (u32, u32),
         area: RECT,
-    ) -> Result<()> {
-        if !self
-            .below
-            .as_ref()
-            .is_some_and(|levels| fits(levels.size, size))
-        {
-            self.below = Some(Levels::new(&self.device, size)?);
-        }
-        let Some(levels) = self.below.take() else {
-            return Ok(());
-        };
-        // One pixel of the smallest level more, because pixels are read together with others.
-        let coarse = |value: i32, more: i32| (value.div_euclid(COARSE) + more) * COARSE;
-        let area = overlap(
-            RECT {
-                left: coarse(area.left, -1),
-                top: coarse(area.top, -1),
-                right: coarse(area.right, 2),
-                bottom: coarse(area.bottom, 2),
-            },
-            whole(levels.size),
-        );
-        let constants = Constants {
-            bounds: [0.0, 0.0, size.0 as f32, size.1 as f32],
-            ..Default::default()
-        };
-        let views = [
-            Some(texture_view(&self.device, content, None)?),
-            self.panel.as_ref().map(|panel| panel.each[0].1.clone()),
-        ];
-        let target = &levels.each[0].0;
-        self.pass(
-            &self.merge,
-            target,
-            levels.size,
-            area,
-            &views,
-            &constants,
-            false,
-        );
-        self.shrink(&levels, area, size);
-        self.below = Some(levels);
-        Ok(())
-    }
-
-    /// Fills the smaller levels within `area`. The picture has this `length` and is in the corner
-    /// of a texture that may be larger.
-    fn shrink(&self, levels: &Levels, area: RECT, length: (u32, u32)) {
-        for level in 1..levels.each.len() {
-            let size = (levels.size.0 >> level, levels.size.1 >> level);
-            // One more pixel, because it is read together with the last one of the picture.
-            let part = RECT {
-                left: area.left >> level,
-                top: area.top >> level,
-                right: ((area.right + (1 << level) - 1) >> level) + 1,
-                bottom: ((area.bottom + (1 << level) - 1) >> level) + 1,
-            };
-            let part = overlap(part, whole(size));
-            let filled = |length: u32| length.div_ceil(1 << (level - 1)) as f32;
-            let constants = Constants {
-                below_scale: inverse((2 * size.0, 2 * size.1)),
-                bounds: [0.0, 0.0, filled(length.0), filled(length.1)],
-                ..Default::default()
-            };
-            let views = [Some(levels.each[level - 1].1.clone())];
-            let target = &levels.each[level].0;
-            self.pass(&self.halve, target, size, part, &views, &constants, false);
-        }
-    }
-
-    /// Blurs what is below in `area` if the glass is frosted, at a lower resolution.
-    fn draw_frost(
-        &mut self,
-        lens: &Lens,
-        levels: &Levels,
-        size: (u32, u32),
-        area: RECT,
-        constants: &mut Constants,
-    ) -> Result<()> {
-        if lens.frost_blur <= 0.0 || is_empty(area) {
-            constants.frost_blur = 0.0;
-            return Ok(());
-        }
-        if !self
-            .frosted
-            .as_ref()
-            .is_some_and(|surface| fits(surface.size, size))
-        {
-            self.frosted = Some(Surface::new(&self.device, size)?);
-        }
-        let Some(frosted) = &self.frosted else {
-            return Ok(());
-        };
-        // Nothing smaller than the blur is left to see.
-        let factor = if constants.frost_blur * constants.unit > 6.0 {
-            4
-        } else {
-            2
-        };
-        let part = RECT {
-            left: area.left.div_euclid(factor) - 1,
-            top: area.top.div_euclid(factor) - 1,
-            right: area.right.div_euclid(factor) + 2,
-            bottom: area.bottom.div_euclid(factor) + 2,
-        };
-        let part = overlap(part, whole(frosted.size));
-        constants.below_scale = inverse(levels.size);
-        constants.frost_scale = [factor as f32; 2];
-        let views = [Some(levels.all.clone())];
-        self.pass(
-            &self.frost,
-            &frosted.target,
-            frosted.size,
-            part,
-            &views,
-            constants,
-            false,
-        );
-        let [x, y] = inverse(frosted.size);
-        constants.frost_scale = [x / factor as f32, y / factor as f32];
-        Ok(())
-    }
-
-    fn frost_view(&self) -> Option<ID3D11ShaderResourceView> {
-        self.frosted.as_ref().map(|surface| surface.view.clone())
-    }
-
-    /// Runs `shader` for every pixel of `area`. Direct2D uses the same context, so nothing that was
-    /// set before can be relied on.
-    #[expect(clippy::too_many_arguments)]
-    fn pass(
-        &self,
-        shader: &ID3D11PixelShader,
-        target: &ID3D11RenderTargetView,
-        size: (u32, u32),
-        area: RECT,
-        views: &[Option<ID3D11ShaderResourceView>],
-        constants: &Constants,
-        blends: bool,
-    ) {
-        if is_empty(area) {
-            return;
-        }
-        let context = &self.context;
-        let viewport = D3D11_VIEWPORT {
-            Width: size.0 as f32,
-            Height: size.1 as f32,
-            MaxDepth: 1.0,
-            ..Default::default()
-        };
-        unsafe {
-            context.PSSetShaderResources(0, Some(&[None, None]));
-            let data = (&raw const *constants).cast();
-            context.UpdateSubresource(&self.constants, 0, None, data, 0, 0);
-            context.IASetInputLayout(None);
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.VSSetShader(&self.cover, None);
-            context.GSSetShader(None, None);
-            context.HSSetShader(None, None);
-            context.DSSetShader(None, None);
-            context.PSSetShader(shader, None);
-            context.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            context.RSSetState(&self.clipped);
-            context.RSSetViewports(Some(&[viewport]));
-            context.RSSetScissorRects(Some(&[area]));
-            context.OMSetDepthStencilState(None, 0);
-            let blend = blends.then_some(&self.over);
-            context.OMSetBlendState(blend, None, u32::MAX);
-            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            if !views.is_empty() {
-                context.PSSetShaderResources(0, Some(views));
+    ) -> Result<Pixels> {
+        let copy = match self.copy.take().filter(|(_, length)| fits(*length, size)) {
+            Some(copy) => copy,
+            None => {
+                let size = roomy(size);
+                (create_copy(&self.device, size)?, size)
             }
-            context.Draw(3, 0);
+        };
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+        unsafe {
+            copy_area(&self.context, &copy.0, texture, &area);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&copy.0, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            for row in area.top..area.bottom {
+                let start = row as usize * mapped.RowPitch as usize + area.left as usize * 4;
+                let line = mapped.pData.cast::<u8>().add(start);
+                data.extend_from_slice(std::slice::from_raw_parts(line, width as usize * 4));
+            }
+            self.context.Unmap(&copy.0, 0);
         }
+        self.copy = Some(copy);
+        Ok(Pixels {
+            width: width as u32,
+            height: height as u32,
+            data,
+        })
     }
 
-    /// Lets go of everything that Direct2D may use next.
-    fn release(&self) {
+    /// Puts `area` of `pixels`, which begin at `corner`, into a texture.
+    pub fn write(
+        &self,
+        texture: &ID3D11Texture2D,
+        pixels: &Pixels,
+        corner: (i32, i32),
+        area: RECT,
+    ) {
+        let row = pixels.width as usize * 4;
+        let start = (area.top - corner.1) as usize * row + (area.left - corner.0) as usize * 4;
+        let data = pixels.data[start..].as_ptr().cast();
+        let part = part_of(&area);
         unsafe {
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
-            self.context.OMSetRenderTargets(None, None);
+            self.context
+                .UpdateSubresource(texture, 0, Some(&part), data, row as u32, 0);
         }
     }
 }
@@ -1121,41 +672,61 @@ impl Surface {
     fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
         let size = roomy(size);
         let texture = create_texture(device, size, 1)?;
+        let mut target = None;
+        unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut target))? };
         Ok(Self {
-            target: target_view(device, &texture, None)?,
-            view: texture_view(device, &texture, None)?,
+            target: target.ok_or("无法创建图面")?,
             texture,
             size,
         })
     }
 }
 
-impl Levels {
-    fn surface(&self) -> Result<IDXGISurface> {
-        // One with several levels is not a surface, but its first level is one.
-        let resource: IDXGIResource1 = self.texture.cast()?;
-        Ok(unsafe { resource.CreateSubresourceSurface(0)? }.cast()?)
-    }
+/// A texture that only passes on what was copied into it.
+pub fn create_copy(device: &ID3D11Device, (width, height): (u32, u32)) -> Result<ID3D11Texture2D> {
+    let description = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&description, None, Some(&mut texture))? };
+    Ok(texture.ok_or("无法创建图面")?)
+}
 
-    fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
-        let size = roomy(size);
-        let texture = create_texture(device, size, LEVELS)?;
-        let each = (0..LEVELS)
-            .map(|level| {
-                let target = target_view(device, &texture, Some(level))?;
-                Ok((target, texture_view(device, &texture, Some(level))?))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            all: texture_view(device, &texture, None)?,
-            each,
-            texture,
-            size,
-        })
+fn part_of(area: &RECT) -> D3D11_BOX {
+    D3D11_BOX {
+        left: area.left as u32,
+        top: area.top as u32,
+        front: 0,
+        right: area.right as u32,
+        bottom: area.bottom as u32,
+        back: 1,
     }
 }
 
-fn create_texture(
+/// Copies the same part of one texture to another.
+pub unsafe fn copy_area(
+    context: &ID3D11DeviceContext,
+    to: &ID3D11Texture2D,
+    from: &ID3D11Texture2D,
+    area: &RECT,
+) {
+    let part = part_of(area);
+    let (x, y) = (part.left, part.top);
+    unsafe { context.CopySubresourceRegion(to, 0, x, y, 0, from, 0, Some(&part)) };
+}
+
+pub fn create_texture(
     device: &ID3D11Device,
     (width, height): (u32, u32),
     levels: u32,
@@ -1179,59 +750,16 @@ fn create_texture(
     Ok(texture.ok_or("无法创建图面")?)
 }
 
-fn target_view(
-    device: &ID3D11Device,
-    texture: &ID3D11Texture2D,
-    level: Option<u32>,
-) -> Result<ID3D11RenderTargetView> {
-    let description = level.map(|level| D3D11_RENDER_TARGET_VIEW_DESC {
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
-            Texture2D: D3D11_TEX2D_RTV { MipSlice: level },
-        },
-    });
-    let mut view = None;
-    unsafe {
-        let description = description.as_ref().map(std::ptr::from_ref);
-        device.CreateRenderTargetView(texture, description, Some(&mut view))?;
-    }
-    Ok(view.ok_or("无法创建图面")?)
+pub fn rgb(color: Color) -> [f32; 3] {
+    [color.r, color.g, color.b]
 }
 
-fn texture_view(
-    device: &ID3D11Device,
-    texture: &ID3D11Texture2D,
-    level: Option<u32>,
-) -> Result<ID3D11ShaderResourceView> {
-    let description = level.map(|level| D3D11_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D11_TEX2D_SRV {
-                MostDetailedMip: level,
-                MipLevels: 1,
-            },
-        },
-    });
-    let mut view = None;
-    unsafe {
-        let description = description.as_ref().map(std::ptr::from_ref);
-        device.CreateShaderResourceView(texture, description, Some(&mut view))?;
-    }
-    Ok(view.ok_or("无法创建图面")?)
-}
-
-fn roomy((width, height): (u32, u32)) -> (u32, u32) {
+pub fn roomy((width, height): (u32, u32)) -> (u32, u32) {
     (width.next_multiple_of(256), height.next_multiple_of(256))
 }
 
-fn fits((width, height): (u32, u32), needed: (u32, u32)) -> bool {
+pub fn fits((width, height): (u32, u32), needed: (u32, u32)) -> bool {
     width >= needed.0 && height >= needed.1
-}
-
-fn inverse((width, height): (u32, u32)) -> [f32; 2] {
-    [1.0 / width as f32, 1.0 / height as f32]
 }
 
 pub fn whole((width, height): (u32, u32)) -> RECT {
@@ -1259,31 +787,12 @@ pub fn is_empty(area: RECT) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::super::canvas::{Canvas, rect};
+    use super::super::optics::Upright;
+    use super::super::shades::Shades;
     use super::*;
+    use crate::image::Pixels;
 
     const SIZE: (u32, u32) = (200, 160);
-    const MARGIN: u32 = 64;
-
-    /// Red on the left and blue on the right.
-    fn desktop() -> Desktop {
-        let (width, height) = (SIZE.0 + 2 * MARGIN, SIZE.1 + 2 * MARGIN);
-        let row = (0..width).flat_map(|x| {
-            if x < width / 2 {
-                [0, 0, 255, 255]
-            } else {
-                [255, 0, 0, 255]
-            }
-        });
-        let row: Vec<u8> = row.collect();
-        Desktop {
-            pixels: Pixels {
-                width,
-                height,
-                data: row.repeat(height as usize),
-            },
-            margin: MARGIN,
-        }
-    }
 
     fn place() -> Mapping {
         Mapping {
@@ -1305,36 +814,62 @@ pub mod tests {
         }
     }
 
-    fn pixel(pixels: &Pixels, x: u32, y: u32) -> [u8; 3] {
+    fn pixel(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
         let at = ((y * pixels.width + x) * 4) as usize;
-        [0, 1, 2].map(|channel| pixels.data[at + channel])
+        [0, 1, 2, 3].map(|channel| pixels.data[at + channel])
+    }
+
+    fn fill(pipeline: &Pipeline, content: &ID3D11Texture2D, pixels: &Pixels) {
+        let (data, row) = (pixels.data.as_ptr().cast(), pixels.width * 4);
+        let context = &pipeline.context;
+        unsafe { context.UpdateSubresource(content, 0, None, data, row, 0) };
+    }
+
+    /// What `lens` should look like above these pixels.
+    fn shade_over(
+        shades: &mut Shades,
+        pipeline: &mut Pipeline,
+        pixels: &Pixels,
+        lens: &Lens,
+        place: &Mapping,
+    ) -> Pixels {
+        let size = (pixels.width, pixels.height);
+        let content = create_texture(&pipeline.device, size, 1).unwrap();
+        fill(pipeline, &content, pixels);
+        shades.draw(&content, size, lens, place).unwrap();
+        pipeline.read(&content, size, whole(size)).unwrap()
+    }
+
+    /// What `lens` looks like above these pixels.
+    fn draw_over(pipeline: &mut Pipeline, pixels: &Pixels, lens: &Lens, place: &Mapping) -> Pixels {
+        let size = (pixels.width, pixels.height);
+        let content = create_texture(&pipeline.device, size, 1).unwrap();
+        fill(pipeline, &content, pixels);
+        pipeline.draw(&content, size, lens, place).unwrap();
+        read(&pipeline.device, &content).unwrap()
     }
 
     #[test]
-    fn the_desktop_shows_through_glass_until_its_tint_hides_it() {
+    fn glass_on_an_empty_panel_is_as_clear_as_its_tint_says() {
         let device = Canvas::create_device().unwrap();
         let mut pipeline = Pipeline::new(&device).unwrap();
-        for (tint, shows) in [(0.0, true), (1.0, false)] {
-            let lens = pane(tint);
-            pipeline
-                .make_panel(&desktop(), &lens, &place(), SIZE)
-                .unwrap();
-            let panel = pipeline.panel.as_ref().unwrap();
-            let pixels = read(&pipeline.device, &panel.texture).unwrap();
-            let [left, right] = [50, 150].map(|x| pixel(&pixels, x, 80));
-            if shows {
-                assert!(left[2] > 150 && left[0] < 60, "{left:?}");
-                assert!(right[0] > 150 && right[2] < 60, "{right:?}");
-            } else {
-                assert_eq!(left, right);
-                assert!(left[1] > 150 && left[0] < 60 && left[2] < 60, "{left:?}");
-            }
+        let empty = Pixels {
+            width: SIZE.0,
+            height: SIZE.1,
+            data: vec![0; (SIZE.0 * SIZE.1 * 4) as usize],
+        };
+        for (tint, alpha) in [(0.0, 0u8), (0.6, 153), (1.0, 255)] {
+            let shown = draw_over(&mut pipeline, &empty, &pane(tint), &place());
+            let [blue, green, red, found] = pixel(&shown, 100, 80);
+            // Light can make it a little less clear.
+            assert!(found >= alpha && found - alpha < 32, "{tint}: {found}");
+            assert!(blue <= found && green <= found && red <= found);
+            assert!(green >= alpha.saturating_sub(32), "{tint}: {green}");
         }
     }
 
     /// Text in black on white, white in the dark, and large areas in strong colors.
-    fn colorful(size: (u32, u32)) -> Desktop {
-        let (width, height) = (size.0 + 2 * MARGIN, size.1 + 2 * MARGIN);
+    fn colorful((width, height): (u32, u32)) -> Pixels {
         let color = |x: u32, y: u32| {
             let is_ink = (x / 3 + y / 5) & 1 == 0 && y % 20 < 13;
             match (x / 90 + y / 70) % 5 {
@@ -1348,24 +883,22 @@ pub mod tests {
             }
         };
         let places = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
-        let data = places.flat_map(|(x, y)| color(x, y)).collect();
-        Desktop {
-            pixels: Pixels {
-                width,
-                height,
-                data,
-            },
-            margin: MARGIN,
+        Pixels {
+            width,
+            height,
+            data: places.flat_map(|(x, y)| color(x, y)).collect(),
         }
     }
 
+    /// Everything between the layers of a panel is what the compositor makes of them.
     #[test]
     fn a_panel_painted_without_shaders_looks_the_same() {
-        use super::super::live::Painter;
+        use super::super::live::{Painter, paint_veil};
         use super::super::theme::Theme;
         use crate::settings::{Material, Settings, Theme as Choice};
         let device = Canvas::create_device().unwrap();
         let mut pipeline = Pipeline::new(&device).unwrap();
+        let mut shades = Shades::new(&device).unwrap();
         for (scale, theme, tint) in [
             (1.0, Choice::Light, 0.6),
             (1.0, Choice::Dark, 0.0),
@@ -1386,61 +919,283 @@ pub mod tests {
                 clip: whole(size),
                 ..place()
             };
-            pipeline.make_panel(&desktop, &lens, &place, size).unwrap();
-            let panel = pipeline.panel.as_ref().unwrap();
-            let expected = read(&pipeline.device, &panel.texture).unwrap();
-            let mut painter = Painter::new(&lens, scale, size, MARGIN);
+            let expected = shade_over(&mut shades, &mut pipeline, &desktop, &lens, &place);
+            // What the compositor shows: blurred and colored in the same way, but not bent.
+            let flat = Lens {
+                radial: (0.0, 0.0),
+                border: None,
+                outline: None,
+                ..lens
+            };
+            let below = shade_over(&mut shades, &mut pipeline, &desktop, &flat, &place);
+            let mut painter = Painter::new(&lens, scale, size);
             assert!(painter.look(&desktop));
-            let painted = painter.paint();
+            let rim = painter.paint();
             assert!(!painter.look(&desktop));
+            let mut painted = below.data;
+            let mut cover = |over: &[u8], at: usize| {
+                let left = 255 - u32::from(over[3]);
+                for channel in 0..3 {
+                    let below = u32::from(painted[at + channel]);
+                    let value = u32::from(over[channel]) + (below * left + 127) / 255;
+                    painted[at + channel] = value.min(255) as u8;
+                }
+            };
+            for (area, pixels) in &rim.sides {
+                let row = (area.right - area.left) as usize;
+                for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                    let x = area.left as usize + index % row;
+                    let y = area.top as usize + index / row;
+                    cover(pixel, (y * size.0 as usize + x) * 4);
+                }
+            }
+            let veil = paint_veil(&lens, 0.0, scale, size);
+            for (index, pixel) in veil.data.chunks_exact(4).enumerate() {
+                cover(pixel, index * 4);
+            }
+            let painted = Pixels {
+                data: painted,
+                ..desktop
+            };
+            // Its corners are cut off later.
+            let corner = (lens.radius * scale).ceil() as u32;
+            let is_corner =
+                |x: u32, y: u32| x.min(size.0 - 1 - x) < corner && y.min(size.1 - 1 - y) < corner;
             let (mut sum, mut most, mut at) = (0u64, 0, (0, 0));
-            for y in 0..size.1 {
-                for x in 0..size.0 {
-                    let (one, other) = (pixel(&expected, x, y), pixel(&painted, x, y));
-                    for channel in 0..3 {
-                        let differs = one[channel].abs_diff(other[channel]);
-                        sum += u64::from(differs);
-                        if differs > most {
-                            (most, at) = (differs, (x, y));
-                        }
+            let places = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
+            for (x, y) in places.filter(|(x, y)| !is_corner(*x, *y)) {
+                let (one, other) = (pixel(&expected, x, y), pixel(&painted, x, y));
+                for channel in 0..3 {
+                    let differs = one[channel].abs_diff(other[channel]);
+                    sum += u64::from(differs);
+                    if differs > most {
+                        (most, at) = (differs, (x, y));
                     }
                 }
             }
             let average = sum as f32 / (size.0 * size.1 * 3) as f32;
-            assert!(average < 1.6 && most < 20, "{average} {most} at {at:?}");
+            println!("{scale} {tint}: {average} on average, {most} at {at:?}");
+            assert!(average < 1.6 && most < 24, "{average} {most} at {at:?}");
         }
     }
 
     #[test]
-    fn nothing_from_beyond_the_desktop_shows_at_the_edges() {
+    fn glass_painted_without_shaders_looks_the_same() {
         let device = Canvas::create_device().unwrap();
         let mut pipeline = Pipeline::new(&device).unwrap();
-        let make = |pipeline: &mut Pipeline| {
-            pipeline
-                .make_panel(&desktop(), &pane(0.0), &place(), SIZE)
-                .unwrap();
-            let panel = pipeline.panel.as_ref().unwrap();
-            read(&pipeline.device, &panel.texture).unwrap()
+        let mut shades = Shades::new(&device).unwrap();
+        let slip = Lens {
+            area: rect(12.0, 60.0, 356.0, 100.0),
+            radius: 14.0,
+            unit: 0.35,
+            bevel: 48.0,
+            band: 19.5,
+            refraction: 33.0,
+            tint: 0.0,
+            shadow: 0.12,
+            shadow_softness: 30.6,
+            shadow_offset: 19.8,
+            surface: Color::hex(0x202020),
+            color: Color::hex(0x555963),
+            color_edge: Color::hex(0x555963),
+            aim: (0.6, -0.8),
+            ..Lens::CLEAR
         };
-        let fresh = make(&mut pipeline);
-        // The same textures were filled by a larger panel before.
-        let size = (SIZE.0 + 50, SIZE.1 + 50);
-        let (width, height) = (size.0 + 2 * MARGIN, size.1 + 2 * MARGIN);
-        let larger = Desktop {
-            pixels: Pixels {
-                width,
-                height,
-                data: [0, 255, 0, 255].repeat((width * height) as usize),
-            },
-            margin: MARGIN,
+        let button = Lens {
+            area: rect(80.0, 90.0, 120.0, 32.0),
+            radius: 16.0,
+            unit: 32.0 / 120.0,
+            band: 0.0,
+            bevel: 50.4,
+            refraction: 44.0,
+            tint: 0.3,
+            ..slip
         };
-        pipeline
-            .make_panel(&larger, &pane(0.0), &place(), size)
-            .unwrap();
-        let again = make(&mut pipeline);
-        for (x, y) in [(199, 80), (190, 80), (100, 159), (100, 150), (180, 140)] {
-            assert_eq!(pixel(&again, x, y), pixel(&fresh, x, y), "{x} {y}");
+        let light = |x, radius, amount| Light {
+            x,
+            y: 4.0,
+            radius,
+            amount,
+        };
+        let line = |color, width| Some(Line { color, width });
+        // As menus and messages are, see `Theme::floating`.
+        let sheet = |area: Rect, radius| Lens {
+            area,
+            radius,
+            unit: 1.0,
+            radial: (24.7, 36.4),
+            frost_blur: 10.25,
+            frost_mix: 0.94,
+            saturation: 1.5,
+            bend_curve: 12.0,
+            bend_depth: 0.7,
+            tint: 0.7,
+            strength: 0.0,
+            rim: 0.0,
+            mirror: 0.0,
+            shadow: 0.0,
+            border: line(Color::hex(0xffffff).alpha(0.12), 1.0),
+            outline: line(Color::hex(0xffffff).alpha(0.6), 0.4),
+            ..slip
+        };
+        let lenses = [
+            ("slip", slip),
+            (
+                "slip on its way",
+                Lens {
+                    tint: 0.45,
+                    blur: (2.0, 3.2),
+                    strength: 0.7,
+                    mirror: 0.7,
+                    ..slip
+                },
+            ),
+            ("button", button),
+            (
+                "pill that magnifies",
+                Lens {
+                    magnify: 0.12,
+                    ..button
+                },
+            ),
+            (
+                "colored button",
+                Lens {
+                    is_clear: false,
+                    color: Color::hex(0x0a84ff),
+                    ..button
+                },
+            ),
+            (
+                "pressed button",
+                Lens {
+                    glow: light(20.0, 30.0, 1.2),
+                    light: light(-10.0, 60.0, 0.3),
+                    ..button
+                },
+            ),
+            (
+                "light glass with lines",
+                Lens {
+                    surface: Color::hex(0xf4f4f6),
+                    border: line(Color::hex(0xffffff).alpha(0.7), 1.0),
+                    outline: line(Color::hex(0).alpha(0.13), 0.85),
+                    is_flush: true,
+                    saturation: 2.0,
+                    ..button
+                },
+            ),
+            (
+                "droplet",
+                Lens {
+                    droplet: Some(Droplet {
+                        x: 82.0,
+                        radius: 14.0,
+                        bridge: 8.0,
+                    }),
+                    ..button
+                },
+            ),
+            ("menu", sheet(rect(60.0, 50.0, 180.0, 130.0), 18.0)),
+            ("message", sheet(rect(40.0, 100.0, 300.0, 40.0), 20.0)),
+        ];
+        let size = (380, 240);
+        let mut content = colorful(size);
+        // Some of the panel can be seen.
+        for (index, pixel) in content.data.chunks_exact_mut(4).enumerate() {
+            if (index / 50) % 3 == 0 {
+                pixel.copy_from_slice(&[0, 0, 0, 0]);
+            } else if (index / 50) % 3 == 1 {
+                pixel.iter_mut().for_each(|part| *part /= 2);
+            }
         }
+        for scale in [1.0, 1.5] {
+            for (name, lens) in lenses {
+                let place = Mapping {
+                    factor: scale,
+                    clip: whole(size),
+                    y: -60.0 * (scale - 1.0),
+                    ..place()
+                };
+                let expected = shade_over(&mut shades, &mut pipeline, &content, &lens, &place);
+                let painted = draw_over(&mut pipeline, &content, &lens, &place);
+                let (mut sum, mut most, mut at) = (0u64, 0, 0);
+                let mut changed = 0;
+                let bytes = expected.data.iter().zip(&painted.data).zip(&content.data);
+                for (index, ((one, other), before)) in bytes.enumerate() {
+                    let differs = one.abs_diff(*other);
+                    sum += u64::from(differs);
+                    changed += u64::from(one != before);
+                    if differs > most {
+                        (most, at) = (differs, index);
+                    }
+                }
+                let average = sum as f32 / changed.max(1) as f32;
+                let (x, y) = (at / 4 % size.0 as usize, at / 4 / size.0 as usize);
+                println!("{scale} {name}: {average} on average, {most} at {x} {y}");
+                assert!(
+                    average < 0.7 && most < 32,
+                    "{scale} {name}: {average} {most}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_leans_without_shaders_as_it_does_with_them() {
+        let device = Canvas::create_device().unwrap();
+        let mut pipeline = Pipeline::new(&device).unwrap();
+        let mut shades = Shades::new(&device).unwrap();
+        for (scale, size) in [(1.0, (380, 560)), (1.5, (570, 840))] {
+            let pixels = colorful(size);
+            let upright = Upright::new(pixels.clone(), Color::hex(0x202020));
+            for (pull, front, strength) in [(1.0, 0.0, 0.0), (0.3, 90.0, 0.9), (0.0, 170.0, 0.7)] {
+                let lean = Lean {
+                    point: (190.0, 528.0),
+                    span: 420.0,
+                    pull,
+                    haze: 24.0 * pull,
+                    crest: (front, 28.0, strength),
+                    corner: 26.0,
+                    surface: Color::hex(0x202020),
+                };
+                let content = create_texture(&pipeline.device, size, 1).unwrap();
+                fill(&pipeline, &content, &pixels);
+                shades.lean(&content, size, &lean, scale).unwrap();
+                let expected = pipeline.read(&content, size, whole(size)).unwrap();
+                let painted = upright.lean(&lean, scale);
+                let bytes = expected.data.iter().zip(&painted.data).zip(&pixels.data);
+                let (mut sum, mut most, mut changed) = (0u64, 0, 0u64);
+                for ((one, other), before) in bytes {
+                    let differs = one.abs_diff(*other);
+                    sum += u64::from(differs);
+                    changed += u64::from(one != before);
+                    most = most.max(differs);
+                }
+                let average = sum as f32 / changed.max(1) as f32;
+                println!("{scale} {pull} {front}: {average} on average, {most}");
+                assert!(changed > 10_000);
+                // The shader mixes 16 places and leaves some of the pattern, which is as fine as it can
+                // be. Here it is blurred evenly.
+                assert!(average < 4.5, "{scale} {pull} {front}: {average} {most}");
+            }
+        }
+    }
+
+    #[test]
+    fn light_that_has_gone_out_changes_nothing() {
+        let lens = |radius: f32, amount: f32| Lens {
+            glow: Light {
+                x: 3.0,
+                y: 0.0,
+                radius,
+                amount,
+            },
+            ..pane(0.4)
+        };
+        let numbers = |lens: Lens| lens.numbers(&place());
+        assert!(numbers(lens(100.0, 0.0)) == numbers(lens(180.0, 0.001)));
+        assert!(numbers(lens(100.0, 0.5)) != numbers(lens(180.0, 0.5)));
     }
 
     #[test]
@@ -1462,8 +1217,6 @@ pub mod tests {
 
     #[test]
     fn the_rim_of_the_panel_stays_where_it_is_when_it_leans() {
-        let device = Canvas::create_device().unwrap();
-        let mut pipeline = Pipeline::new(&device).unwrap();
         let (width, height) = (380, 560);
         // Gray with a white rim of three pixels.
         let is_rim = |x: u32, y: u32| x.min(width - 1 - x).min(y).min(height - 1 - y) < 3;
@@ -1473,13 +1226,13 @@ pub mod tests {
                 false => [90, 90, 90, 255],
             })
             .collect();
-        let content = create_texture(&pipeline.device, (width, height), 1).unwrap();
+        let gray = Pixels {
+            width,
+            height,
+            data,
+        };
+        let upright = Upright::new(gray, Color::hex(0x5a5a5a));
         for (pull, front, strength) in [(1.0, 0.0, 0.0), (0.3, 90.0, 0.9), (0.0, 170.0, 0.7)] {
-            unsafe {
-                let data = data.as_ptr().cast();
-                let context = &pipeline.context;
-                context.UpdateSubresource(&content, 0, None, data, width * 4, 0);
-            }
             let lean = Lean {
                 point: (190.0, 528.0),
                 span: 420.0,
@@ -1487,11 +1240,9 @@ pub mod tests {
                 haze: 24.0 * pull,
                 crest: (front, 28.0, strength),
                 corner: 26.0,
+                surface: Color::hex(0x5a5a5a),
             };
-            pipeline
-                .lean(&content, (width, height), &lean, 1.0)
-                .unwrap();
-            let shown = read(&pipeline.device, &content).unwrap();
+            let shown = upright.lean(&lean, 1.0);
             for y in 40..height - 40 {
                 for x in [8, 12, 20, 30, width - 9, width - 13, width - 21, width - 31] {
                     let [blue, ..] = pixel(&shown, x, y);
@@ -1551,38 +1302,32 @@ pub mod tests {
     fn glass_on_the_panel_is_only_drawn_again_when_it_changes() {
         let device = Canvas::create_device().unwrap();
         let mut pipeline = Pipeline::new(&device).unwrap();
-        pipeline
-            .make_panel(&desktop(), &pane(0.0), &place(), SIZE)
-            .unwrap();
         let button = Lens {
             area: rect(60.0, 60.0, 80.0, 30.0),
             radius: 15.0,
             ..Lens::CLEAR
         };
-        let is_drawn = |pipeline: &mut Pipeline, lens: &Lens| {
+        let is_drawn = |pipeline: &mut Pipeline, lens: &Lens, place: &Mapping| {
             let mut drawn = false;
             pipeline
-                .draw_still(1, lens, &place(), SIZE, || drawn = true)
+                .draw_still(1, lens, place, || drawn = true)
                 .unwrap();
-            pipeline.retain_stills();
             drawn
         };
-        assert!(is_drawn(&mut pipeline, &button));
-        assert!(!is_drawn(&mut pipeline, &button));
+        assert!(is_drawn(&mut pipeline, &button, &place()));
+        assert!(!is_drawn(&mut pipeline, &button, &place()));
+        // It is the same in every place.
+        let moved = Mapping { x: 7.0, ..place() };
+        assert!(!is_drawn(&mut pipeline, &button, &moved));
         let lit = Lens {
             aim: (1.0, 0.0),
             ..button
         };
-        assert!(is_drawn(&mut pipeline, &lit));
-        assert!(!is_drawn(&mut pipeline, &lit));
-        // The panel below it looks different.
-        pipeline
-            .make_panel(&desktop(), &pane(0.5), &place(), SIZE)
-            .unwrap();
-        assert!(is_drawn(&mut pipeline, &lit));
+        assert!(is_drawn(&mut pipeline, &lit, &place()));
+        assert!(!is_drawn(&mut pipeline, &lit, &place()));
         // It was not needed for a frame.
-        pipeline.retain_stills();
-        assert!(!pipeline.has_still(1));
+        pipeline.retain_stills(&HashSet::new());
+        assert!(is_drawn(&mut pipeline, &lit, &place()));
     }
 
     /// The pixels of a texture.

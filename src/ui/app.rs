@@ -12,15 +12,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::canvas::{Align, Backdrop, Bitmap, Canvas, Rect, rect};
-use super::desktop::{Camera, SMALLEST, Screen, Shadow};
+use super::desktop::{SMALLEST, Shadow};
 use super::edit::{Command, Editor, Opening};
 use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
-use super::glass::overlap;
 use super::icons::Icon;
 use super::liquid::{TabRow, Touch};
 use super::list::{ListPicture, Row};
-use super::live::{Watch, Wish};
+use super::live::{Painter, Watch, Wish};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
 use super::look::{Look, has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH, Spring};
@@ -33,7 +32,7 @@ use super::search::{self, Hit, Searcher};
 use super::sites::{self, Emblem, Interest};
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
-use super::{CARET_BLINK, Event, KeyPress, TIMER_CARET, TIMER_TIP, apply_material, screen_around};
+use super::{CARET_BLINK, Event, KeyPress, TIMER_CARET, TIMER_TIP, apply_material};
 use crate::arguments::Arguments;
 use crate::clipboard::{self, Content};
 use crate::hint::Hint;
@@ -137,11 +136,8 @@ pub enum Drag {
     Window(WindowDrag),
 }
 
-/// Everything but the desktop that decides how the glass of the panel looks: where it is, at which
-/// scale, its colors and its tint.
-type GlassState = (RECT, f32, Theme, f32);
-/// The glass, the screen it is on, the shadow below it and the ticket of that.
-type Watched = (GlassState, RECT, Option<HWND>, u64);
+/// What the rim of a panel of glass was asked for.
+type Watched = (RECT, f32, Theme, f32, Option<HWND>);
 
 pub struct Toast {
     pub text: String,
@@ -163,17 +159,11 @@ pub struct App {
     /// The settings as this process last read or wrote them.
     pub stored: Settings,
     pub theme: Theme,
-    /// What is below the panel while that is made of glass, and whether it may look different now.
-    pub screen: Option<Screen>,
-    camera: Camera,
-    is_uncovered: bool,
-    /// Follows what is below the panel while that stays where it is.
+    /// Paints the rim of a panel of glass as what is below it changes, and what it was asked for.
     watch: Option<Watch>,
-    /// What it was asked for, the ticket of that, and whether there was an answer.
     watched: Option<Watched>,
-    is_followed: bool,
-    /// Where the panel was when its glass was made, at which scale, and how it looked.
-    glass_at: Option<GlassState>,
+    /// What has painted the first rim, and where that was.
+    painter: Option<(Painter, RECT)>,
     shadow: Option<Shadow>,
     pub motion: Motion,
     pub loader: Loader,
@@ -334,13 +324,9 @@ impl App {
             frame,
             resized: false,
             theme: Theme::new(&settings),
-            screen: None,
-            camera: Camera::new(),
-            is_uncovered: false,
             watch: None,
             watched: None,
-            is_followed: false,
-            glass_at: None,
+            painter: None,
             shadow: None,
             motion: Motion::new(),
             loader: Loader::start(window, &store),
@@ -898,150 +884,89 @@ impl App {
             Backdrop::Color(self.theme.backdrop)
         };
         canvas.frame(backdrop, |canvas| self.draw_content(canvas))?;
+        if let Some(watch) = self.watch.as_ref().filter(|_| canvas.is_unread()) {
+            watch.forget_page();
+        }
         self.set_stance(canvas)?;
         self.retain_touches();
         self.schedule_tip(tip);
         Ok(())
     }
 
-    /// Takes over what the panel begins with, so that it is not made again.
-    pub fn begin_on(&mut self, screen: Screen) {
-        self.screen = Some(screen);
-        self.glass_at = Some(self.glass_state(self.window_area()));
-    }
-
-    #[cfg(test)]
-    pub fn show_below(&mut self, screen: Screen) {
-        self.screen = Some(screen);
-        self.glass_at = None;
-    }
-
-    fn glass_state(&self, area: RECT) -> GlassState {
-        (area, self.scale, self.theme, self.settings.glass_tint)
+    /// Takes over what has painted the first rim of the panel, so that it is not done again.
+    pub fn begin_on(&mut self, painter: Painter) {
+        self.painter = Some((painter, self.window_area()));
     }
 
     /// Makes the panel a piece of glass where it is now, if it should be one.
     fn make_glass(&mut self, canvas: &mut Canvas) -> win::Result<()> {
         if !self.theme.glass {
-            // A panel that becomes glass begins with a new picture anyway.
-            self.is_uncovered = false;
-            if self.glass_at.take().is_some() {
-                canvas.set_panel(None)?;
-                (self.screen, self.shadow) = (None, None);
-                self.camera = Camera::new();
-                self.watched = None;
+            if let Some(watch) = self.watch.take() {
                 // Its end waits for what Windows is doing for it.
-                if let Some(watch) = self.watch.take() {
-                    std::thread::spawn(move || drop(watch));
-                }
+                std::thread::spawn(move || drop(watch));
+            }
+            if self.shadow.take().is_some() || self.watched.take().is_some() {
+                canvas.set_panel(None)?;
             }
             return Ok(());
         }
-        let area = self.window_area();
-        let around = screen_around(area);
-        let state = self.glass_state(area);
-        let mut is_new = false;
-        while let Some(picture) = self.camera.next() {
-            // Without a new one the last one is still better than none.
-            if let Ok(picture) = picture {
-                self.screen = Some(picture);
-                is_new = true;
-            } else if !self
-                .screen
-                .as_ref()
-                .is_some_and(|screen| screen.is_enough(area, around))
-            {
-                // Asking again and again would not help.
-                self.screen = Some(Screen::plain(around, self.theme.pane));
-                is_new = true;
-            }
-        }
-        self.follow_below(canvas, state, around);
-        if self.is_followed {
-            self.is_uncovered = false;
-        }
-        let color = self.theme.pane;
-        let window = self.window;
-        // After a change from another material. Anything but glass would only flash up.
-        let screen = self.screen.get_or_insert_with(|| {
-            let picture = Screen::capture_below(area, around, &[window]);
-            picture.unwrap_or_else(|_| Screen::plain(around, color))
-        });
-        let is_enough = screen.is_enough(area, around);
-        if (!is_enough || self.is_uncovered) && !self.camera.is_busy() {
-            self.is_uncovered = false;
-            // A panel that has moved once will move on.
-            let wanted = if is_enough {
-                // The screens may have become smaller.
-                overlap(screen.area(), around)
-            } else {
-                around
-            };
-            let mut windows = vec![window];
-            windows.extend(self.shadow.as_ref().map(|shadow| shadow.window));
-            self.camera.take(wanted, &windows);
-        }
-        if self.glass_at != Some(state) || is_new {
-            let whole = self.frame.full();
-            let lens = self.theme.panel(whole, self.settings.glass_tint);
-            canvas.set_panel(Some((&screen.below(area), &lens)))?;
-            self.glass_at = Some(state);
-        }
-        Ok(())
-    }
-
-    /// Takes over what the panel looks like above what is below it now, and has that watched as long
-    /// as the panel stays where it is.
-    fn follow_below(&mut self, canvas: &mut Canvas, state: GlassState, screen: RECT) {
-        let moves = matches!(self.drag, Some(Drag::Window(_)));
-        let is_there = !moves && !self.closing && self.openness() == 1.0;
+        let tint = self.settings.glass_tint;
+        let lens = self.theme.panel(self.frame.full(), tint);
+        canvas.set_panel(Some(&lens))?;
+        // Coming up is enough work, unless it is moved at once. A panel that goes away keeps its rim.
+        let is_there = self.openness() == 1.0 || matches!(self.drag, Some(Drag::Window(_)));
         let is_shown = is_there && unsafe { IsWindowVisible(self.window) }.as_bool();
-        if !is_shown || !Watch::is_possible() || self.watch.as_ref().is_some_and(Watch::has_failed)
-        {
+        if self.closing || !is_shown || !canvas.is_see_through() {
             if self.watched.take().is_some()
                 && let Some(watch) = &self.watch
             {
                 watch.follow(None);
             }
-            self.is_followed = false;
-            return;
+            return Ok(());
         }
+        let area = self.window_area();
         let shadow = self.shadow.as_ref().map(|shadow| shadow.window);
-        let ticket = match self.watched {
-            Some((before, on, below, ticket)) if (before, on, below) == (state, screen, shadow) => {
-                ticket
-            }
-            _ => {
-                let ticket = self.ticket();
-                let (area, scale, theme, tint) = state;
-                let wish = Wish {
-                    ticket,
-                    panel: self.window,
-                    shadow,
-                    area,
-                    screen,
-                    lens: theme.panel(self.frame.full(), tint),
-                    scale,
-                };
-                self.watch
-                    .get_or_insert_with(Watch::start)
-                    .follow(Some(wish));
-                self.watched = Some((state, screen, shadow, ticket));
-                self.is_followed = false;
-                ticket
-            }
-        };
-        let Some(watch) = &self.watch else { return };
-        let (picture, rests) = watch.next();
-        if let Some(picture) = picture.filter(|picture| picture.ticket == ticket)
-            && self.glass_at == Some(state)
-        {
-            canvas.update_panel(&picture.panel);
-            self.screen = Some(picture.screen);
-            self.is_followed = true;
+        let wanted = (area, self.scale, self.theme, tint, shadow);
+        if self.watched != Some(wanted) {
+            let painter = &mut self.painter;
+            let watch = self
+                .watch
+                .get_or_insert_with(|| Watch::start(painter.take()));
+            watch.follow(Some(Wish {
+                panel: self.window,
+                shadow,
+                area,
+                lens,
+                scale: self.scale,
+            }));
+            self.watched = Some(wanted);
         }
-        if rests {
-            canvas.settle_panel();
+        Ok(())
+    }
+
+    /// Shows the rim that was painted meanwhile. Nothing else has to be drawn for that.
+    pub fn show_rim(&mut self, canvas: &mut Canvas) -> win::Result<()> {
+        match self.watch.as_ref().and_then(Watch::next) {
+            Some(rim) => canvas.show_rim(rim),
+            None => Ok(()),
+        }
+    }
+
+    /// Nothing is drawn for a while, so what the panel lets through can be found out.
+    pub fn show_page(&self, canvas: &mut Canvas) {
+        if let Some(watch) = &self.watch
+            && self.watched.is_some()
+            && canvas.is_unread()
+        {
+            watch.show_page(|pixels| canvas.read_page(pixels));
+        }
+    }
+
+    /// Moves its shadow along with the panel. If the panel looks different as well, the shadow
+    /// follows when that is drawn.
+    pub fn move_shadow(&mut self, area: RECT) {
+        if let Some(shadow) = &mut self.shadow {
+            let _ = shadow.move_to(area);
         }
     }
 
@@ -1257,6 +1182,9 @@ impl App {
             }
             Event::WentTo(window) => {
                 self.dirty = was_dirty;
+                if let Some(watch) = &self.watch {
+                    watch.hurry();
+                }
                 if paste::is_target(window) {
                     self.went_to.retain(|other| *other != window);
                     self.went_to.push(window);
@@ -1269,11 +1197,8 @@ impl App {
                     shadow.follow();
                 }
             }
-            Event::Uncovered => {
-                self.dirty = was_dirty || self.theme.glass;
-                self.is_uncovered = true;
-            }
-            Event::Below => self.dirty = was_dirty || self.theme.glass,
+            // The rim is shown whatever has happened.
+            Event::Below => self.dirty = was_dirty,
             Event::Refresh => {
                 // Recording can be paused in the tray as well.
                 if let Ok(settings) = Settings::load(&self.store) {

@@ -1,8 +1,6 @@
 //! What is on the screen around the panel when it is made of glass: a picture of what lies below
 //! it, and the shadow it throws.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
-
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
@@ -11,13 +9,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use super::canvas::{Color, paint_shadow};
-use super::glass::{Desktop, is_empty, overlap};
-use super::{LOADED, screens_in};
+use super::glass::{is_empty, overlap};
+use super::screens_in;
 use crate::image::Pixels;
 use crate::win::Result;
-
-/// How much around the panel can be seen in it, because it is blurred.
-const AROUND: u32 = 64;
 
 /// A picture of a screen, or of a part of it.
 #[derive(Clone)]
@@ -72,80 +67,18 @@ fn fill_gaps(pixels: &mut Pixels, area: RECT, screens: &[RECT]) {
 }
 
 impl Screen {
+    #[cfg(test)]
     pub fn new(area: RECT, pixels: Pixels) -> Self {
         Self { area, pixels }
     }
 
-    /// What is seen in a panel at `panel`.
-    pub fn seen_in(panel: RECT) -> RECT {
-        let margin = AROUND as i32;
-        RECT {
-            left: panel.left - margin,
-            top: panel.top - margin,
-            right: panel.right + margin,
-            bottom: panel.bottom + margin,
-        }
-    }
-
     /// Only what is needed for a panel at `panel`, which takes much less time than all of `screen`.
     pub fn capture_below(panel: RECT, screen: RECT, windows: &[HWND]) -> Result<Self> {
-        Self::capture_without(overlap(Self::seen_in(panel), screen), windows)
-    }
-
-    fn capture(area: RECT) -> Result<Self> {
-        let (width, height) = (area.right - area.left, area.bottom - area.top);
-        let header = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                // From top to bottom.
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        unsafe {
-            let screen = GetDC(None);
-            let memory = CreateCompatibleDC(Some(screen));
-            let mut bits = std::ptr::null_mut();
-            let section = CreateDIBSection(None, &header, DIB_RGB_COLORS, &mut bits, None, 0);
-            let copied = section.and_then(|section| {
-                let before = SelectObject(memory, section.into());
-                let result = BitBlt(
-                    memory,
-                    0,
-                    0,
-                    width,
-                    height,
-                    Some(screen),
-                    area.left,
-                    area.top,
-                    SRCCOPY,
-                );
-                let _ = GdiFlush();
-                let length = width as usize * height as usize * 4;
-                let data =
-                    result.map(|()| std::slice::from_raw_parts(bits.cast::<u8>(), length).to_vec());
-                SelectObject(memory, before);
-                let _ = DeleteObject(section.into());
-                data
-            });
-            let _ = DeleteDC(memory);
-            ReleaseDC(None, screen);
-            let mut pixels = Pixels {
-                width: width as u32,
-                height: height as u32,
-                data: copied?,
-            };
-            fill_gaps(&mut pixels, area, &screens_in(area));
-            Ok(Self { area, pixels })
-        }
+        Self::capture_without(overlap(panel, screen), windows)
     }
 
     /// The same without `windows`, which are on it but do not disappear from the screen.
-    fn capture_without(area: RECT, windows: &[HWND]) -> Result<Self> {
+    pub fn capture_without(area: RECT, windows: &[HWND]) -> Result<Self> {
         // A panel whose screen was turned off can be on none.
         if is_empty(area) {
             return Err("屏幕上没有面板的位置".into());
@@ -160,9 +93,11 @@ impl Screen {
             // It takes effect with the next picture that Windows puts together.
             let _ = unsafe { DwmFlush() };
         }
-        let result = Self::capture(area);
+        let picture = Camera::new().take(area);
         show(WDA_NONE);
-        result
+        let mut pixels = picture?;
+        fill_gaps(&mut pixels, area, &screens_in(area));
+        Ok(Self { area, pixels })
     }
 
     /// Nothing but a color, if there is no picture.
@@ -180,24 +115,19 @@ impl Screen {
 
     /// Whether this is enough for a panel at `panel`, which is on `screen`.
     pub fn is_enough(&self, panel: RECT, screen: RECT) -> bool {
-        let seen = overlap(Self::seen_in(panel), screen);
+        let seen = overlap(panel, screen);
         is_empty(seen) || overlap(seen, self.area) == seen
     }
 
-    pub fn area(&self) -> RECT {
-        self.area
-    }
-
     /// The part below a panel at `area`. Beyond the edges of the screen they continue.
-    pub fn below(&self, area: RECT) -> Desktop {
-        let seen = Self::seen_in(area);
+    pub fn below(&self, area: RECT) -> Pixels {
         let (width, height) = (
-            (seen.right - seen.left) as usize,
-            (seen.bottom - seen.top) as usize,
+            (area.right - area.left) as usize,
+            (area.bottom - area.top) as usize,
         );
         let (columns, rows) = (self.pixels.width as i32, self.pixels.height as i32);
-        let left = seen.left - self.area.left;
-        let top = seen.top - self.area.top;
+        let left = area.left - self.area.left;
+        let top = area.top - self.area.top;
         let mut data = Vec::with_capacity(width * height * 4);
         // How many pixels are before the picture, in it and behind it.
         let before = (-left).clamp(0, width as i32) as usize;
@@ -217,57 +147,87 @@ impl Screen {
                 data.extend_from_slice(&line[line.len() - 4..]);
             }
         }
-        Desktop {
-            pixels: Pixels {
-                width: width as u32,
-                height: height as u32,
-                data,
-            },
-            margin: AROUND,
+        Pixels {
+            width: width as u32,
+            height: height as u32,
+            data,
         }
     }
 }
 
-/// Takes pictures of the screen while the panel goes on, because that takes longer than a frame.
+/// Takes pictures of the screen, one after the other.
 pub struct Camera {
-    sender: Sender<Result<Screen>>,
-    pictures: Receiver<Result<Screen>>,
-    is_busy: bool,
+    memory: HDC,
+    section: HBITMAP,
+    bits: *mut u8,
+    size: (i32, i32),
 }
 
 impl Camera {
     pub fn new() -> Self {
-        let (sender, pictures) = channel();
         Self {
-            sender,
-            pictures,
-            is_busy: false,
+            memory: unsafe { CreateCompatibleDC(None) },
+            section: HBITMAP::default(),
+            bits: std::ptr::null_mut(),
+            size: (0, 0),
         }
     }
 
-    pub fn is_busy(&self) -> bool {
-        self.is_busy
+    /// Places that are on no screen are black.
+    pub fn take(&mut self, area: RECT) -> Result<Pixels> {
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        unsafe {
+            if self.size != (width, height) {
+                let header = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width,
+                        // From top to bottom.
+                        biHeight: -height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let section = CreateDIBSection(None, &header, DIB_RGB_COLORS, &mut bits, None, 0)?;
+                SelectObject(self.memory, section.into());
+                let _ = DeleteObject(self.section.into());
+                (self.section, self.bits, self.size) = (section, bits.cast(), (width, height));
+            }
+            let screen = GetDC(None);
+            let (left, top) = (area.left, area.top);
+            let copied = BitBlt(
+                self.memory,
+                0,
+                0,
+                width,
+                height,
+                Some(screen),
+                left,
+                top,
+                SRCCOPY,
+            );
+            let _ = GdiFlush();
+            ReleaseDC(None, screen);
+            copied?;
+            let length = width as usize * height as usize * 4;
+            Ok(Pixels {
+                width: width as u32,
+                height: height as u32,
+                data: std::slice::from_raw_parts(self.bits, length).to_vec(),
+            })
+        }
     }
+}
 
-    /// Begins with a picture without `windows`, the first of which hears about it when it is done.
-    pub fn take(&mut self, area: RECT, windows: &[HWND]) {
-        self.is_busy = true;
-        let sender = self.sender.clone();
-        let windows: Vec<_> = windows.iter().map(|window| window.0 as isize).collect();
-        std::thread::spawn(move || {
-            let windows: Vec<_> = windows
-                .iter()
-                .map(|window| HWND(*window as *mut _))
-                .collect();
-            let _ = sender.send(Screen::capture_without(area, &windows));
-            let _ = unsafe { PostMessageW(windows.first().copied(), LOADED, WPARAM(0), LPARAM(0)) };
-        });
-    }
-
-    pub fn next(&mut self) -> Option<Result<Screen>> {
-        let picture = self.pictures.try_recv().ok()?;
-        self.is_busy = false;
-        Some(picture)
+impl Drop for Camera {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.memory);
+            let _ = DeleteObject(self.section.into());
+        }
     }
 }
 
@@ -353,7 +313,12 @@ impl Shadow {
             dark,
         };
         let is_painted = self.look == Some(look);
-        if is_painted && self.shown == Some((area, opacity)) {
+        if let Some((before, shown)) = self.shown.filter(|_| is_painted)
+            && shown == opacity
+        {
+            if before != area {
+                self.move_to(area)?;
+            }
             return Ok(());
         }
         let reach = (REACH * scale).ceil() as i32;
@@ -392,6 +357,23 @@ impl Shadow {
             }
         }
         self.shown = Some((area, opacity));
+        Ok(())
+    }
+
+    /// Goes along with a panel that is in another place now and looks the same.
+    pub fn move_to(&mut self, area: RECT) -> Result<()> {
+        let size = (area.right - area.left, area.bottom - area.top);
+        let Some(look) = self.look.filter(|look| look.size == size) else {
+            return Ok(());
+        };
+        let Some((before, _)) = &mut self.shown else {
+            return Ok(());
+        };
+        *before = area;
+        let reach = (REACH * look.scale).ceil() as i32;
+        let (x, y) = (area.left - reach, area.top - reach);
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(self.window, None, x, y, 0, 0, flags)? };
         Ok(())
     }
 
@@ -589,30 +571,17 @@ mod tests {
             data,
         };
         let screen = Screen::new(area(1000, 0, width, height), pixels);
-        let margin = AROUND as i32;
         for (left, top) in [(1100, 100), (1000, 0), (1350, 260), (900, -40), (3000, 900)] {
             let below = screen.below(area(left, top, 80, 60));
-            let columns = 80 + 2 * margin;
-            assert_eq!(below.pixels.width as i32, columns);
-            assert_eq!(
-                below.pixels.data.len() as i32,
-                columns * (60 + 2 * margin) * 4
-            );
-            for (x, y) in [
-                (0, 0),
-                (40, 30),
-                (margin + 79, margin + 59),
-                (columns - 1, 10),
-            ] {
-                let at = ((y * columns + x) * 4) as usize;
+            assert_eq!((below.width, below.height), (80, 60));
+            assert_eq!(below.data.len(), 80 * 60 * 4);
+            for (x, y) in [(0, 0), (40, 30), (79, 59), (79, 10)] {
+                let at = ((y * 80 + x) * 4) as usize;
                 let expected = (
-                    (left - margin + x - 1000).clamp(0, width - 1) / 2,
-                    (top - margin + y).clamp(0, height - 1) / 2,
+                    (left + x - 1000).clamp(0, width - 1) / 2,
+                    (top + y).clamp(0, height - 1) / 2,
                 );
-                let found = (
-                    below.pixels.data[at] as i32,
-                    below.pixels.data[at + 1] as i32,
-                );
+                let found = (below.data[at] as i32, below.data[at + 1] as i32);
                 assert_eq!(found, expected, "{left} {top} {x} {y}");
             }
         }
@@ -670,7 +639,7 @@ mod tests {
     fn a_picture_is_enough_until_the_panel_moves_away_from_it() {
         let screen = area(0, 0, 1920, 1080);
         let panel = area(500, 300, 380, 560);
-        let part = overlap(Screen::seen_in(panel), screen);
+        let part = overlap(panel, screen);
         let pixels = Pixels {
             width: 1,
             height: 1,
@@ -683,7 +652,7 @@ mod tests {
         // Beyond the edges of the screen is nothing to see.
         let corner = area(-20, -30, 380, 560);
         let picture = Screen {
-            area: overlap(Screen::seen_in(corner), screen),
+            area: overlap(corner, screen),
             ..picture
         };
         assert!(picture.is_enough(corner, screen));

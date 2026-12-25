@@ -348,6 +348,7 @@ impl App {
                     haze: 24.0 * pull,
                     crest: (crest.0, 28.0, crest.1),
                     corner: theme.corner,
+                    surface: theme.pane,
                 });
             }
             let ends = since >= RIPPLE && !is_shown;

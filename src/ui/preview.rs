@@ -684,7 +684,8 @@ impl App {
                 let radius = picture_radius(size, theme.inner);
                 // Long ones move behind a frame.
                 let visible = area.intersect(&stage);
-                canvas.part(bitmap, area, visible, radius);
+                let stands_in = self.drag.is_some() || picture.asked.is_some();
+                canvas.part(bitmap, [area, visible], radius, stands_in);
                 canvas.stroke(visible, radius, theme.outline, 1.0);
             }
             Body::Files(files, folder) => {

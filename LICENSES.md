@@ -4,7 +4,7 @@
 
 <https://github.com/bilalgursen/liquid-glass>
 
-`src/ui/glass.hlsl` 的着色器，以及 `src/ui/glass.rs`、`src/ui/liquid.rs`、`src/ui/theme.rs` 和 `src/ui/motion.rs` 中液态玻璃的数值和动效移植自这个项目。
+`src/ui/glass.hlsl` 的着色器，以及 `src/ui/glass.rs`、`src/ui/optics.rs`、`src/ui/live.rs`、`src/ui/liquid.rs`、`src/ui/theme.rs` 和 `src/ui/motion.rs` 中液态玻璃的数值和动效移植自这个项目。
 
 ```text
 MIT License

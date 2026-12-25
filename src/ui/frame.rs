@@ -428,6 +428,7 @@ impl App {
         unsafe {
             let _ = SetWindowPos(self.window, None, area.left, area.top, width, height, flags);
         }
+        self.move_shadow(area);
         self.size = (width as u32, height as u32);
         let frame = Frame::new(self.size, self.scale);
         if frame == self.frame {

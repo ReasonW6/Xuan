@@ -34,7 +34,7 @@ pub fn is_picture(path: &Path) -> bool {
 }
 
 /// Pixels in blue, green, red, alpha order without padding between rows.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Pixels {
     pub width: u32,
     pub height: u32,

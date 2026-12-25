@@ -1,161 +1,460 @@
-//! Follows what lies below a panel of glass while it changes.
+//! The rim of a panel of glass, which bends what lies below it.
 //!
-//! A thread of its own takes the pictures and paints the panel from them, so that the panel only has
-//! to show the result. How it does that and what it costs is in docs/adr/0004.
+//! The compositor of Windows shows what is behind the panel, but it cannot bend it. So a thread of its
+//! own finds out what is seen in the panel and paints the rim from that, and the panel only has to show
+//! the result. How it does that and what it costs is in docs/adr/0007.
 
 use std::arch::x86_64::*;
-use std::cell::RefCell;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::HRGN;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Magnification::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, w};
 
-use super::BELOW;
-use super::desktop::Screen;
-use super::glass::{Constants, Desktop, Lens, Mapping, is_empty, overlap, whole};
+use super::canvas::Color;
+use super::desktop::{Camera, Screen};
+use super::glass::{Constants, GRAY, Lens, Mapping, is_empty, overlap, whole};
+use super::{BELOW, screen_around, screens_in};
 use crate::image::Pixels;
-use crate::win::Result;
+use crate::paste::is_shown;
 
-/// From one picture to the next while something changes, while nothing did for a moment, and while
-/// nothing did for long. What is blurred does not look smoother with more of them.
+/// From one picture to the next while the panel moves, while something below it changes, while
+/// nothing did for a moment, and while nothing did for long. Only the rim waits for them.
+const MOVING: Duration = Duration::from_millis(16);
 const PACES: [Duration; 3] = [
-    Duration::from_millis(33),
+    Duration::from_millis(50),
     Duration::from_millis(100),
     Duration::from_millis(250),
 ];
 /// How long nothing has to change for the slower ones.
 const MOMENT: Duration = Duration::from_secs(1);
 const LONG: Duration = Duration::from_secs(5);
-/// When glass that lies on the panel should look exactly right again.
+/// The panel does not move any more if it did not for this long.
 const REST: Duration = Duration::from_millis(150);
+/// From one frame of the panel until it is certainly on the screen.
+const ARRIVAL: Duration = Duration::from_millis(60);
 /// The sum of a cell with more pixels than 16 times 16 would not fit into 16 bits.
 const LARGEST_CELL: usize = 16;
 /// Changes of less than this, of 255, cannot be seen.
 const VISIBLE: f32 = 1.2;
+/// What the panel lets through is known less exactly.
+const UNSURE: f32 = 2.5;
+/// So much of a pixel has to let something through, of 255, and as a share of the cells. No more of the
+/// rim than the last one must be above it.
+const CLEAR: (i32, f32) = (32, 0.12);
+const FADED: u8 = 128;
+/// Where the rim bends by less than the first one, in pixels at a scale of 100 %, nobody can tell it
+/// from what the compositor shows there. Up to the second one it fades into that.
+const BENDS: (f32, f32) = (1.5, 6.0);
 
 /// Blue, green and red from 0 to 255. The program is compiled to be small, so the compiler does not
 /// make use of such registers by itself, which would take five times as long.
 type Shade = __m128;
 
-/// Where a pixel of the panel shows the blurred desktop, and how much of it.
+/// Where a pixel of the rim shows the blurred desktop, and how much of it.
 #[derive(Clone, Copy)]
 struct Place {
     cell: u32,
     /// How far it is on the way to the next cells, of 255.
     right: u8,
     below: u8,
-    /// Of 65535.
-    share: u16,
-    color: [u8; 4],
+    alpha: u8,
 }
 
-/// Paints the panel as a piece of glass, the same as `lens` in `glass.hlsl` does. All that can be
-/// seen through it is blurred, so nearly everything can be done with few large pixels, and a single
-/// thread needs much less time for that than software that runs shaders.
+/// One side of the rim.
+struct Side {
+    area: RECT,
+    places: Vec<Place>,
+}
+
+/// The rim as it looks at a moment, without the lines around it: above and below, all across, and beside
+/// them on the left and on the right.
+#[derive(Clone)]
+pub struct Rim {
+    pub size: (u32, u32),
+    pub sides: [(RECT, Vec<u8>); 4],
+}
+
+impl Rim {
+    fn pixel(&self, x: i32, y: i32) -> Option<[u8; 4]> {
+        let is_in = |area: &RECT| {
+            (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y)
+        };
+        let (area, data) = self.sides.iter().find(|(area, _)| is_in(area))?;
+        let at = (y - area.top) * (area.right - area.left) + x - area.left;
+        data[at as usize * 4..].first_chunk().copied()
+    }
+
+    /// The same for a panel of another size, until it is painted for that. Its corners stay as they
+    /// are, and what is between them is repeated or left out.
+    pub fn fitted(&self, size: (u32, u32)) -> Self {
+        let before = [self.size.0, self.size.1].map(|length| length as i32);
+        let after = [size.0, size.1].map(|length| length as i32);
+        let sides = self.sides.each_ref().map(|(area, data)| {
+            let from = [(area.left, area.right), (area.top, area.bottom)];
+            let to = [0, 1].map(|axis| {
+                let (start, end) = from[axis];
+                let more = after[axis] - before[axis];
+                // What is in the second half stays as far away from the end.
+                let moved = |at: i32| if at * 2 > before[axis] { at + more } else { at };
+                (moved(start).max(0), moved(end).max(0))
+            });
+            // For each place the one that was there before.
+            let places = [0, 1].map(|axis| {
+                let ((start, end), (first, last)) = (to[axis], from[axis]);
+                let more = after[axis] - before[axis];
+                let place = move |at: i32| {
+                    let at = if at * 2 > after[axis] { at - more } else { at };
+                    (at.clamp(first, (last - 1).max(first)) - first) as usize
+                };
+                (start..end).map(place).collect::<Vec<_>>()
+            });
+            let row = (area.right - area.left) as usize * 4;
+            let mut pixels = Vec::with_capacity(places[0].len() * places[1].len() * 4);
+            for y in &places[1] {
+                let line = &data[y * row..(y + 1) * row];
+                pixels.extend(places[0].iter().flat_map(|x| &line[x * 4..x * 4 + 4]));
+            }
+            let [(left, right), (top, bottom)] = to;
+            let area = RECT {
+                left,
+                top,
+                right: right.max(left),
+                bottom: bottom.max(top),
+            };
+            (area, pixels)
+        });
+        Self { size, sides }
+    }
+}
+
+/// Paints the rim of a panel of glass, the same as `lens` in `glass.hlsl` does. All that can be seen
+/// through it is blurred, so nearly everything can be done with few large pixels.
 pub struct Painter {
     size: (u32, u32),
+    scale: f32,
     /// Length of the large pixels, and how many there are.
     cell: usize,
     grid: (usize, usize),
-    margin: u32,
     kernel: Vec<f32>,
     saturation: f32,
-    places: Vec<Place>,
-    /// What was painted last.
+    sides: [Side; 4],
+    /// For each cell the most of the rim that is above it, of 255. Nothing if the rim does not show it.
+    above: Vec<Option<u8>>,
+    /// What is below each cell, blurred and in stronger colors, and what it was when the rim was
+    /// painted last.
+    seen: Vec<Shade>,
     shown: Vec<Shade>,
-    next: Vec<Shade>,
+    painted: Option<Rim>,
+    /// Of which cells something could be found out the last time, unless some were new then. Those
+    /// around them have to be looked at once more.
+    found: Vec<bool>,
     spare: Vec<Shade>,
-    /// The most of the desktop that shows anywhere.
+    /// How much of the desktop shows, and what the color of the glass adds to it.
     clearness: f32,
+    color: Shade,
+}
+
+/// The panel on the screen, now and the last time, and what was drawn on it, which is above everything
+/// else.
+pub struct View<'a> {
+    pub screen: &'a Pixels,
+    pub before: Option<&'a Pixels>,
+    pub page: &'a Pixels,
+}
+
+fn constants(lens: &Lens, scale: f32, size: (u32, u32)) -> Constants {
+    let mapping = Mapping {
+        factor: scale,
+        x: 0.0,
+        y: 0.0,
+        clip: whole(size),
+        opacity: 1.0,
+    };
+    Constants::new(lens, &mapping)
 }
 
 impl Painter {
-    pub fn new(lens: &Lens, scale: f32, size: (u32, u32), margin: u32) -> Self {
-        let mapping = Mapping {
-            factor: scale,
-            x: 0.0,
-            y: 0.0,
-            clip: whole(size),
-            opacity: 1.0,
-        };
-        let constants = Constants::new(lens, &mapping);
+    pub fn new(lens: &Lens, scale: f32, size: (u32, u32)) -> Self {
+        let constants = constants(lens, scale, size);
         let sigma = constants.frost_blur * constants.unit;
         let cell = ((sigma / 2.5) as usize).clamp(1, LARGEST_CELL);
-        let length = |length: u32| (length + 2 * margin).div_ceil(cell as u32) as usize;
-        let grid = (length(size.0), length(size.1));
+        let grid = [size.0, size.1].map(|length| length.div_ceil(cell as u32) as usize);
         let sigma = sigma / cell as f32;
         let reach = (2.5 * sigma).ceil() as i32;
         let weight = |at: i32| (-0.5 * (at as f32 / sigma).powi(2)).exp();
         let total: f32 = (-reach..=reach).map(weight).sum();
         let kernel = (-reach..=reach).map(|at| weight(at) / total).collect();
-        let mut places = Vec::with_capacity(size.0 as usize * size.1 as usize);
-        for y in 0..size.1 {
-            for x in 0..size.0 {
-                let pixel = [x as f32 + 0.5, y as f32 + 0.5];
-                places.push(constants.place(pixel, |[x, y]| {
-                    let at = |place: f32, count: usize| {
-                        let place = (place + margin as f32) / cell as f32 - 0.5;
-                        let place = place.clamp(0.0, (count - 1) as f32 - 0.004);
-                        (place as usize, (place.fract() * 255.0).round() as u8)
-                    };
-                    let ((column, right), (row, below)) = (at(x, grid.0), at(y, grid.1));
-                    ((row * grid.0 + column) as u32, right, below)
-                }));
+        let find = |[x, y]: [f32; 2]| {
+            let at = |place: f32, count: usize| {
+                let place = place / cell as f32 - 0.5;
+                let place = place.clamp(0.0, (count - 1) as f32 - 0.004);
+                (place as usize, (place.fract() * 255.0).round() as u8)
+            };
+            let ((column, right), (row, below)) = (at(x, grid[0]), at(y, grid[1]));
+            ((row * grid[0] + column) as u32, right, below)
+        };
+        let side = |area: RECT| {
+            let rows = area.top..area.bottom;
+            let pixels = rows.flat_map(|y| (area.left..area.right).map(move |x| (x, y)));
+            let place = |(x, y)| constants.place([x as f32 + 0.5, y as f32 + 0.5], find);
+            Side {
+                area,
+                places: pixels.map(place).collect(),
+            }
+        };
+        let sides = constants.rim(size).map(side);
+        let mut above: Vec<Option<u8>> = vec![None; grid[0] * grid[1]];
+        for place in sides.iter().flat_map(|side| &side.places) {
+            if place.alpha > 0 {
+                let at = place.cell as usize;
+                for at in [at, at + 1, at + grid[0], at + grid[0] + 1] {
+                    above[at] = Some(0);
+                }
             }
         }
-        Self {
+        for Side { area, places } in &sides {
+            let row = (area.right - area.left).max(1) as usize;
+            for (index, place) in places.iter().enumerate() {
+                let (x, y) = (
+                    area.left as usize + index % row,
+                    area.top as usize + index / row,
+                );
+                if let Some(most) = &mut above[y / cell * grid[0] + x / cell] {
+                    *most = place.alpha.max(*most);
+                }
+            }
+        }
+        for (at, above) in above.iter_mut().enumerate() {
+            let middle =
+                [at % grid[0], at / grid[0]].map(|place| (place as f32 + 0.5) * cell as f32);
+            let (_, distance) = constants.inside(middle);
+            // Beside its round corners the panel is not there.
+            if above.is_some() && distance * constants.unit > -(cell as f32) {
+                *above = Some(u8::MAX);
+            }
+        }
+        let mut painter = Self {
             size,
+            scale,
             cell,
-            grid,
-            margin,
+            grid: (grid[0], grid[1]),
             kernel,
             saturation: constants.saturation,
-            places,
+            sides,
+            above,
+            seen: Vec::new(),
             shown: Vec::new(),
-            next: Vec::new(),
+            painted: None,
+            found: Vec::new(),
             spare: Vec::new(),
-            clearness: 1.0 - constants.tint,
+            clearness: 0.0,
+            color: unsafe { _mm_setzero_ps() },
+        };
+        painter.set_color(lens);
+        painter
+    }
+
+    pub fn fits(&self, scale: f32, size: (u32, u32)) -> bool {
+        (self.scale, self.size) == (scale, size)
+    }
+
+    /// Paints with another color from now on, and returns whether it is one.
+    pub fn set_color(&mut self, lens: &Lens) -> bool {
+        let Color { r, g, b, .. } = lens.color;
+        let [r, g, b] = [r, g, b].map(|value| value * lens.tint * 255.0);
+        let (color, clearness) = (unsafe { _mm_setr_ps(b, g, r, 0.0) }, 1.0 - lens.tint);
+        let is_same = unsafe { _mm_movemask_ps(_mm_cmpneq_ps(color, self.color)) } == 0;
+        if is_same && clearness == self.clearness {
+            return false;
+        }
+        (self.color, self.clearness) = (color, clearness);
+        true
+    }
+
+    /// Looks at what is below the panel, and returns whether the rim looks different with it than it
+    /// did when it was painted last. There are as many `pixels` as the panel has.
+    pub fn look(&mut self, pixels: &Pixels) -> bool {
+        self.found.clear();
+        self.gather(pixels);
+        self.blur();
+        self.has_changed()
+    }
+
+    fn has_changed(&self) -> bool {
+        if self.shown.len() != self.seen.len() {
+            return true;
+        }
+        unsafe {
+            let least = VISIBLE / self.clearness.max(0.001);
+            let mut cells = self.shown.iter().zip(&self.seen);
+            cells.any(|(one, other)| differs(*one, *other, least))
         }
     }
 
-    /// Looks at `desktop`, and returns whether the panel looks different with it than it did when it
-    /// was painted last.
-    pub fn look(&mut self, desktop: &Desktop) -> bool {
+    /// The same for what is seen in the panel itself. The compositor has blurred and colored that
+    /// already, so only what was drawn above it has to be taken away. Where that lets nothing through,
+    /// or where `is_free` says that something else is above, it stays as it was if nothing has changed
+    /// around that, and is guessed otherwise.
+    pub fn look_through(&mut self, view: &View, is_free: impl Fn(RECT) -> bool) -> bool {
+        let (columns, rows) = self.grid;
+        if self.seen.len() != columns * rows || self.clearness < 0.02 {
+            return false;
+        }
         unsafe {
-            debug_assert_eq!(desktop.margin, self.margin);
-            self.gather(&desktop.pixels);
-            self.blur();
-            if self.shown.len() != self.next.len() {
-                return true;
+            let (zero, one) = (_mm_setzero_ps(), _mm_set1_ps(1.0));
+            let (clearness, own) = (_mm_set1_ps(self.clearness), self.color);
+            let color_of = move |seen: Shade| {
+                let color = _mm_add_ps(_mm_mul_ps(seen, clearness), own);
+                _mm_min_ps(color, _mm_set1_ps(255.0))
+            };
+            // The last part counts the cells of which something is known.
+            let counted = |shade: Shade| {
+                let high = _mm_unpackhi_ps(shade, one);
+                _mm_shuffle_ps::<0b01_00_01_00>(shade, high)
+            };
+            let mut found = vec![zero; columns * rows];
+            let mut before = vec![zero; columns * rows];
+            let mut has_changed = false;
+            let last = view.before.filter(|_| self.found.len() == self.seen.len());
+            self.found.resize(self.seen.len(), false);
+            for (at, above) in self.above.iter().enumerate() {
+                let Some(above) = above.filter(|above| *above <= FADED) else {
+                    continue;
+                };
+                let (left, top) = (at % columns * self.cell, at / columns * self.cell);
+                let area = RECT {
+                    left: left as i32,
+                    top: top as i32,
+                    right: (left + self.cell).min(self.size.0 as usize) as i32,
+                    bottom: (top + self.cell).min(self.size.1 as usize) as i32,
+                };
+                // Mostly it is only the caret that has changed.
+                if last.is_some_and(|last| is_same(last, view.screen, area)) {
+                    if self.found[at] {
+                        let known = counted(color_of(self.seen[at]));
+                        (before[at], found[at]) = (known, known);
+                    }
+                    continue;
+                }
+                let rim = self.painted.as_ref().filter(|_| above > 0);
+                let color = uncover(view, rim, area).filter(|_| is_free(area));
+                self.found[at] = color.is_some();
+                let Some((color, center)) = color else {
+                    continue;
+                };
+                // What was found is not from the middle of the cell, and next to an edge that makes
+                // more of a difference than many changes do.
+                let known = color_of(self.seen[at]);
+                let there = color_of(self.seen_at(at, center));
+                let color = _mm_add_ps(known, _mm_sub_ps(color, there));
+                let color = _mm_max_ps(_mm_min_ps(color, _mm_set1_ps(255.0)), zero);
+                let is_other = differs(color, known, UNSURE);
+                has_changed |= is_other;
+                before[at] = counted(known);
+                found[at] = counted(if is_other { color } else { known });
             }
-            let least = _mm_set1_ps(VISIBLE / self.clearness.max(0.001));
-            self.shown.iter().zip(&self.next).any(|(one, other)| {
-                let differs = _mm_sub_ps(*one, *other);
-                let differs = _mm_max_ps(differs, _mm_sub_ps(_mm_setzero_ps(), differs));
-                _mm_movemask_ps(_mm_cmpge_ps(differs, least)) != 0
-            })
+            if !has_changed {
+                return false;
+            }
+            self.found.clear();
+            self.guess(&mut found, &mut before);
+            let part = _mm_set1_ps(1.0 / self.clearness);
+            for (at, seen) in self.seen.iter_mut().enumerate() {
+                let (found, before) = (found[at], before[at]);
+                if self.above[at].is_none() || weight(found) <= 0.0 {
+                    continue;
+                }
+                let known = color_of(*seen);
+                let change = _mm_sub_ps(found, before);
+                let far = away(change);
+                let far = _mm_max_ps(far, _mm_shuffle_ps::<0b11_00_00_01>(far, far));
+                let far = _mm_max_ss(far, _mm_shuffle_ps::<0b11_10_01_10>(far, far));
+                let is_other = smooth(4.0, 24.0, _mm_cvtss_f32(far));
+                // Where it is known, this comes to the same.
+                let near = _mm_add_ps(known, change);
+                let other = _mm_mul_ps(_mm_sub_ps(found, near), _mm_set1_ps(is_other));
+                let color = _mm_add_ps(near, other);
+                // Brighter than the screen can be, or no different.
+                if differs(color, known, 0.1) {
+                    let light = _mm_mul_ps(_mm_sub_ps(color, own), part);
+                    *seen = _mm_max_ps(light, zero);
+                }
+            }
+        }
+        self.has_changed()
+    }
+
+    /// What is known of a place in a cell. The colors go on evenly from one cell to the next, and
+    /// beyond those that the rim shows as they do before them.
+    unsafe fn seen_at(&self, at: usize, center: [f32; 2]) -> Shade {
+        let (columns, rows) = self.grid;
+        let mut color = self.seen[at];
+        for (place, count, step, center) in [
+            (at % columns, columns, 1, center[0]),
+            (at / columns, rows, columns, center[1]),
+        ] {
+            let away = center / self.cell as f32 - 0.5 - place as f32;
+            let is_known = |at: &usize| self.above[*at].is_some();
+            let before = (place > 0).then(|| at - step).filter(is_known);
+            let after = (place + 1 < count).then(|| at + step).filter(is_known);
+            let (from, to) = match (before, after) {
+                (Some(before), _) if away < 0.0 => (before, at),
+                (_, Some(after)) => (at, after),
+                (Some(before), None) => (before, at),
+                (None, None) => continue,
+            };
+            unsafe {
+                let change = _mm_sub_ps(self.seen[to], self.seen[from]);
+                color = _mm_add_ps(color, _mm_mul_ps(change, _mm_set1_ps(away)));
+            }
+        }
+        color
+    }
+
+    /// Fills the cells of which nothing is known from those around them, the nearest if possible.
+    /// Behind that, the last part of every cell that has a value is 1.
+    unsafe fn guess(&mut self, found: &mut [Shade], before: &mut [Shade]) {
+        let is_open = |found: &[Shade]| {
+            let mut cells = found.iter().zip(&self.above);
+            cells.any(|(cell, above)| above.is_some() && unsafe { weight(*cell) } <= 0.0)
+        };
+        let known: [Vec<Shade>; 2] = [found.to_vec(), before.to_vec()];
+        for reach in [2, 6, 18, 60, 200] {
+            if !is_open(found) {
+                return;
+            }
+            let mut wide = known.clone();
+            for cells in &mut wide {
+                unsafe { spread(cells, &mut self.spare, self.grid, reach) };
+            }
+            for at in 0..found.len() {
+                unsafe {
+                    let share = weight(wide[0][at]);
+                    if weight(found[at]) <= 0.0 && share > 1e-4 {
+                        let part = _mm_set1_ps(1.0 / share);
+                        found[at] = _mm_mul_ps(wide[0][at], part);
+                        before[at] = _mm_mul_ps(wide[1][at], part);
+                    }
+                }
+            }
         }
     }
 
     /// Averages the pixels of each cell.
     fn gather(&mut self, pixels: &Pixels) {
+        debug_assert_eq!((pixels.width, pixels.height), self.size);
         unsafe {
-            let columns = self.grid.0;
+            let (columns, cell) = (self.grid.0, self.cell);
             let row = pixels.width as usize * 4;
-            self.next.clear();
+            self.seen.clear();
             let mut sums = vec![_mm_setzero_si128(); columns];
-            for lines in pixels.data.chunks(row * self.cell) {
+            for lines in pixels.data.chunks(row * cell).take(self.grid.1) {
                 sums.fill(_mm_setzero_si128());
                 for line in lines.chunks_exact(row) {
-                    for (sum, part) in sums.iter_mut().zip(line.chunks(4 * self.cell)) {
+                    for (sum, part) in sums.iter_mut().zip(line.chunks(4 * cell)) {
                         for pixel in part.as_chunks().0 {
                             *sum = _mm_add_epi16(*sum, widen(*pixel));
                         }
@@ -163,22 +462,18 @@ impl Painter {
                 }
                 let height = lines.len() / row;
                 // The last ones can be narrower.
-                let last = pixels.width as usize - (columns - 1) * self.cell;
+                let last = pixels.width as usize - (columns - 1) * cell;
                 for (column, sum) in sums.iter().enumerate() {
-                    let width = if column + 1 == columns {
-                        last
-                    } else {
-                        self.cell
-                    };
+                    let width = if column + 1 == columns { last } else { cell };
                     let share = _mm_set1_ps(1.0 / (width * height) as f32);
                     let sum = _mm_unpacklo_epi16(*sum, _mm_setzero_si128());
-                    self.next.push(_mm_mul_ps(_mm_cvtepi32_ps(sum), share));
+                    self.seen.push(_mm_mul_ps(_mm_cvtepi32_ps(sum), share));
                 }
             }
         }
     }
 
-    /// Blurs `next` and makes its colors stronger.
+    /// Blurs what was gathered and makes its colors stronger.
     fn blur(&mut self) {
         unsafe {
             let (columns, rows) = self.grid;
@@ -188,7 +483,7 @@ impl Painter {
             };
             self.spare.clear();
             self.spare.resize(columns * rows, _mm_setzero_ps());
-            let lines = self.next.chunks_exact(columns);
+            let lines = self.seen.chunks_exact(columns);
             for (from, to) in lines.zip(self.spare.chunks_exact_mut(columns)) {
                 for (at, to) in to.iter_mut().enumerate() {
                     for (step, weight) in self.kernel.iter().enumerate() {
@@ -197,9 +492,9 @@ impl Painter {
                     }
                 }
             }
-            let [b, g, r, more] =
-                [0.0722, 0.7152, 0.2126, self.saturation].map(|value| _mm_set1_ps(value));
-            for (row, to) in self.next.chunks_exact_mut(columns).enumerate() {
+            let [r, g, b] = GRAY.map(|value| _mm_set1_ps(value));
+            let more = _mm_set1_ps(self.saturation);
+            for (row, to) in self.seen.chunks_exact_mut(columns).enumerate() {
                 to.fill(_mm_setzero_ps());
                 for (step, weight) in self.kernel.iter().enumerate() {
                     let place = (row + step).saturating_sub(reach).min(rows - 1) * columns;
@@ -219,36 +514,144 @@ impl Painter {
         }
     }
 
-    /// Paints the panel above what [`look`](Self::look) has seen.
-    pub fn paint(&mut self) -> Pixels {
-        unsafe {
-            std::mem::swap(&mut self.shown, &mut self.next);
-            let (cells, columns) = (&self.shown, self.grid.0);
-            let part = |value: f32, of: f32| _mm_set1_ps(value * (1.0 / of));
+    /// Paints the rim above what [`look`](Self::look) has seen.
+    pub fn paint(&mut self) -> Rim {
+        self.shown.clone_from(&self.seen);
+        let (cells, columns) = (&self.shown, self.grid.0);
+        let (clearness, color) = (unsafe { _mm_set1_ps(self.clearness) }, self.color);
+        let paint = |side: &Side| unsafe {
+            let part = |value: u8| _mm_set1_ps(f32::from(value) * (1.0 / 255.0));
             let mix = |from: Shade, to: Shade, much: Shade| {
                 _mm_add_ps(from, _mm_mul_ps(_mm_sub_ps(to, from), much))
             };
-            let mut data = vec![0; self.places.len() * 4];
-            for (pixel, place) in data.as_chunks_mut::<4>().0.iter_mut().zip(&self.places) {
+            let mut data = vec![0; side.places.len() * 4];
+            for (pixel, place) in data.as_chunks_mut::<4>().0.iter_mut().zip(&side.places) {
+                if place.alpha == 0 {
+                    continue;
+                }
                 let at = place.cell as usize;
                 let (above, below) = (&cells[at..at + 2], &cells[at + columns..at + columns + 2]);
-                let right = part(place.right.into(), 255.0);
+                let right = part(place.right);
                 let above = mix(above[0], above[1], right);
                 let below = mix(below[0], below[1], right);
-                let seen = mix(above, below, part(place.below.into(), 255.0));
-                let color = _mm_unpacklo_epi16(widen(place.color), _mm_setzero_si128());
-                let seen = _mm_mul_ps(seen, part(place.share.into(), 65535.0));
-                // This rounds, and ends at 0 and 255.
-                let value = _mm_cvtps_epi32(_mm_add_ps(seen, _mm_cvtepi32_ps(color)));
+                let seen = mix(above, below, part(place.below));
+                let seen = _mm_add_ps(_mm_mul_ps(seen, clearness), color);
+                // This rounds, and ends at 255 before the opacity is applied.
+                let seen = _mm_min_ps(seen, _mm_set1_ps(255.0));
+                let value = _mm_cvtps_epi32(_mm_mul_ps(seen, part(place.alpha)));
                 let value = _mm_packs_epi32(value, value);
                 *pixel = _mm_cvtsi128_si32(_mm_packus_epi16(value, value)).to_le_bytes();
-                pixel[3] = 255;
+                pixel[3] = place.alpha;
             }
-            Pixels {
-                width: self.size.0,
-                height: self.size.1,
-                data,
+            (side.area, data)
+        };
+        let rim = Rim {
+            size: self.size,
+            sides: self.sides.each_ref().map(paint),
+        };
+        self.painted = Some(rim.clone());
+        rim
+    }
+}
+
+/// How far from zero these are.
+unsafe fn away(values: Shade) -> Shade {
+    unsafe { _mm_max_ps(values, _mm_sub_ps(_mm_setzero_ps(), values)) }
+}
+
+/// Whether any of the three colors does by at least so much. The last part is none of them.
+unsafe fn differs(one: Shade, other: Shade, least: f32) -> bool {
+    unsafe {
+        let differs = away(_mm_sub_ps(one, other));
+        _mm_movemask_ps(_mm_cmpge_ps(differs, _mm_set1_ps(least))) & 0b111 != 0
+    }
+}
+
+unsafe fn weight(cell: Shade) -> f32 {
+    unsafe { _mm_cvtss_f32(_mm_shuffle_ps::<0b11_11_11_11>(cell, cell)) }
+}
+
+fn is_same(one: &Pixels, other: &Pixels, area: RECT) -> bool {
+    (area.top..area.bottom).all(|y| {
+        let at = |x: i32| (y as usize * one.width as usize + x as usize) * 4;
+        let line = at(area.left)..at(area.right);
+        one.data[line.clone()] == other.data[line]
+    })
+}
+
+/// The color below what was drawn in an area, unless that hides it. `rim` is there if some of it is in
+/// between. The pixels are a mixture of all that, and of those that let more through more is known. Also
+/// returns where the middle of those is.
+fn uncover(view: &View, rim: Option<&Rim>, area: RECT) -> Option<(Shade, [f32; 2])> {
+    let row = view.page.width as usize * 4;
+    let (mut sum, mut total, mut count, mut center) = ([0; 3], 0, 0, [0; 2]);
+    // What is blurred is nearly the same in all of them, so half of them each way are enough.
+    for y in (area.top..area.bottom).step_by(2) {
+        for x in (area.left..area.right).step_by(2) {
+            let at = y as usize * row + x as usize * 4;
+            let (shown, drawn) = (&view.screen.data[at..at + 4], &view.page.data[at..at + 4]);
+            let mut clear = 255 - i32::from(drawn[3]);
+            count += 1;
+            if clear < CLEAR.0 {
+                continue;
             }
+            let mut left = [0, 1, 2].map(|part| i32::from(shown[part]) - i32::from(drawn[part]));
+            if let Some(rim) = rim.and_then(|rim| rim.pixel(x, y)) {
+                for part in 0..3 {
+                    left[part] -= (i32::from(rim[part]) * clear + 127) / 255;
+                }
+                clear = (clear * (255 - i32::from(rim[3])) + 127) / 255;
+            }
+            for part in 0..3 {
+                sum[part] += left[part] * clear;
+            }
+            let weight = clear * clear;
+            total += weight;
+            center[0] += (x - area.left) * weight;
+            center[1] += (y - area.top) * weight;
+        }
+    }
+    let is_seen = total as f32 > CLEAR.1 * (count * 255 * 255) as f32;
+    is_seen.then(|| {
+        let [blue, green, red] = sum.map(|part| part as f32 * 255.0 / total as f32);
+        let [x, y] = center.map(|part| part as f32 / total as f32 + 0.5);
+        let center = [area.left as f32 + x, area.top as f32 + y];
+        (unsafe { _mm_setr_ps(blue, green, red, 0.0) }, center)
+    })
+}
+
+/// Averages each cell with all of those up to `reach` away from it. Beyond the edges is nothing.
+unsafe fn spread(
+    cells: &mut [Shade],
+    spare: &mut Vec<Shade>,
+    (columns, rows): (usize, usize),
+    reach: usize,
+) {
+    unsafe {
+        let share = _mm_set1_ps(1.0 / (2 * reach + 1) as f32);
+        spare.clear();
+        spare.resize(cells.len(), _mm_setzero_ps());
+        let line = |cells: &[Shade], to: &mut [Shade], start: usize, step: usize, length| {
+            let at = |place: usize| start + place * step;
+            let mut sum = _mm_setzero_ps();
+            for place in 0..reach.min(length) {
+                sum = _mm_add_ps(sum, cells[at(place)]);
+            }
+            for place in 0..length {
+                if place + reach < length {
+                    sum = _mm_add_ps(sum, cells[at(place + reach)]);
+                }
+                if place > reach {
+                    sum = _mm_sub_ps(sum, cells[at(place - reach - 1)]);
+                }
+                to[at(place)] = _mm_mul_ps(sum, share);
+            }
+        };
+        for row in 0..rows {
+            line(cells, spare, row * columns, 1, columns);
+        }
+        for column in 0..columns {
+            line(spare, cells, column, columns, rows);
         }
     }
 }
@@ -263,69 +666,130 @@ fn widen(pixel: [u8; 4]) -> __m128i {
     }
 }
 
+fn smooth(from: f32, to: f32, at: f32) -> f32 {
+    let t = ((at - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 impl Constants {
-    /// What a pixel shows, as `lens` in `glass.hlsl` has it for glass without any light on it.
-    /// `find` tells where a point is in the blurred picture.
-    fn place(&self, pixel: [f32; 2], find: impl Fn([f32; 2]) -> (u32, u8, u8)) -> Place {
-        let smooth = |from: f32, to: f32, at: f32| {
-            let t = ((at - from) / (to - from)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
+    /// How far a pixel is from the middle of the glass, and from its edge.
+    fn inside(&self, pixel: [f32; 2]) -> ([f32; 2], f32) {
         let local = [0, 1].map(|axis| (pixel[axis] - self.center[axis]) / self.unit);
         let corner = [0, 1].map(|axis| local[axis].abs() - self.half[axis] + self.radius);
         let distance = corner[0].max(0.0).hypot(corner[1].max(0.0))
             + corner[0].max(corner[1]).min(0.0)
             - self.radius;
+        (local, distance)
+    }
+
+    /// How deep the bend reaches, in design units.
+    fn depth(&self) -> f32 {
+        self.half[0].min(self.half[1]) * self.edge_band / 0.35
+    }
+
+    /// The areas around the glass in which it bends enough to be seen: above, below, and beside them.
+    fn rim(&self, (width, height): (u32, u32)) -> [RECT; 4] {
+        // Where `place` reaches the smallest bend, solved for the distance.
+        let length = |bend: f32, most: i32| {
+            let least = BENDS.0 * self.css_pixel / bend.max(1e-3);
+            let part = 1.0 - least.min(1.0).powf(1.0 / self.bend_curve);
+            let length = (part * self.depth()).max(self.radius) * self.unit;
+            (length.ceil() as i32 + 1).min(most / 2)
+        };
+        let (right, bottom) = (width as i32, height as i32);
+        // In the corners it bends both ways.
+        let most = self.radial[0].max(self.radial[1]);
+        let (across, down) = (length(most, right), length(most, bottom));
+        let area = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        [
+            area(0, 0, right, down),
+            area(0, bottom - down, right, bottom),
+            area(0, down, across, bottom - down),
+            area(right - across, down, right, bottom - down),
+        ]
+    }
+
+    /// What a pixel shows, as `lens` in `glass.hlsl` has it for glass without any light on it.
+    /// `find` tells where a point is in the blurred picture.
+    fn place(&self, pixel: [f32; 2], find: impl Fn([f32; 2]) -> (u32, u8, u8)) -> Place {
+        let (local, distance) = self.inside(pixel);
         let soft = (self.device_pixel * 0.75).max(1e-4);
         let mask = 1.0 - smooth(-soft, soft, distance);
-        let least = self.half[0].min(self.half[1]);
-        let ratio = 1.0 - distance.abs() / (least * self.edge_band / 0.35);
-        let k = ratio.clamp(0.0, 1.0).powf(self.bend_curve)
-            * (1.0 - smooth(-0.5 * self.css_pixel, 1.5 * self.css_pixel, distance));
+        let ratio = (1.0 - distance.abs() / self.depth()).clamp(0.0, 1.0);
+        let strength = ratio.powf(self.bend_curve);
+        let k = strength * (1.0 - smooth(-0.5 * self.css_pixel, 1.5 * self.css_pixel, distance));
         let far = local[0].hypot(local[1]).max(1e-4);
-        let (cell, right, below) = find([0, 1].map(|axis| {
-            let bend = -local[axis] / far * k * self.radial[axis];
-            self.center[axis] + (local[axis] + bend) * self.unit
-        }));
-        let mut share = 1.0 - self.tint;
-        let mut color = self.color.map(|value| value * self.tint);
-        let mut cover = |with: [f32; 3], much: f32| {
-            share *= 1.0 - much;
-            color = [0, 1, 2].map(|at| color[at] * (1.0 - much) + with[at] * much);
-        };
+        let way = [0, 1].map(|axis| -local[axis] / far * self.radial[axis]);
+        let (cell, right, below) =
+            find([0, 1].map(|axis| self.center[axis] + (local[axis] + way[axis] * k) * self.unit));
+        let bend = way[0].hypot(way[1]) * strength;
+        let (from, to) = (BENDS.0 * self.css_pixel, BENDS.1 * self.css_pixel);
+        Place {
+            cell,
+            right,
+            below,
+            alpha: (mask * smooth(from, to, bend) * 255.0).round() as u8,
+        }
+    }
+
+    /// The lines around the glass at a pixel, above as much of its color as `opacity` says.
+    fn veil(&self, pixel: [f32; 2], opacity: f32) -> [u8; 4] {
+        let (_, distance) = self.inside(pixel);
+        let soft = (self.device_pixel * 0.75).max(1e-4);
+        let mut share = 1.0 - opacity;
+        let mut color = self.color.map(|value| value * opacity);
         for (line, width) in [
             (self.border, self.border_width),
             (self.outline, self.outline_width),
         ] {
             if width >= 1e-4 {
                 let much = smooth(-width - soft, -width + soft, distance) * line[3];
-                cover([line[0], line[1], line[2]], much);
+                share *= 1.0 - much;
+                color = [0, 1, 2].map(|at| color[at] * (1.0 - much) + line[at] * much);
             }
         }
-        // Outside of it is nothing but its color, and corners are cut out later.
-        cover(self.color, 1.0 - mask);
-        let [r, g, b] = color.map(|value| (value * 255.0).round() as u8);
-        Place {
-            cell,
-            right,
-            below,
-            share: (share * 65535.0).round() as u16,
-            color: [b, g, r, 0],
-        }
+        let [r, g, b] = color;
+        [b, g, r, 1.0 - share].map(|value| (value * 255.0).round() as u8)
     }
 }
 
-/// What the panel should be painted for.
+/// The lines around a panel of glass, above as much of its color as `opacity` says. Its corners are not
+/// round yet.
+pub fn paint_veil(lens: &Lens, opacity: f32, scale: f32, size: (u32, u32)) -> Pixels {
+    let constants = constants(lens, scale, size);
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let at = |x: usize, y: usize| constants.veil([x as f32 + 0.5, y as f32 + 0.5], opacity);
+    // Further inside, all of it looks the same.
+    let lines = constants.border_width.max(constants.outline_width) + 2.0 * constants.device_pixel;
+    let edge = (lines.max(constants.radius) * constants.unit).ceil() as usize + 1;
+    let middle = at(width / 2, height / 2);
+    let mut data = middle.repeat(width * height);
+    for (y, row) in data.chunks_exact_mut(width * 4).enumerate() {
+        let is_edge = y < edge || y + edge >= height;
+        let ends = if is_edge { width } else { edge.min(width) };
+        for x in (0..ends).chain(width.saturating_sub(ends)..width) {
+            row[x * 4..x * 4 + 4].copy_from_slice(&at(x, y));
+        }
+    }
+    Pixels {
+        width: size.0,
+        height: size.1,
+        data,
+    }
+}
+
+/// What the rim should be painted for.
 #[derive(Clone)]
 pub struct Wish {
-    /// Comes back with each picture.
-    pub ticket: u64,
     pub panel: HWND,
     /// Belongs to the panel and is below it.
     pub shadow: Option<HWND>,
-    /// Where the panel is, and the screen that it is on.
     pub area: RECT,
-    pub screen: RECT,
     pub lens: Lens,
     pub scale: f32,
 }
@@ -333,378 +797,273 @@ pub struct Wish {
 // Windows can be asked about from every thread.
 unsafe impl Send for Wish {}
 
-/// The panel above what was below it just now.
-pub struct Picture {
-    pub ticket: u64,
-    pub screen: Screen,
-    pub panel: Pixels,
+/// What was drawn on the panel, as long as that is what the screen shows.
+#[derive(Default)]
+struct Page {
+    pixels: Pixels,
+    /// Since when, and which one it is.
+    since: Option<Instant>,
+    number: u64,
 }
 
 #[derive(Default)]
 struct State {
     wish: Option<Wish>,
-    /// The last one, until the panel takes it.
-    picture: Option<Picture>,
-    /// Nothing has changed since then for a while.
-    rests: bool,
-    /// The thread, once it can be woken.
-    thread: u32,
+    /// When it changed last, and whether something has happened after which much may look different.
+    moved: Option<Instant>,
+    hurries: bool,
+    /// Something of this is new.
+    is_new: bool,
+    /// The last rim until the panel takes it, and when it did that.
+    rim: Option<Rim>,
+    taken: Option<Instant>,
     ends: bool,
-    has_failed: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    page: Mutex<Page>,
+    news: Condvar,
 }
 
 /// The thread that watches the desktop, as the panel sees it.
 pub struct Watch {
-    state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(|error| error.into_inner())
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 impl Watch {
-    /// With several screens, Windows can crash the process that asks for pictures in this way.
-    pub fn is_possible() -> bool {
-        unsafe { GetSystemMetrics(SM_CMONITORS) == 1 }
-    }
-
-    pub fn start() -> Self {
-        let state = Arc::new(Mutex::new(State::default()));
-        let shared = Arc::clone(&state);
-        let thread = std::thread::spawn(move || {
-            if watch(&shared).is_err() {
-                lock(&shared).has_failed = true;
-            }
+    /// `begun` has painted the rim of a panel in this area already.
+    pub fn start(begun: Option<(Painter, RECT)>) -> Self {
+        let shared = Arc::new(Shared::default());
+        let thread = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || watch(&shared, begun)
         });
         Self {
-            state,
+            shared,
             thread: Some(thread),
         }
     }
 
     /// Goes on with something else, or waits.
     pub fn follow(&self, wish: Option<Wish>) {
-        let mut state = lock(&self.state);
-        state.wish = wish;
-        (state.picture, state.rests) = (None, false);
-        wake(&state);
+        let mut state = lock(&self.shared.state);
+        (state.wish, state.moved, state.is_new) = (wish, Some(Instant::now()), true);
+        self.shared.news.notify_one();
     }
 
-    pub fn has_failed(&self) -> bool {
-        lock(&self.state).has_failed
+    /// Looks at once, because something is about to change.
+    pub fn hurry(&self) {
+        let mut state = lock(&self.shared.state);
+        (state.hurries, state.is_new) = (true, true);
+        self.shared.news.notify_one();
     }
 
-    /// The last picture, and whether nothing has changed since then.
-    pub fn next(&self) -> (Option<Picture>, bool) {
-        let mut state = lock(&self.state);
-        (state.picture.take(), std::mem::take(&mut state.rests))
+    /// Something else is drawn on the panel from now on.
+    pub fn forget_page(&self) {
+        lock(&self.shared.page).since = None;
+    }
+
+    /// Tells what is drawn on the panel. It has not changed since the last frame. `copy` brings the
+    /// pixels that were there before up to date.
+    pub fn show_page(&self, copy: impl FnOnce(&mut Pixels) -> crate::win::Result<()>) {
+        let mut page = lock(&self.shared.page);
+        page.since = copy(&mut page.pixels).ok().map(|()| Instant::now());
+        page.number += 1;
+    }
+
+    /// The last rim, if there is a new one.
+    pub fn next(&self) -> Option<Rim> {
+        let mut state = lock(&self.shared.state);
+        let rim = state.rim.take()?;
+        state.taken = Some(Instant::now());
+        Some(rim)
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         {
-            let mut state = lock(&self.state);
-            state.ends = true;
-            wake(&state);
+            let mut state = lock(&self.shared.state);
+            (state.ends, state.is_new) = (true, true);
         }
-        // Its windows have to be gone before the process ends.
+        self.shared.news.notify_one();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-/// A thread that has not begun to wait yet looks at its wish before it does.
-fn wake(state: &State) {
-    if state.thread != 0 {
-        let _ = unsafe { PostThreadMessageW(state.thread, WM_NULL, WPARAM(0), LPARAM(0)) };
-    }
-}
-
-/// Waits until it is woken or the time is over. Windows expects answers from every thread that has
-/// windows.
-fn wait(time: Option<Duration>) {
-    let time = time.map_or(INFINITE, |time| time.as_millis() as u32);
-    unsafe {
-        MsgWaitForMultipleObjectsEx(None, time, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        let mut message = MSG::default();
-        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-            DispatchMessageW(&message);
-        }
-    }
-}
-
-fn watch(shared: &Mutex<State>) -> Result<()> {
+fn watch(shared: &Shared, begun: Option<(Painter, RECT)>) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        // From now on there is a queue for messages.
-        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
-        lock(shared).thread = GetCurrentThreadId();
     }
-    let mut glass: Option<Magnifier> = None;
-    let mut painter: Option<(u64, Painter)> = None;
-    let (mut changed, mut rests) = (Instant::now(), true);
+    let (mut painter, mut at) = begun.unzip();
+    // A picture of what is around the panel while that moves, taken without it.
+    let mut around: Option<Screen> = None;
+    let mut camera = Camera::new();
+    let mut last: Option<(u64, Pixels)> = None;
+    let mut changed = Instant::now();
+    let mut state = lock(&shared.state);
     loop {
         let start = Instant::now();
-        let wish = {
-            let state = lock(shared);
-            if state.ends {
-                return Ok(());
+        if state.ends {
+            return;
+        }
+        state.is_new = false;
+        if std::mem::take(&mut state.hurries) {
+            changed = start;
+        }
+        let Some(wish) = state.wish.clone() else {
+            around = None;
+            state = shared
+                .news
+                .wait_while(state, |state| !state.is_new)
+                .unwrap_or_else(|error| error.into_inner());
+            continue;
+        };
+        let is_moving = |state: &State| state.moved.is_some_and(|at| at.elapsed() < REST);
+        let moves = is_moving(&state);
+        let has_arrived = |at: Option<Instant>| at.is_none_or(|at| at.elapsed() > ARRIVAL);
+        let is_rim_there = state.rim.is_none() && has_arrived(state.taken);
+        drop(state);
+
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = wish.area;
+        let size = ((right - left).max(1) as u32, (bottom - top).max(1) as u32);
+        let painter = match &mut painter {
+            Some(painter) if painter.fits(wish.scale, size) => painter,
+            painter => {
+                at = None;
+                painter.insert(Painter::new(&wish.lens, wish.scale, size))
             }
-            state.wish.clone()
         };
-        let Some(wish) = wish else {
-            wait(None);
-            continue;
-        };
-        // The panel hears later of another screen.
-        if !Watch::is_possible() {
-            glass = None;
-            wait(Some(LONG));
-            continue;
-        }
-        let around = overlap(Screen::seen_in(wish.area), wish.screen);
-        if is_empty(around) {
-            wait(None);
-            continue;
-        }
-        let size = (around.right - around.left, around.bottom - around.top);
-        if glass.as_ref().is_none_or(|glass| glass.size != size) {
-            // Another size would need a new one: this one crashes if its window changes.
-            drop(glass.take());
-            glass = Some(Magnifier::new(size)?);
-        }
-        let Some(magnifier) = &mut glass else {
-            unreachable!("made above");
-        };
-        let is_new = painter
-            .as_ref()
-            .is_none_or(|(ticket, _)| *ticket != wish.ticket);
-        let before = (!is_new).then_some(());
-        let hidden = hidden_for(&wish, around);
-        let taken = magnifier.look(around, &hidden)?;
-        if taken || before.is_none() {
-            let screen = magnifier.screen();
-            let desktop = screen.below(wish.area);
-            let (_, painter) = match &mut painter {
-                Some(painter) if !is_new => painter,
-                painter => {
-                    let RECT {
-                        left,
-                        top,
-                        right,
-                        bottom,
-                    } = wish.area;
-                    let size = ((right - left) as u32, (bottom - top) as u32);
-                    let new = Painter::new(&wish.lens, wish.scale, size, desktop.margin);
-                    painter.insert((wish.ticket, new))
-                }
-            };
-            if painter.look(&desktop) {
-                let picture = Picture {
-                    ticket: wish.ticket,
-                    panel: painter.paint(),
-                    screen,
-                };
-                (changed, rests) = (Instant::now(), false);
-                let mut state = lock(shared);
-                // Meanwhile the panel may be somewhere else.
-                if state
-                    .wish
-                    .as_ref()
-                    .is_some_and(|now| now.ticket == wish.ticket)
-                {
-                    state.picture = Some(picture);
-                    tell(wish.panel);
+        let mut is_new = painter.set_color(&wish.lens);
+        if at != Some(wish.area) {
+            let screens = screen_around(wish.area);
+            if !around
+                .as_ref()
+                .is_some_and(|screen| screen.is_enough(wish.area, screens))
+            {
+                let windows: Vec<HWND> = [Some(wish.panel), wish.shadow]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                // What moves once will move on.
+                around = Screen::capture_without(screens, &windows).ok();
+            }
+            let color = wish.lens.color;
+            let around = around.get_or_insert_with(|| Screen::plain(screens, color));
+            painter.look(&around.below(wish.area));
+            (at, is_new, last) = (Some(wish.area), true, None);
+        } else if !moves {
+            around = None;
+            let page = lock(&shared.page);
+            let number = page.number;
+            let is_there = |page: &Page| page.since.is_some() && has_arrived(page.since);
+            let is_settled = is_rim_there && is_there(&page);
+            drop(page);
+            if is_settled && let Ok(screen) = camera.take(wish.area) {
+                let page = lock(&shared.page);
+                let is_same = page.number == number && is_there(&page);
+                let is_known = last.as_ref().is_some_and(|(before, pixels)| {
+                    *before == number && pixels.data == screen.data
+                });
+                if is_same && !is_known {
+                    let view = View {
+                        screen: &screen,
+                        before: last.as_ref().map(|(_, pixels)| pixels),
+                        page: &page.pixels,
+                    };
+                    let above = Above::new(&wish);
+                    is_new |= painter.look_through(&view, |area| above.lets_see(area));
+                    last = Some((number, screen));
                 }
             }
         }
-        if !rests && changed.elapsed() > REST {
-            rests = true;
-            lock(shared).rests = true;
-            tell(wish.panel);
+        if is_new {
+            changed = Instant::now();
+        }
+        let rim = is_new.then(|| painter.paint());
+
+        // However often it is woken, there is nothing more to see before this.
+        std::thread::sleep(MOVING.saturating_sub(start.elapsed()));
+        state = lock(&shared.state);
+        if rim.is_some() {
+            state.rim = rim;
+            let _ = unsafe { PostMessageW(Some(wish.panel), BELOW, WPARAM(0), LPARAM(0)) };
         }
         let pace = match changed.elapsed() {
+            _ if is_moving(&state) => MOVING,
             time if time < MOMENT => PACES[0],
             time if time < LONG => PACES[1],
             _ => PACES[2],
         };
-        wait(Some(pace.saturating_sub(start.elapsed())));
+        let time = pace.saturating_sub(start.elapsed());
+        (state, _) = shared
+            .news
+            .wait_timeout_while(state, time, |state| !state.is_new)
+            .unwrap_or_else(|error| error.into_inner());
     }
 }
 
-fn tell(panel: HWND) {
-    let _ = unsafe { PostMessageW(Some(panel), BELOW, WPARAM(0), LPARAM(0)) };
+/// What hides parts of the panel: other windows, and the edges of the screen.
+struct Above {
+    panel: RECT,
+    windows: Vec<RECT>,
+    screens: Vec<RECT>,
 }
 
-/// The panel with its shadow and what is above them, such as the words that an input method offers.
-fn hidden_for(wish: &Wish, around: RECT) -> Vec<HWND> {
-    let mut windows: Vec<HWND> = [Some(wish.panel), wish.shadow]
-        .into_iter()
-        .flatten()
-        .collect();
-    let mut window = wish.panel;
-    unsafe {
-        while let Ok(above) = GetWindow(window, GW_HWNDPREV) {
-            let mut area = RECT::default();
-            let is_seen = IsWindowVisible(above).as_bool()
-                && GetWindowRect(above, &mut area).is_ok()
-                && !is_empty(overlap(area, around));
-            if is_seen {
-                windows.push(above);
-            }
-            window = above;
-        }
-    }
-    windows
-}
-
-thread_local! {
-    /// What Windows passed on last.
-    static TAKEN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Takes pictures of the screen without certain windows, which stay visible to everything else that
-/// takes pictures. The magnifier of Windows can do that, and this one is never shown.
-struct Magnifier {
-    host: HWND,
-    window: HWND,
-    size: (i32, i32),
-    area: RECT,
-    hidden: Vec<HWND>,
-    /// The last picture.
-    pixels: Vec<u8>,
-}
-
-impl Magnifier {
-    fn new(size: (i32, i32)) -> Result<Self> {
+impl Above {
+    fn new(wish: &Wish) -> Self {
+        let mut windows = Vec::new();
+        let mut window = wish.panel;
         unsafe {
-            MagInitialize().ok()?;
-            let mut made = Self {
-                host: HWND::default(),
-                window: HWND::default(),
-                size,
-                area: RECT::default(),
-                hidden: Vec::new(),
-                pixels: Vec::new(),
-            };
-            let instance = Some(GetModuleHandleW(None)?.into());
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: GetModuleHandleW(None)?.into(),
-                lpszClassName: w!("XuanMagnifier"),
-                ..Default::default()
-            };
-            RegisterClassW(&class);
-            let style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-            let class = w!("XuanMagnifier");
-            made.host = CreateWindowExW(
-                style, class, None, WS_POPUP, 0, 0, size.0, size.1, None, None, instance, None,
-            )?;
-            made.window = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("Magnifier"),
-                None,
-                WS_CHILD | WS_VISIBLE,
-                0,
-                0,
-                size.0,
-                size.1,
-                Some(made.host),
-                None,
-                instance,
-                None,
-            )?;
-            MagSetImageScalingCallback(made.window, Some(take)).ok()?;
-            Ok(made)
+            // Such as the words that an input method offers.
+            while let Ok(above) = GetWindow(window, GW_HWNDPREV) {
+                let mut area = RECT::default();
+                let _ = GetWindowRect(above, &mut area);
+                let common = overlap(area, wish.area);
+                // What is above all of the panel lets it be seen, as the displays of games and graphics
+                // cards do, or nobody sees the rim anyway.
+                if !is_empty(common) && common != wish.area && is_shown(above) {
+                    windows.push(area);
+                }
+                window = above;
+            }
+        }
+        Self {
+            panel: wish.area,
+            windows,
+            screens: screens_in(wish.area),
         }
     }
 
-    /// Takes a picture, and returns whether it is another one than before.
-    fn look(&mut self, area: RECT, hidden: &[HWND]) -> Result<bool> {
-        let is_same = self.area == area && self.hidden == hidden;
-        unsafe {
-            if self.hidden != hidden {
-                self.hidden = hidden.to_vec();
-                let (count, windows) = (self.hidden.len() as i32, self.hidden.as_mut_ptr());
-                MagSetWindowFilterList(self.window, MW_FILTERMODE_EXCLUDE, count, windows).ok()?;
-            }
-            if !is_same {
-                // It takes effect with the next picture that Windows puts together. Until then
-                // there may still be the one before.
-                self.area = area;
-                MagSetWindowSource(self.window, area).ok()?;
-                let _ = DwmFlush();
-            }
-            TAKEN.with_borrow_mut(Vec::clear);
-            MagSetWindowSource(self.window, area).ok()?;
-        }
-        TAKEN.with_borrow_mut(|taken| {
-            if taken.len() != self.size.0 as usize * self.size.1 as usize * 4 {
-                return Err("无法截取屏幕".into());
-            }
-            let is_new = *taken != self.pixels;
-            std::mem::swap(taken, &mut self.pixels);
-            Ok(is_new)
-        })
-    }
-
-    fn screen(&self) -> Screen {
-        let pixels = Pixels {
-            width: self.size.0 as u32,
-            height: self.size.1 as u32,
-            data: self.pixels.clone(),
+    /// Whether nothing is above this area of the panel.
+    fn lets_see(&self, area: RECT) -> bool {
+        let area = RECT {
+            left: area.left + self.panel.left,
+            top: area.top + self.panel.top,
+            right: area.right + self.panel.left,
+            bottom: area.bottom + self.panel.top,
         };
-        Screen::new(self.area, pixels)
+        let is_on = |screen: &RECT| overlap(area, *screen) == area;
+        self.screens.iter().any(is_on)
+            && self
+                .windows
+                .iter()
+                .all(|above| is_empty(overlap(area, *above)))
     }
-}
-
-impl Drop for Magnifier {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.host.is_invalid() {
-                let _ = DestroyWindow(self.host);
-            }
-            let _ = MagUninitialize();
-        }
-    }
-}
-
-/// Called by Windows with the picture, while it is asked for.
-unsafe extern "system" fn take(
-    _: HWND,
-    source: *mut std::ffi::c_void,
-    header: MAGIMAGEHEADER,
-    _: *mut std::ffi::c_void,
-    _: MAGIMAGEHEADER,
-    _: RECT,
-    _: RECT,
-    _: HRGN,
-) -> BOOL {
-    let (row, stride) = (header.width as usize * 4, header.stride as usize);
-    if source.is_null() || stride < row || header.cbSize < stride * header.height as usize {
-        return false.into();
-    }
-    TAKEN.with_borrow_mut(|taken| {
-        taken.clear();
-        let start = unsafe { source.cast::<u8>().add(header.offset as usize) };
-        for line in 0..header.height as usize {
-            let line = unsafe { std::slice::from_raw_parts(start.add(line * stride), row) };
-            taken.extend_from_slice(line);
-        }
-    });
-    true.into()
-}
-
-extern "system" fn window_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
 #[cfg(test)]
@@ -716,7 +1075,6 @@ mod tests {
     use crate::win::with_private_clipboard;
 
     const SIZE: (u32, u32) = (120, 90);
-    const MARGIN: u32 = 64;
 
     fn glass() -> Lens {
         let settings = Settings {
@@ -728,36 +1086,32 @@ mod tests {
         Theme::new(&settings).panel(whole, 0.6)
     }
 
-    fn gray(shade: u8) -> Desktop {
-        let (width, height) = (SIZE.0 + 2 * MARGIN, SIZE.1 + 2 * MARGIN);
-        Desktop {
-            pixels: Pixels {
-                width,
-                height,
-                data: [shade, shade, shade, 255].repeat((width * height) as usize),
-            },
-            margin: MARGIN,
+    fn gray(shade: u8, (width, height): (u32, u32)) -> Pixels {
+        Pixels {
+            width,
+            height,
+            data: [shade, shade, shade, 255].repeat((width * height) as usize),
         }
     }
 
     #[test]
     fn only_changes_that_can_be_seen_are_painted() {
-        let mut painter = Painter::new(&glass(), 1.0, SIZE, MARGIN);
-        assert!(painter.look(&gray(100)));
+        let mut painter = Painter::new(&glass(), 1.0, SIZE);
+        assert!(painter.look(&gray(100, SIZE)));
         painter.paint();
-        assert!(!painter.look(&gray(100)));
+        assert!(!painter.look(&gray(100, SIZE)));
         // A step of gray is less than one behind the color of the glass.
-        assert!(!painter.look(&gray(101)));
+        assert!(!painter.look(&gray(101, SIZE)));
         // Slow changes add up, because they are compared with what was painted.
-        assert!(!painter.look(&gray(102)) && painter.look(&gray(104)));
+        assert!(!painter.look(&gray(102, SIZE)) && painter.look(&gray(104, SIZE)));
         painter.paint();
         // So does a small thing in strong colors, but not the caret of a text.
-        let mut desktop = gray(104);
+        let mut desktop = gray(104, SIZE);
         let mut fill = |width: u32| {
-            for y in 90..106 {
-                for x in 100..100 + width {
-                    let at = ((y * desktop.pixels.width + x) * 4) as usize;
-                    desktop.pixels.data[at..at + 3].fill(0);
+            for y in 30..46 {
+                for x in 40..40 + width {
+                    let at = ((y * desktop.width + x) * 4) as usize;
+                    desktop.data[at..at + 3].fill(0);
                 }
             }
             painter.look(&desktop)
@@ -769,14 +1123,203 @@ mod tests {
     #[test]
     fn glass_is_as_light_at_every_scale() {
         let shade = |scale: f32| {
-            let mut painter = Painter::new(&glass(), scale, SIZE, MARGIN);
-            painter.look(&gray(255));
-            let panel = painter.paint();
-            let middle = (SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) as usize * 4;
-            panel.data[middle]
+            let mut painter = Painter::new(&glass(), scale, SIZE);
+            painter.look(&gray(255, SIZE));
+            let rim = painter.paint();
+            let mut pixels = rim.sides.iter().flat_map(|(_, data)| data.chunks_exact(4));
+            pixels.find(|pixel| pixel[3] == 255).unwrap()[0]
         };
         for scale in [1.5, 4.0, 4.5, 6.0] {
             assert!(shade(scale).abs_diff(shade(1.0)) <= 1, "{scale}");
+        }
+    }
+
+    /// The panel as the compositor shows it above `desktop`, with `page` and the rim on it. What is
+    /// blurred only changes slowly, so it is taken from the cells.
+    fn compose(painter: &Painter, rim: &Rim, page: &Pixels) -> Pixels {
+        let (width, height) = painter.size;
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                let at = |place: i32, count: usize| {
+                    let place = (place as f32 + 0.5) / painter.cell as f32 - 0.5;
+                    let place = place.clamp(0.0, (count - 1) as f32 - 0.004);
+                    (place as usize, place.fract())
+                };
+                let ((column, right), (row, below)) =
+                    (at(x, painter.grid.0), at(y, painter.grid.1));
+                let cell = |column: usize, row: usize| -> [f32; 4] {
+                    unsafe { std::mem::transmute(painter.seen[row * painter.grid.0 + column]) }
+                };
+                let color: [f32; 4] = unsafe { std::mem::transmute(painter.color) };
+                let rim = rim.pixel(x, y).unwrap_or_default();
+                let start = ((y * width as i32 + x) * 4) as usize;
+                let page = &page.data[start..start + 4];
+                for channel in 0..3 {
+                    let mix = |a: f32, b: f32, much: f32| a + (b - a) * much;
+                    let across = |row| {
+                        mix(
+                            cell(column, row)[channel],
+                            cell(column + 1, row)[channel],
+                            right,
+                        )
+                    };
+                    let seen = mix(across(row), across(row + 1), below);
+                    let mut shown = (seen * painter.clearness + color[channel])
+                        .clamp(0.0, 255.0)
+                        .round();
+                    for over in [&rim[..], page] {
+                        let left = 1.0 - f32::from(over[3]) / 255.0;
+                        shown = (f32::from(over[channel]) + shown * left).round();
+                    }
+                    data.push(shown as u8);
+                }
+                data.push(255);
+            }
+        }
+        Pixels {
+            width,
+            height,
+            data,
+        }
+    }
+
+    /// Rows with text on them, and a picture that hides what is below it.
+    fn page((width, height): (u32, u32)) -> Pixels {
+        let color = |x: u32, y: u32| {
+            let is_row = y % 80 > 8 && x > 12 && x < width - 12;
+            let is_text = is_row && (x / 3 + y / 4).is_multiple_of(3) && y % 80 < 40;
+            match (y / 80, x % 4) {
+                (2, _) if is_row => [40, 90, 140, 255],
+                (_, 0) if is_text => [120, 120, 120, 120],
+                _ if is_text => [245, 245, 245, 255],
+                _ if is_row => [18, 18, 18, 18],
+                _ => [0; 4],
+            }
+        };
+        let places = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        Pixels {
+            width,
+            height,
+            data: places.flat_map(|(x, y)| color(x, y)).collect(),
+        }
+    }
+
+    /// Bright above, dark in the middle, and colorful below.
+    fn scenery(size: (u32, u32), shift: u32) -> Pixels {
+        let color = |x: u32, y: u32| match (y + shift) / 200 % 3 {
+            0 => [240, 240, 240, 255],
+            1 => [40, 30, 30, 255],
+            _ if (x + shift) % 200 < 100 => [200, 120, 30, 255],
+            _ => [60, 180, 220, 255],
+        };
+        let places = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
+        Pixels {
+            width: size.0,
+            height: size.1,
+            data: places.flat_map(|(x, y)| color(x, y)).collect(),
+        }
+    }
+
+    /// The average and the largest difference.
+    fn difference(one: &Rim, other: &Rim) -> (f32, u8) {
+        let (mut sum, mut count, mut most) = (0, 0, 0);
+        for ((_, one), (_, other)) in one.sides.iter().zip(&other.sides) {
+            for (a, b) in one.iter().zip(other) {
+                (sum, count) = (sum + u64::from(a.abs_diff(*b)), count + 1);
+                most = most.max(a.abs_diff(*b));
+            }
+        }
+        (sum as f32 / count as f32, most)
+    }
+
+    #[test]
+    fn what_is_below_is_found_out_from_what_the_panel_lets_through() {
+        let size = (380, 560);
+        for scale in [1.0, 1.5] {
+            let page = page(size);
+            let whole = rect(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);
+            let lens = Lens {
+                area: whole,
+                tint: 0.4,
+                ..glass()
+            };
+            let mut real = Painter::new(&lens, scale, size);
+            real.look(&scenery(size, 0));
+            let mut painter = Painter::new(&lens, scale, size);
+            painter.look(&scenery(size, 0));
+            let mut rim = painter.paint();
+            // Without a change it stays exactly the same, whatever is drawn above it.
+            let screen = compose(&real, &rim, &page);
+            let view = View {
+                screen: &screen,
+                before: None,
+                page: &page,
+            };
+            assert!(!painter.look_through(&view, |_| true));
+
+            // Something else is below now.
+            real.look(&scenery(size, 70));
+            let expected = real.paint();
+            println!("{scale}: {:?} before", difference(&rim, &expected));
+            assert!(difference(&rim, &expected).0 > 8.0);
+            let mut last = None;
+            for _ in 0..5 {
+                let screen = compose(&real, &rim, &page);
+                let view = View {
+                    screen: &screen,
+                    before: last.as_ref(),
+                    page: &page,
+                };
+                painter.look_through(&view, |_| true);
+                rim = painter.paint();
+                last = Some(screen);
+            }
+            let (average, most) = difference(&rim, &expected);
+            println!("{scale}: {average} {most}");
+            assert!(average < 2.0, "{scale}: {average} {most}");
+            // It comes to rest.
+            let screen = compose(&real, &rim, &page);
+            let view = View {
+                screen: &screen,
+                before: None,
+                page: &page,
+            };
+            assert!(!painter.look_through(&view, |_| true));
+            // What is hidden by another window does not count.
+            assert!(!painter.look_through(
+                &View {
+                    screen: &gray(255, size),
+                    before: None,
+                    page: &page,
+                },
+                |_| false
+            ));
+        }
+    }
+
+    #[test]
+    fn a_rim_keeps_its_corners_when_the_panel_gets_another_size() {
+        let mut painter = Painter::new(&glass(), 1.0, (380, 560));
+        painter.look(&gray(200, (380, 560)));
+        let rim = painter.paint();
+        for size in [(380, 560), (500, 400), (381, 700), (320, 560)] {
+            let fitted = rim.fitted(size);
+            let mut painter = Painter::new(&glass(), 1.0, size);
+            painter.look(&gray(200, size));
+            let new = painter.paint();
+            assert_eq!(fitted.size, size);
+            for ((area, one), (other_area, other)) in fitted.sides.iter().zip(&new.sides) {
+                assert_eq!(area, other_area);
+                assert_eq!(one.len(), other.len());
+                let row = (area.right - area.left) as usize * 4;
+                // The first and the last pixels of the first and the last rows.
+                for at in [0, row - 80, one.len() - row, one.len() - 80] {
+                    let (one, other) = (&one[at..at + 80], &other[at..at + 80]);
+                    let most = one.iter().zip(other).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(most.unwrap() <= 12, "{size:?} {at}: {most:?}");
+                }
+            }
         }
     }
 
@@ -785,16 +1328,19 @@ mod tests {
     #[ignore]
     fn the_desktop_is_followed_until_that_ends() {
         with_private_clipboard(|window| {
-            let screen = unsafe {
-                RECT {
-                    right: GetSystemMetrics(SM_CXSCREEN),
-                    bottom: GetSystemMetrics(SM_CYSCREEN),
-                    ..Default::default()
+            let watch = Watch::start(None);
+            let wait = |time: u64| {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(time) {
+                    if let Some(rim) = watch.next() {
+                        println!("a rim after {:.1?}", start.elapsed());
+                        return Some(rim);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
                 }
+                None
             };
-            let watch = Watch::start();
-            // At a corner less can be seen, which needs another magnifier.
-            for (ticket, left, top) in [(1, 300, 200), (2, 700, 300), (3, 0, 0), (4, 301, 200)] {
+            for (left, top) in [(300, 200), (700, 300), (-20, 0), (301, 200)] {
                 let area = RECT {
                     left,
                     top,
@@ -802,30 +1348,18 @@ mod tests {
                     bottom: top + SIZE.1 as i32,
                 };
                 watch.follow(Some(Wish {
-                    ticket,
                     panel: window,
                     shadow: None,
                     area,
-                    screen,
                     lens: glass(),
                     scale: 1.0,
                 }));
-                let start = Instant::now();
-                let picture = loop {
-                    assert!(start.elapsed() < Duration::from_secs(5) && !watch.has_failed());
-                    if let (Some(picture), _) = watch.next() {
-                        break picture;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                };
-                println!("picture {ticket} after {:.1?}", start.elapsed());
-                assert_eq!(picture.ticket, ticket);
-                assert_eq!((picture.panel.width, picture.panel.height), SIZE);
-                assert!(picture.screen.is_enough(area, screen));
+                assert!(wait(5000).is_some_and(|rim| rim.size == SIZE));
             }
             watch.follow(None);
             std::thread::sleep(Duration::from_millis(50));
-            assert!(watch.next().0.is_none());
+            watch.next();
+            assert!(wait(400).is_none());
             let start = Instant::now();
             drop(watch);
             assert!(start.elapsed() < Duration::from_millis(500));
