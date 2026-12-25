@@ -102,9 +102,10 @@ impl Table {
     }
 
     fn from_tabs(text: &str, goes_on: bool, is_rich: bool) -> Option<Self> {
-        let mut rows = split_tabs(text.trim_end_matches(['\r', '\n']));
+        let mut rows = split_tabs(text.trim_end_matches(['\r', '\n']), goes_on);
         let columns = rows.iter().map(Vec::len).max()?;
-        if columns < 2 || (rows.len() < 2 && !is_rich) {
+        // A single line with one tab may just as well be a sentence.
+        if columns < 2 || (rows.len() < 2 && (!is_rich || columns < 3)) {
             return None;
         }
         // Documents have tabs behind the numbers of a list.
@@ -198,8 +199,8 @@ impl Table {
         let mut placed: Vec<Vec<(usize, Cell)>> = Vec::with_capacity(count);
         // For each column, up to which row it is covered from above.
         let mut covered: Vec<usize> = Vec::new();
-        // For each column, whether a cell begins there.
-        let mut begins: Vec<bool> = Vec::new();
+        // For each column, whether a cell begins there, and whether there is text in one of them.
+        let mut begins: Vec<Option<bool>> = Vec::new();
         for (index, row) in cells.into_iter().enumerate() {
             let mut at = 0;
             let mut cells = Vec::with_capacity(row.len());
@@ -221,33 +222,48 @@ impl Table {
                     covered.resize(covered.len().max(end), 0);
                     covered[at..end].fill(index + cell.span.1);
                 }
-                begins.resize(begins.len().max(end), false);
-                begins[at] = true;
+                begins.resize(begins.len().max(end), None);
+                begins[at] = Some(begins[at] == Some(true) || !cell.text.trim().is_empty());
                 cells.push((at, cell));
                 at = end;
             }
             placed.push(cells);
         }
-        // Pages have cells that say to cover more columns than there are. How many columns are there
-        // before each one?
-        let mut columns = 0;
-        let mut before = vec![0];
-        for begins in begins {
-            columns += usize::from(begins);
-            before.push(columns);
+        // Pages place pictures and lines of text with tables too.
+        if begins
+            .iter()
+            .filter(|begins| **begins == Some(true))
+            .count()
+            < 2
+        {
+            return None;
         }
-        if columns < 2 || count == 0 || count * columns > MOST_CELLS {
+        // Pages have cells that say to cover more columns than there are, and rows that are hidden or
+        // covered completely. How many are there before each one?
+        let before = |begins: &mut dyn Iterator<Item = bool>| {
+            let mut before = vec![0];
+            before.extend(begins.scan(0, |count, begins| {
+                *count += usize::from(begins);
+                Some(*count)
+            }));
+            before
+        };
+        let left = before(&mut begins.iter().map(Option::is_some));
+        let above = before(&mut placed.iter().map(|cells| !cells.is_empty()));
+        let (count, columns) = (above[count], left[begins.len()]);
+        if count * columns > MOST_CELLS {
             return None;
         }
         let mut rows = vec![vec![Some(Cell::new("")); columns]; count];
         for (index, cells) in placed.into_iter().enumerate() {
             for (at, mut cell) in cells {
-                let (start, end) = (before[at], before[at + cell.span.0]);
-                cell.span.0 = end - start;
-                for row in &mut rows[index..index + cell.span.1] {
+                let (start, end) = (left[at], left[at + cell.span.0]);
+                let (first, last) = (above[index], above[index + cell.span.1]);
+                cell.span = (end - start, last - first);
+                for row in &mut rows[first..last] {
                     row[start..end].fill(None);
                 }
-                rows[index][start] = Some(cell);
+                rows[first][start] = Some(cell);
             }
         }
         Some(Self::new(rows, has_head.then_some(true)))
@@ -255,9 +271,14 @@ impl Table {
 
     fn new(rows: Vec<Vec<Option<Cell>>>, has_head: Option<bool>) -> Self {
         let columns = rows.first().map_or(0, Vec::len);
+        // The names of the columns are in the first row, or in the second one below a title.
+        let has_text = |cell: &&Cell| !cell.text.trim().is_empty();
+        let is_title = |row: &Vec<_>| row.iter().flatten().filter(has_text).count() == 1;
+        let names = 1 + usize::from(rows.first().is_some_and(is_title));
         let numbers: Vec<bool> = (0..columns)
             .map(|column| {
-                let below = rows.iter().skip(1).filter_map(|row| row[column].as_ref());
+                let below = rows.iter().skip(names);
+                let below = below.filter_map(|row| row[column].as_ref());
                 let mut below = below.filter(|cell| !cell.text.trim().is_empty()).peekable();
                 below.peek().is_some() && below.all(Cell::is_number)
             })
@@ -320,7 +341,7 @@ impl Table {
             let cells = cells.filter_map(|(row, cells)| Some((row, cells[column].as_ref()?)));
             // What covers several columns fits into them somehow.
             let mut cells: Vec<_> = cells
-                .filter(|(_, cell)| cell.span.0 == 1)
+                .filter(|(_, cell)| cell.span.0 == 1 && !cell.text.is_empty())
                 .map(|(row, cell)| (guess(cell), row, cell))
                 .collect();
             cells.sort_by_key(|(length, row, _)| (std::cmp::Reverse(*length), *row));
@@ -373,11 +394,12 @@ fn fit(widths: &mut [f32], space: f32, wide: f32) {
 }
 
 /// Rows of cells between tabs. Spreadsheets put cells with several lines in quotes.
-fn split_tabs(text: &str) -> Vec<Vec<String>> {
+fn split_tabs(text: &str, goes_on: bool) -> Vec<Vec<String>> {
     let (mut rows, mut row) = (Vec::new(), Vec::new());
     let mut rest = text;
     loop {
-        let quoted = rest.strip_prefix('"').and_then(unquote);
+        let quoted = rest.strip_prefix('"');
+        let quoted = quoted.and_then(|text| unquote(text, goes_on));
         let (cell, behind) = quoted.unwrap_or_else(|| {
             let (cell, behind) = rest.split_at(rest.find(['\t', '\n']).unwrap_or(rest.len()));
             (cell.trim_end_matches('\r').to_owned(), behind)
@@ -396,12 +418,16 @@ fn split_tabs(text: &str) -> Vec<Vec<String>> {
 }
 
 /// What is in quotes, of which the first one is gone already, and what is behind them. That can only
-/// be the end of the cell.
-fn unquote(text: &str) -> Option<(String, &str)> {
+/// be the end of the cell, or of the text if that `goes_on`.
+fn unquote(text: &str, goes_on: bool) -> Option<(String, &str)> {
     let mut cell = String::new();
     let mut rest = text;
     loop {
-        let (part, behind) = rest.split_once('"')?;
+        let Some((part, behind)) = rest.split_once('"') else {
+            // With more cells behind it, the quote is only a letter.
+            let is_cut_off = goes_on && !text.contains('\t');
+            return is_cut_off.then(|| ((cell + rest).replace('\r', ""), ""));
+        };
         cell.push_str(part);
         if let Some(behind) = behind.strip_prefix('"') {
             cell.push('"');
@@ -721,8 +747,9 @@ mod tests {
         let table = Table::from_text("标题\na\tb\tc\n1\t2\t3", false, true).unwrap();
         assert_eq!(texts(&table)[0], ["标题", "", ""]);
         // One row is only a table if it came from one.
-        assert!(Table::from_text("a\tb", false, true).is_some());
-        assert!(Table::from_text("a\tb", false, false).is_none());
+        assert!(Table::from_text("a\tb\tc", false, true).is_some());
+        assert!(Table::from_text("a\tb\tc", false, false).is_none());
+        assert!(Table::from_text("甲方：某公司\t乙方：某公司", false, true).is_none());
         // A quote that ends within a cell does not surround it.
         let table = Table::from_text("\"a\" b\tc\nd\te", false, false).unwrap();
         assert_eq!(texts(&table)[0], ["\"a\" b", "c"]);
@@ -806,7 +833,7 @@ mod tests {
         let row = || vec![cell("a", 1000, 1)];
         assert_eq!(Table::from_cells(vec![row(); 8000], false), None);
         // Many columns and many rows are not a table that anybody needs.
-        let wide = std::iter::repeat_with(|| cell("", 1, 1)).take(2000);
+        let wide = std::iter::repeat_with(|| cell("a", 1, 1)).take(2000);
         let mut cells = vec![wide.collect()];
         assert_eq!(
             Table::from_cells(cells.clone(), false).unwrap().size(),
@@ -814,6 +841,50 @@ mod tests {
         );
         cells.extend(vec![vec![cell("a", 1, 1)]; 1000]);
         assert_eq!(Table::from_cells(cells, false), None);
+
+        // Rows in which nothing begins are none, and they do not move the cells below them.
+        let table = Table::from_cells(
+            vec![
+                vec![cell("a", 1, 2), cell("b", 1, 2)],
+                vec![],
+                vec![cell("c", 1, 3), cell("d", 1, 1)],
+                vec![],
+                vec![cell("e", 1, 1)],
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(texts(&table), [["a", "b"], ["c", "d"], ["^", "e"]]);
+        let spans = |row: &Vec<Option<Cell>>| row[0].as_ref().map(|cell| cell.span);
+        let spans: Vec<_> = table.rows.iter().map(spans).collect();
+        assert_eq!(spans, [Some((1, 1)), Some((1, 2)), None]);
+        // A picture beside a text is not a table.
+        let row = || vec![cell(" ", 1, 1), cell("张三", 1, 1)];
+        assert_eq!(Table::from_cells(vec![row(), row()], false), None);
+    }
+
+    #[test]
+    fn a_table_may_be_cut_off_within_quotes() {
+        let row =
+            |index| format!("{index}\t名称{index}\t\"第一行\n第二行\n\"\"第三行\"\"\n第四行\"\r\n");
+        let text: String = (0..40).map(row).collect();
+        for length in 200..400 {
+            let text: String = text.chars().take(length).collect();
+            let table = of_text(&text, true, true).unwrap();
+            let expected = text.matches("名称").count();
+            assert!(table.size().0.abs_diff(expected) <= 1, "{length}");
+        }
+        // A cell can also just begin with one.
+        let text = "a\t\"b\nc\td\ne\tf";
+        let table = of_text(text, true, false).unwrap();
+        assert_eq!(texts(&table), [["a", "\"b"], ["c", "d"], ["e", "f"]]);
+    }
+
+    #[test]
+    fn numbers_are_found_below_a_title() {
+        let text = "销售表\n名称\t数量\t价格\n苹果\t1\t2.5\n梨\t2\t3";
+        let table = of_text(text, false, true).unwrap();
+        assert_eq!(table.numbers, [false, true, true]);
     }
 
     #[test]

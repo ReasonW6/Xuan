@@ -39,6 +39,8 @@ const MAX_PICTURE: f32 = 16_000.0;
 /// What takes longer to read than a frame may take: bytes of text and pixels of a picture. The
 /// loader does that, and meanwhile the page shows the beginning or the small version.
 const LONG: usize = 1 << 20;
+/// Formatting takes longer to read than text, above all that of tables with many cells.
+const LONG_HTML: usize = 1 << 17;
 const LARGE: u64 = 1 << 21;
 /// How long the lines that are not visible yet may hold up a frame.
 const AHEAD: Duration = Duration::from_millis(3);
@@ -266,10 +268,9 @@ impl Preview {
         }
         let (body, details) = match entry.kind {
             Kind::Text | Kind::Link => {
-                let length = |format| Ok(store.length(entry.id, format)?.unwrap_or(0));
-                let length: Result<usize> =
-                    length(Format::Text).and_then(|text| Ok(text + length(Format::Html)?));
-                let is_long = length? > LONG;
+                let length = |format| Result::Ok(store.length(entry.id, format)?.unwrap_or(0));
+                let (text, html) = (length(Format::Text)?, length(Format::Html)?);
+                let is_long = text + html > LONG || html > LONG_HTML;
                 let text = if is_long {
                     Text::new(entry, &entry.preview, None)
                 } else {
@@ -801,7 +802,7 @@ impl App {
         let look = match (&preview.body, Look::of(entry)) {
             // The formatting can say that a text is a table, or the rest of it that it is none.
             (Body::Table(grid), Look::Text(_)) => Look::Table(grid.table().clone()),
-            (Body::Text(_), Look::Table(_)) => Look::Text(String::new()),
+            (Body::Text(_) | Body::Short(..), Look::Table(_)) => Look::Text(String::new()),
             (_, look) => look,
         };
         let title = describe(entry, &look);

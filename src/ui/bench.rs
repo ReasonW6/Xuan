@@ -149,6 +149,23 @@ fn bench_preview_table() {
     preview("table 2 MB", || text(table(30_000, 1)));
 }
 
+/// The largest one that is not left to the loader, almost without text.
+#[test]
+#[ignore]
+fn bench_preview_empty_cells() {
+    preview("empty cells", || {
+        let row = format!("<tr><td>a</td><td>b</td>{}</tr>", "<td></td>".repeat(38));
+        let html = format!(
+            "<body><table>{}</table></body>",
+            row.repeat(130_000 / row.len())
+        );
+        Content {
+            html: Some(html.into_bytes()),
+            ..text("a\tb".to_owned())
+        }
+    });
+}
+
 #[test]
 #[ignore]
 fn bench_preview_wide_table() {

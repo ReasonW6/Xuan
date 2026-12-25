@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows::Win32::Globalization::IdnToAscii;
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::UI::Shell::UrlCombineW;
+use windows::Win32::UI::Shell::{PathMatchSpecW, UrlCombineW};
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use super::canvas::{Bitmap, Canvas};
@@ -331,6 +332,61 @@ fn is_inside(address: IpAddr) -> bool {
     }
 }
 
+/// The proxy that the user has set in Windows.
+#[derive(Default)]
+struct Proxy {
+    /// One for all requests, or for each scheme.
+    servers: String,
+    /// Hosts that are asked without it.
+    except: String,
+}
+
+impl Proxy {
+    fn of_user() -> Self {
+        let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+        if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) }.is_err() {
+            return Self::default();
+        }
+        let take = |text: PWSTR| {
+            if text.is_null() {
+                return String::new();
+            }
+            let copy = unsafe { text.to_string() }.unwrap_or_default();
+            let _ = unsafe { GlobalFree(Some(HGLOBAL(text.0.cast()))) };
+            copy
+        };
+        let script = take(config.lpszAutoConfigUrl);
+        let (servers, except) = (take(config.lpszProxy), take(config.lpszProxyBypass));
+        // What a script decides is not known here.
+        if script.is_empty() {
+            Self { servers, except }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Whether it asks a host for Xuan, and also finds out where that is.
+    fn is_for(&self, address: &Address) -> bool {
+        let entries = |list: &str| {
+            let entries = list.split([';', ' ', '\t', '\r', '\n']);
+            let entries = entries.filter(|entry| !entry.is_empty());
+            entries.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let scheme = if address.is_secure { "https" } else { "http" };
+        let is_server = |entry: &String| match entry.split_once('=') {
+            Some((name, _)) => name.eq_ignore_ascii_case(scheme),
+            None => true,
+        };
+        let is_excepted = |entry: &String| {
+            let host = entry.rsplit("://").next().unwrap_or(entry);
+            let host = host.split(':').next().unwrap_or(host);
+            unsafe { PathMatchSpecW(&HSTRING::from(&address.host), &HSTRING::from(host)) }.as_bool()
+        };
+        entries(&self.servers).iter().any(is_server)
+            && !entries(&self.except).iter().any(is_excepted)
+    }
+}
+
 struct Handle(*mut c_void);
 
 impl Handle {
@@ -361,6 +417,7 @@ struct Session<'a> {
     handle: Handle,
     until: Instant,
     order: &'a Order,
+    proxy: Proxy,
 }
 
 impl<'a> Session<'a> {
@@ -384,6 +441,7 @@ impl<'a> Session<'a> {
                 handle,
                 until: Instant::now() + PATIENCE,
                 order,
+                proxy: Proxy::of_user(),
             })
         }
     }
@@ -392,8 +450,10 @@ impl<'a> Session<'a> {
     /// an icon to who comes `from` their page. Fails if there is no connection.
     fn get(&self, mut address: Address, from: Option<&Address>, longest: usize) -> Result<Answer> {
         for _ in 0..=MOST_REDIRECTS {
+            // Looking for a host is a request too.
+            self.go_on()?;
             // Followed here and not by Windows, so that it leads nowhere it should not.
-            if leads_inside(&address) {
+            if !self.proxy.is_for(&address) && leads_inside(&address) {
                 return Ok(Answer::Nothing);
             }
             let request = self.send(&address, from)?;
@@ -586,6 +646,32 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_is_for_some_addresses() {
+        let is_for = |servers: &str, except: &str, link: &str| {
+            let (servers, except) = (servers.to_owned(), except.to_owned());
+            Proxy { servers, except }.is_for(&Address::parse(link).unwrap())
+        };
+        let (page, plain) = ("https://a.example.com/", "http://a.example.com/");
+        assert!(!is_for("", "", page));
+        assert!(is_for(
+            "127.0.0.1:7890",
+            "localhost;192.168.*;<local>",
+            page
+        ));
+        assert!(is_for("http=one:80;https=two:80", "", page));
+        assert!(is_for("http=one:80", "", plain) && !is_for("http=one:80", "", page));
+        assert!(!is_for("socks=one:1080", "", page));
+        for except in [
+            "*.example.com",
+            "b.com; A.example.com",
+            "https://*.example.com:443",
+        ] {
+            assert!(!is_for("one:80", except, page), "{except}");
+        }
+        assert!(is_for("one:80", "example.com;*.example.org", page));
+    }
+
+    #[test]
     fn an_order_ends_with_the_interest() {
         let interest = Interest::default();
         let order = interest.order();
@@ -594,7 +680,8 @@ mod tests {
         assert!(!order.is_wanted() && interest.order().is_wanted());
         // It does not even open a connection.
         let session = Session::open(&order).unwrap();
-        assert!(session.go_on().is_err());
+        let address = Address::parse("https://a.example/").unwrap();
+        assert!(session.get(address, None, 1).is_err());
     }
 
     #[test]

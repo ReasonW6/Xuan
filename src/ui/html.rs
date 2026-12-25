@@ -49,7 +49,7 @@ pub fn table(data: &[u8]) -> Option<(Table, bool)> {
     let (before, mut html) = split(&source);
     let find = |html: &str, tag: &[u8]| {
         let mut places = html.as_bytes().windows(tag.len());
-        places.rposition(|place| place.eq_ignore_ascii_case(tag))
+        places.rposition(|place| place[0] == b'<' && place.eq_ignore_ascii_case(tag))
     };
     // The copied part of a spreadsheet begins within its table.
     let is_inside = find(before, b"<table") > find(before, b"</table");
@@ -89,7 +89,7 @@ pub fn table(data: &[u8]) -> Option<(Table, bool)> {
             parser.open(&name, tag, &bold_classes)?;
         }
     }
-    let goes_on = parser.characters >= MAX_LENGTH;
+    let goes_on = parser.characters >= MAX_LENGTH && !parser.is_over;
     Some((parser.finish()?, goes_on))
 }
 
@@ -181,7 +181,10 @@ struct TableParser {
     is_over: bool,
     /// The row is not shown.
     is_hidden: bool,
-    /// The first row has only headings.
+    /// The cell is the title of the table.
+    is_caption: bool,
+    /// The first row with cells, and whether it has only headings.
+    first: Option<usize>,
     has_head: bool,
     /// Names of the elements that make their text bold.
     bold: Vec<String>,
@@ -191,6 +194,9 @@ struct TableParser {
 impl TableParser {
     /// `None` if there is something outside of the table.
     fn text(&mut self, raw: &str) -> Option<()> {
+        if self.is_hidden {
+            return Some(());
+        }
         let text = unescape(raw);
         let is_space = |letter: char| letter.is_whitespace();
         let Some(cell) = &mut self.cell else {
@@ -224,9 +230,20 @@ impl TableParser {
                 self.end_cell();
                 let style = attribute(tag, "style").unwrap_or("").to_ascii_lowercase();
                 self.is_hidden = declaration(&style, "display") == Some("none");
-                if !self.is_hidden {
-                    self.rows.push(Vec::new());
-                }
+                // Merged cells count rows without cells too.
+                self.rows.push(Vec::new());
+            }
+            // Shown as a row above the others.
+            "caption" if self.depth == 1 => {
+                self.end_cell();
+                self.rows.push(Vec::new());
+                self.first.get_or_insert(self.rows.len() - 1);
+                self.is_caption = true;
+                self.start_cell(Cell {
+                    is_bold: true,
+                    span: (usize::MAX, 1),
+                    ..Cell::default()
+                });
             }
             "td" | "th" if self.depth == 1 => {
                 self.end_cell();
@@ -237,21 +254,20 @@ impl TableParser {
                 if self.rows.is_empty() {
                     self.rows.push(Vec::new());
                 }
-                if self.rows.len() == 1 {
-                    let is_first = self.rows[0].is_empty();
+                let row = self.rows.len() - 1;
+                let is_first = self.first.is_none();
+                if *self.first.get_or_insert(row) == row {
                     self.has_head = is_head && (is_first || self.has_head);
                 }
                 let style = attribute(tag, "style").unwrap_or("").to_ascii_lowercase();
                 let mut classes = attribute(tag, "class").unwrap_or("").split_whitespace();
                 let has_bold_class = classes.any(|class| bold_classes.contains(&class));
                 let span = |name| attribute(tag, name)?.trim().parse().ok();
-                self.cell = Some(Cell {
+                self.start_cell(Cell {
                     is_bold: is_bold(&style).unwrap_or(is_head || has_bold_class),
                     span: (span("colspan").unwrap_or(1), span("rowspan").unwrap_or(1)),
                     ..Cell::default()
                 });
-                (self.is_plain, self.space) = (false, false);
-                self.bold.clear();
             }
             "br" => self.start_line(),
             _ if is_block(name) => self.start_line(),
@@ -274,10 +290,13 @@ impl TableParser {
                 self.depth = self.depth.saturating_sub(1);
                 if self.depth == 0 {
                     self.end_cell();
-                    self.is_over = true;
+                    (self.is_over, self.is_hidden) = (true, false);
                 }
             }
-            "td" | "th" | "tr" if self.depth == 1 => self.end_cell(),
+            "td" | "th" | "tr" | "caption" if self.depth == 1 => {
+                self.end_cell();
+                self.is_hidden &= name != "tr";
+            }
             _ if is_block(name) => self.start_line(),
             _ => {
                 if let Some(at) = self.bold.iter().rposition(|open| open == name) {
@@ -297,17 +316,28 @@ impl TableParser {
         }
     }
 
+    fn start_cell(&mut self, cell: Cell) {
+        self.cell = Some(cell);
+        (self.is_plain, self.space) = (false, false);
+        self.bold.clear();
+    }
+
     fn end_cell(&mut self) {
+        let is_caption = std::mem::take(&mut self.is_caption);
         if let (Some(mut cell), Some(row)) = (self.cell.take(), self.rows.last_mut()) {
             cell.text.truncate(cell.text.trim_end().len());
             cell.is_bold |= !self.is_plain && !cell.text.is_empty();
+            if is_caption && cell.text.is_empty() {
+                return;
+            }
             row.push(cell);
+            // Empty ones take time as well.
+            self.characters += 1;
         }
     }
 
     fn finish(mut self) -> Option<Table> {
         self.end_cell();
-        self.rows.retain(|row| !row.is_empty());
         Table::from_cells(self.rows, self.has_head)
     }
 }
@@ -585,13 +615,14 @@ fn skip_past<'a>(html: &'a str, name: &str) -> &'a str {
 }
 
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let lower = tag.to_ascii_lowercase();
     let mut from = 0;
     loop {
-        let start = from + lower[from..].find(name)?;
+        // Tables have many cells, so nothing is copied for this.
+        let mut places = tag.as_bytes()[from..].windows(name.len());
+        let start = from + places.position(|place| place.eq_ignore_ascii_case(name.as_bytes()))?;
         from = start + name.len();
         let separated =
-            lower[..start].ends_with(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+            tag[..start].ends_with(|c: char| c.is_whitespace() || c == '"' || c == '\'');
         let Some(value) = tag[from..].trim_start().strip_prefix('=') else {
             continue;
         };
@@ -807,7 +838,70 @@ mod tests {
         let row = format!("<tr><td>{}</td><td>b</td></tr>", "a".repeat(99));
         let page = format!("<table>{}</table>", row.repeat(2000));
         let (part, goes_on) = table(page.as_bytes()).unwrap();
-        assert_eq!((part.size(), goes_on), ((MAX_LENGTH / 100, 2), true));
+        let expected = MAX_LENGTH.div_ceil(102);
+        assert_eq!((part.size(), goes_on), ((expected, 2), true));
+    }
+
+    #[test]
+    fn rows_without_cells_of_their_own_do_not_move_others() {
+        let shown = |rows: &str| {
+            let (table, _) = table(format!("<table>{rows}</table>").as_bytes()).unwrap();
+            table
+        };
+        let cell = |text: &str, rows| Cell {
+            span: (1, rows),
+            ..Cell::new(text)
+        };
+        let expected = |rows, has_head| Table::from_cells(rows, has_head).unwrap();
+        assert_eq!(
+            shown(
+                "<tr></tr><tr><th rowspan=2>名称<th rowspan=2>数量</tr><tr></tr>\
+                <tr><td>苹果<td>1</tr>"
+            ),
+            expected(
+                vec![
+                    ["名称", "数量"]
+                        .map(|text| Cell {
+                            is_bold: true,
+                            ..cell(text, 1)
+                        })
+                        .into(),
+                    vec![cell("苹果", 1), cell("1", 1)],
+                ],
+                true
+            )
+        );
+        // The words of a hidden row are not shown, and it does not count for merged cells.
+        assert_eq!(
+            shown(
+                "<tr><td rowspan=2>甲</td><td>1</td></tr> <tr style='display:none'>x<td>2\
+                <table><tr><td>y</table></td></tr> <tr><td>乙</td><td>3</td></tr>"
+            ),
+            expected(
+                vec![
+                    vec![cell("甲", 1), cell("1", 1)],
+                    vec![cell("乙", 1), cell("3", 1)],
+                ],
+                false
+            )
+        );
+        let hidden = "<table><tr><td>a<td>b<tr style='display:none'><td>c</table>";
+        assert!(table(hidden.as_bytes()).is_some());
+        assert_eq!(table(format!("{hidden} d").as_bytes()), None);
+    }
+
+    #[test]
+    fn the_caption_of_a_table_is_its_first_row() {
+        let rows = "<tr><th>年</th><th>人数</th></tr><tr><td>2025</td><td>12</td></tr></table>";
+        let shown = |caption: &str| {
+            table(format!("<table>\n{caption}\n{rows}").as_bytes())
+                .unwrap()
+                .0
+        };
+        let table = shown("<caption>人口 <b>统计</b></caption>");
+        assert_eq!(table.size(), (3, 2));
+        assert_eq!(shown("<caption> </caption>").size(), (2, 2));
+        assert_eq!(shown(""), shown("<caption></caption>"));
     }
 
     #[test]
