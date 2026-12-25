@@ -7,6 +7,7 @@ use windows::core::PCWSTR;
 
 use super::app::{Action, App, Drag, View};
 use super::canvas::{Canvas, Rect, rect};
+use super::desktop::move_panel;
 use super::edit::space_for_inks;
 use super::list::SIDE;
 use super::preview::AROUND;
@@ -424,11 +425,7 @@ impl App {
 
     fn place_window(&mut self, area: RECT) {
         let (width, height) = (area.right - area.left, area.bottom - area.top);
-        let flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
-        unsafe {
-            let _ = SetWindowPos(self.window, None, area.left, area.top, width, height, flags);
-        }
-        self.move_shadow(area);
+        move_panel(self.window, area, self.shadow.as_mut());
         self.size = (width as u32, height as u32);
         let frame = Frame::new(self.size, self.scale);
         if frame == self.frame {

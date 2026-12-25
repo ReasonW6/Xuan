@@ -231,6 +231,53 @@ impl Drop for Camera {
     }
 }
 
+/// Another place for a window, and another size if it gets one.
+struct Move {
+    window: HWND,
+    place: (i32, i32),
+    size: Option<(i32, i32)>,
+}
+
+impl Move {
+    fn flags(&self) -> SET_WINDOW_POS_FLAGS {
+        let flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+        match self.size {
+            Some(_) => flags,
+            None => flags | SWP_NOSIZE,
+        }
+    }
+
+    fn apply(&self) -> windows::core::Result<()> {
+        let ((x, y), (width, height)) = (self.place, self.size.unwrap_or_default());
+        unsafe { SetWindowPos(self.window, None, x, y, width, height, self.flags()) }
+    }
+}
+
+/// Puts the panel in another place, and its shadow with it unless the panel gets another size: that
+/// follows when it is drawn. With one after the other, the desktop would show between them now and then.
+pub fn move_panel(panel: HWND, area: RECT, shadow: Option<&mut Shadow>) {
+    let own = Move {
+        window: panel,
+        place: (area.left, area.top),
+        size: Some((area.right - area.left, area.bottom - area.top)),
+    };
+    let shadow = shadow.and_then(|shadow| shadow.follow_to(area));
+    let moves: Vec<Move> = [Some(own), shadow].into_iter().flatten().collect();
+    let at_once = || unsafe {
+        let mut all = BeginDeferWindowPos(moves.len() as i32)?;
+        for it in &moves {
+            let ((x, y), (width, height)) = (it.place, it.size.unwrap_or_default());
+            all = DeferWindowPos(all, it.window, None, x, y, width, height, it.flags())?;
+        }
+        EndDeferWindowPos(all)
+    };
+    if at_once().is_err() {
+        for it in &moves {
+            let _ = it.apply();
+        }
+    }
+}
+
 /// What a shadow looks like; if one of these changes it is painted anew.
 #[derive(Clone, Copy, PartialEq)]
 struct Look {
@@ -252,7 +299,9 @@ pub struct Shadow {
     pub window: HWND,
     memory: HDC,
     section: HBITMAP,
-    look: Option<Look>,
+    bits: *mut u8,
+    /// What the bitmap shows, and for how large a part of its size the panel is left out of it.
+    painted: Option<(Painting, f32)>,
     /// Where it is and how opaque, as Windows knows it.
     shown: Option<(RECT, u8)>,
 }
@@ -290,20 +339,22 @@ impl Shadow {
                 window,
                 memory: CreateCompatibleDC(None),
                 section: HBITMAP::default(),
-                look: None,
+                bits: std::ptr::null_mut(),
+                painted: None,
                 shown: None,
             })
         }
     }
 
-    /// Puts it below `panel`, which covers `area` and has corners with this radius in pixels.
+    /// Puts it below `panel`, which covers `area` and has corners with this radius in pixels. While it
+    /// opens and closes, it is shown smaller by a `factor`, and fainter.
     pub fn place(
         &mut self,
         panel: HWND,
         area: RECT,
         (radius, scale): (f32, f32),
         dark: bool,
-        opacity: f32,
+        (factor, opacity): (f32, f32),
     ) -> Result<()> {
         let opacity = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
         let look = Look {
@@ -312,23 +363,30 @@ impl Shadow {
             radius,
             dark,
         };
-        let is_painted = self.look == Some(look);
-        if let Some((before, shown)) = self.shown.filter(|_| is_painted)
+        let painted = self.painted.as_ref();
+        let painted = painted.filter(|(painting, _)| painting.look == look);
+        let is_same = painted.is_some_and(|(painting, before)| painting.fits(*before, factor));
+        if let Some((before, shown)) = self.shown.filter(|_| is_same)
             && shown == opacity
         {
-            if before != area {
-                self.move_to(area)?;
+            if before != area
+                && let Some(own) = self.follow_to(area)
+            {
+                own.apply()?;
             }
             return Ok(());
         }
-        let reach = (REACH * scale).ceil() as i32;
+        let is_painted = painted.is_some();
+        let reach = look.reach();
         let size = SIZE {
             cx: look.size.0 + 2 * reach,
             cy: look.size.1 + 2 * reach,
         };
         unsafe {
             if !is_painted {
-                self.paint(look, size, reach)?;
+                self.paint(look, size, factor)?;
+            } else if !is_same {
+                self.fit(size, factor);
             }
             let position = POINT {
                 x: area.left - reach,
@@ -340,6 +398,7 @@ impl Shadow {
                 AlphaFormat: AC_SRC_ALPHA as u8,
                 ..Default::default()
             };
+            // Handing over only what has changed of it takes longer than all of it.
             UpdateLayeredWindow(
                 self.window,
                 None,
@@ -360,21 +419,19 @@ impl Shadow {
         Ok(())
     }
 
-    /// Goes along with a panel that is in another place now and looks the same.
-    pub fn move_to(&mut self, area: RECT) -> Result<()> {
+    /// Where its window belongs when the panel is in another place and looks the same, if it is shown.
+    /// Whoever asks has to move it there.
+    fn follow_to(&mut self, area: RECT) -> Option<Move> {
         let size = (area.right - area.left, area.bottom - area.top);
-        let Some(look) = self.look.filter(|look| look.size == size) else {
-            return Ok(());
-        };
-        let Some((before, _)) = &mut self.shown else {
-            return Ok(());
-        };
-        *before = area;
-        let reach = (REACH * look.scale).ceil() as i32;
-        let (x, y) = (area.left - reach, area.top - reach);
-        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
-        unsafe { SetWindowPos(self.window, None, x, y, 0, 0, flags)? };
-        Ok(())
+        let look = self.painted.as_ref().map(|(painting, _)| painting.look);
+        let look = look.filter(|look| look.size == size)?;
+        self.shown.as_mut()?.0 = area;
+        let reach = look.reach();
+        Some(Move {
+            window: self.window,
+            place: (area.left - reach, area.top - reach),
+            size: None,
+        })
     }
 
     /// Puts it below the panel again when something has come between them.
@@ -382,7 +439,7 @@ impl Shadow {
         self.shown = None;
     }
 
-    unsafe fn paint(&mut self, look: Look, size: SIZE, reach: i32) -> Result<()> {
+    unsafe fn paint(&mut self, look: Look, size: SIZE, factor: f32) -> Result<()> {
         unsafe {
             let header = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -399,13 +456,26 @@ impl Shadow {
             let section = CreateDIBSection(None, &header, DIB_RGB_COLORS, &mut bits, None, 0)?;
             SelectObject(self.memory, section.into());
             let _ = DeleteObject(self.section.into());
-            self.section = section;
-            let length = size.cx as usize * size.cy as usize * 4;
-            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), length);
-            paint(pixels, look, size.cx as usize, reach);
-            self.look = Some(look);
+            (self.section, self.bits) = (section, bits.cast());
+            let painting = Painting::new(look);
+            painting.paint(self.pixels(size), factor);
+            self.painted = Some((painting, factor));
             Ok(())
         }
+    }
+
+    /// Leaves out the panel at another part of its size.
+    unsafe fn fit(&mut self, size: SIZE, factor: f32) {
+        if let Some((painting, before)) = self.painted.take() {
+            painting.change(unsafe { self.pixels(size) }, before, factor);
+            self.painted = Some((painting, factor));
+        }
+    }
+
+    /// What the bitmap consists of, which has this `size`.
+    unsafe fn pixels<'a>(&self, size: SIZE) -> &'a mut [u8] {
+        let length = size.cx as usize * size.cy as usize * 4;
+        unsafe { std::slice::from_raw_parts_mut(self.bits, length) }
     }
 }
 
@@ -426,7 +496,12 @@ struct Layer {
     fineness: f32,
     down: f32,
     strength: f32,
+    /// Where the columns of the bitmap are in it, from the first one on.
+    columns: Vec<Option<Spot>>,
 }
+
+/// A row or a column of a corner, and how far it is on the way to the next one.
+type Spot = (usize, f32);
 
 impl Layer {
     fn new(radius: f32, scale: f32, (blur, down, strength): (f32, f32, f32)) -> Self {
@@ -438,21 +513,26 @@ impl Layer {
             fineness,
             down,
             strength,
+            columns: Vec::new(),
         }
     }
 
-    /// How dark it is this far inside of the edges, at a scale of 100 %.
-    fn at(&self, x: f32, y: f32) -> f32 {
-        if x < -self.margin || y < -self.margin {
-            return 0.0;
+    /// This far inside of an edge, at a scale of 100 %. Nothing of it is there further outside.
+    fn find(&self, inside: f32) -> Option<Spot> {
+        if inside < -self.margin {
+            return None;
         }
         let last = self.corner.width as usize - 1;
-        let place = |inside: f32| {
-            let at = (inside + self.margin) * self.fineness - 0.5;
-            let at = at.clamp(0.0, last as f32);
-            (at as usize, at.fract())
+        let at = (inside + self.margin) * self.fineness - 0.5;
+        let at = at.clamp(0.0, last as f32);
+        Some((at as usize, at.fract()))
+    }
+
+    fn darkness(&self, column: Option<Spot>, row: Option<Spot>) -> f32 {
+        let (Some((column, right)), Some((row, below))) = (column, row) else {
+            return 0.0;
         };
-        let ((column, right), (row, below)) = (place(x), place(y));
+        let last = self.corner.width as usize - 1;
         let alpha = |column: usize, row: usize| {
             let at = row.min(last) * (last + 1) + column.min(last);
             f32::from(self.corner.data[at * 4 + 3])
@@ -466,74 +546,190 @@ impl Layer {
     }
 }
 
-/// How far the shadow goes on below the edges of a panel of this size. The panel is a little smaller
-/// while it opens and closes, and there must be no gap around it then.
-fn below_edges((width, height): (i32, i32)) -> f32 {
-    (width.max(height) as f32 * (1.0 - SMALLEST) / 2.0).ceil() + 2.0
+impl Look {
+    /// How far the bitmap goes on around the panel.
+    fn reach(&self) -> i32 {
+        (REACH * self.scale).ceil() as i32
+    }
 }
 
-/// Two shadows, a wide one and one close to the edge, and nothing below the middle of the panel.
-fn paint(pixels: &mut [u8], look: Look, columns: usize, reach: i32) {
-    let layers = if look.dark {
-        [(46.0, 16.0, 0.5), (8.0, 2.0, 0.26)]
-    } else {
-        [(46.0, 16.0, 0.26), (9.0, 2.0, 0.12)]
-    };
-    let round = look.radius / look.scale;
-    let layers = layers.map(|layer| Layer::new(round, look.scale, layer));
-    let (width, height) = look.size;
-    let half = (width as f32 / 2.0, height as f32 / 2.0);
-    let under = below_edges(look.size);
-    let alpha = |x: i32, y: i32| {
-        let across = (x as f32 + 0.5 - half.0).abs() - half.0 + look.radius;
-        let down = (y as f32 + 0.5 - half.1).abs() - half.1 + look.radius;
-        let distance =
-            across.max(0.0).hypot(down.max(0.0)) + across.max(down).min(0.0) - look.radius;
-        let shown = (distance + under + 0.5).clamp(0.0, 1.0);
-        if shown == 0.0 {
-            return 0;
+/// Two shadows, a wide one and one close to the edge, without what is below the panel: glass would show
+/// it, darker along its edges. The panel is a little smaller while it opens and closes, and there must
+/// be no gap around it then, so as much is left out as it covers at that moment.
+struct Painting {
+    look: Look,
+    layers: [Layer; 2],
+    /// Along an edge nothing changes any more this far away from its ends, and how much lower than the
+    /// panel the shadows are.
+    flat: i32,
+    down: i32,
+}
+
+/// Where a panel of a certain size is in its window.
+struct Stance {
+    half: [f32; 2],
+    /// How far its edges are away from those of its window.
+    inset: [f32; 2],
+    radius: f32,
+}
+
+impl Stance {
+    /// How far a pixel is beyond the middle of the nearest round corner, to the side (0) or up or down (1).
+    fn beyond(&self, at: i32, axis: usize) -> f32 {
+        let half = self.half[axis];
+        (at as f32 + 0.5 - half).abs() - half + self.inset[axis] + self.radius
+    }
+
+    /// How much of the shadow is left at a pixel, 0 to 1. Below pixels that the panel covers only partly
+    /// there is all of it, or a light line would show there. Where next to nothing is missing it fades
+    /// out, so that nothing jumps when the panel comes to rest and its edges are on whole pixels.
+    fn beside(&self, across: f32, down: f32) -> f32 {
+        const FADE: f32 = 8.0;
+        let distance = if across > 0.0 && down > 0.0 {
+            (across * across + down * down).sqrt()
+        } else {
+            across.max(down)
+        };
+        ((distance - self.radius + 0.5) * FADE).clamp(0.0, 1.0)
+    }
+}
+
+impl Painting {
+    fn new(look: Look) -> Self {
+        let layers = if look.dark {
+            [(46.0, 16.0, 0.5), (8.0, 2.0, 0.26)]
+        } else {
+            [(46.0, 16.0, 0.26), (9.0, 2.0, 0.12)]
+        };
+        let round = look.radius / look.scale;
+        // Until the blur ends, and until the corners do while the panel is smaller.
+        let under = look.size.0.max(look.size.1) as f32 * (1.0 - SMALLEST) / 2.0;
+        let flat = ((46.0 * look.scale).max(under) + look.radius).ceil() as i32 + 2;
+        let layers = layers.map(|layer| {
+            let mut layer = Layer::new(round, look.scale, layer);
+            let columns = -look.reach()..=flat;
+            layer.columns = columns
+                .map(|x| layer.find((x as f32 + 0.5) / look.scale))
+                .collect();
+            layer
+        });
+        Self {
+            look,
+            layers,
+            flat,
+            down: (16.0 * look.scale).ceil() as i32,
         }
-        // The other corners are mirrored.
-        let inside = |at: f32, length: i32| (at + 0.5).min(length as f32 - at - 0.5) / look.scale;
-        let clear: f32 = layers
-            .iter()
-            .map(|layer| {
-                let y = y as f32 - (layer.down * look.scale).round();
-                1.0 - layer.at(inside(x as f32, width), inside(y, height))
-            })
-            .product();
-        ((1.0 - clear) * shown * 255.0).round() as u8
-    };
-    // This far inside, nothing changes any more along an edge.
-    let flat = (46.0 * look.scale + look.radius)
-        .max(look.radius + under)
-        .ceil() as i32
-        + 2;
-    let lowest = (16.0 * look.scale).ceil() as i32;
-    let (first, last) = (flat + lowest, height - flat);
-    let ends = (reach + flat).min((columns as i32 + 1) / 2) as usize;
-    let mut before: Option<usize> = None;
-    for row in 0..pixels.len() / (columns * 4) {
-        let start = row * columns * 4;
-        let y = row as i32 - reach;
-        let is_same = y > first && y < last;
-        if let Some(before) = before.filter(|_| is_same) {
-            pixels.copy_within(before..before + columns * 4, start);
-            continue;
+    }
+
+    fn stance(&self, factor: f32) -> Stance {
+        let (width, height) = self.look.size;
+        let half = [width, height].map(|length| length as f32 / 2.0);
+        Stance {
+            half,
+            inset: half.map(|half| half * (1.0 - factor)),
+            radius: self.look.radius * factor,
         }
-        let line = &mut pixels[start..start + columns * 4];
-        for column in 0..ends {
-            let alpha = alpha(column as i32 - reach, y);
-            line[column * 4 + 3] = alpha;
-            line[(columns - 1 - column) * 4 + 3] = alpha;
-        }
-        if ends < columns - ends {
-            let alpha = alpha(ends as i32 - reach, y);
-            for column in ends..columns - ends {
-                line[column * 4 + 3] = alpha;
+    }
+
+    /// Whether a shadow for a panel of the size `before` will do for another one, whose edges are in the
+    /// same place for the eye. At rest it has to be the right one.
+    fn fits(&self, before: f32, after: f32) -> bool {
+        let length = self.look.size.0.max(self.look.size.1) as f32 / 2.0;
+        before == after || after < 1.0 && (before - after).abs() * length < 1.0 / 16.0
+    }
+
+    /// Paints the pixels of a row from `start` on, as far as the middle, and the same on the right.
+    fn paint_row(&self, pixels: &mut [u8], y: i32, (start, end): (i32, i32), stance: &Stance) {
+        let Look { size, scale, .. } = self.look;
+        let reach = self.look.reach();
+        let row = (y + reach) * (size.0 + 2 * reach);
+        let down = stance.beyond(y, 1);
+        let rows = self.layers.each_ref().map(|layer| {
+            let y = y as f32 - (layer.down * scale).round();
+            // The lower corners are mirrored.
+            layer.find((y + 0.5).min(size.1 as f32 - y - 0.5) / scale)
+        });
+        let mut alpha = 0;
+        for x in start..end {
+            if x <= self.flat || x == start {
+                let shown = stance.beside(stance.beyond(x, 0), down);
+                let column = (x.min(self.flat) + reach) as usize;
+                let clear: f32 = if shown == 0.0 {
+                    1.0
+                } else {
+                    let layers = self.layers.iter().zip(rows);
+                    layers
+                        .map(|(layer, row)| 1.0 - layer.darkness(layer.columns[column], row))
+                        .product()
+                };
+                alpha = ((1.0 - clear) * shown * 255.0).round() as u8;
+            }
+            for x in [x, size.0 - 1 - x] {
+                pixels[(row + reach + x) as usize * 4 + 3] = alpha;
             }
         }
-        before = is_same.then_some(start);
+    }
+
+    /// Whether a row looks like the one above it.
+    fn is_repeated(&self, y: i32) -> bool {
+        y - 1 > self.flat + self.down && y < self.look.size.1 - self.flat
+    }
+
+    fn paint(&self, pixels: &mut [u8], factor: f32) {
+        let (reach, (width, height)) = (self.look.reach(), self.look.size);
+        let stance = self.stance(factor);
+        let length = (width + 2 * reach) as usize * 4;
+        for y in -reach..height + reach {
+            if self.is_repeated(y) {
+                let start = (y + reach) as usize * length;
+                pixels.copy_within(start - length..start, start);
+            } else {
+                self.paint_row(pixels, y, (-reach, (width + 1) / 2), &stance);
+            }
+        }
+    }
+
+    /// In which columns of its left half a row passes from beside the panel to below it.
+    fn edge(&self, y: i32, stance: &Stance) -> (i32, i32) {
+        let middle = (self.look.size.0 + 1) / 2;
+        let Stance { inset, radius, .. } = stance;
+        // From the first pixel that the panel covers partly to the first one that it covers as a whole.
+        let down = stance.beyond(y, 1);
+        let [start, end] = [0.5, -0.5].map(|more| {
+            let across = (radius + more).powi(2) - down.max(0.0).powi(2);
+            (across >= 0.0).then(|| inset[0] + radius - across.sqrt())
+        });
+        let start = start.map_or(middle, |start| start as i32 - 1);
+        let end = end.filter(|_| down <= radius - 0.5);
+        (start, end.map_or(middle, |end| end as i32 + 2))
+    }
+
+    /// The same as [`paint`](Self::paint) for a bitmap that was painted for a panel of the size
+    /// `before`. Only what is between the two is painted, as that happens for every frame.
+    fn change(&self, pixels: &mut [u8], before: f32, after: f32) {
+        let (reach, (width, height)) = (self.look.reach(), self.look.size);
+        let (before, after) = (self.stance(before), self.stance(after));
+        let length = (width + 2 * reach) as usize * 4;
+        let mut between = (0, 0);
+        for y in 0..height {
+            if self.is_repeated(y) {
+                let (start, end) = between;
+                let row = (y + reach) as usize * length;
+                for (start, end) in [(start, end), (width - end, width - start)] {
+                    let [start, end] = [start, end].map(|x| row + (x + reach) as usize * 4);
+                    if start < end {
+                        pixels.copy_within(start - length..end - length, start);
+                    }
+                }
+            } else {
+                let (one, other) = (self.edge(y, &before), self.edge(y, &after));
+                between = (
+                    one.0.min(other.0).max(0),
+                    one.1.max(other.1).min((width + 1) / 2),
+                );
+                self.paint_row(pixels, y, between, &after);
+            }
+        }
     }
 }
 
@@ -548,7 +744,9 @@ extern "system" fn window_proc(
 
 #[cfg(test)]
 mod tests {
+    use super::super::create_window;
     use super::*;
+    use crate::win::with_private_clipboard;
 
     fn area(left: i32, top: i32, width: i32, height: i32) -> RECT {
         RECT {
@@ -661,32 +859,89 @@ mod tests {
     }
 
     #[test]
-    fn the_shadow_begins_below_the_edges_of_the_panel_and_ends_before_its_window_does() {
-        for scale in [1.0, 1.5] {
-            let look = Look {
-                size: (300, 400),
+    fn a_panel_takes_its_shadow_along() {
+        with_private_clipboard(|_| {
+            let before = area(300, 200, 380, 560);
+            let panel = create_window(before).unwrap();
+            let mut shadow = Shadow::new().unwrap();
+            shadow
+                .place(panel, before, (26.0, 1.0), true, (1.0, 1.0))
+                .unwrap();
+            let place_of = |window: HWND| {
+                let mut area = RECT::default();
+                unsafe { GetWindowRect(window, &mut area).unwrap() };
+                area
+            };
+            let reach = REACH as i32;
+            let around = |RECT { left, top, .. }: RECT| {
+                let (width, height) = (380 + 2 * reach, 560 + 2 * reach);
+                area(left - reach, top - reach, width, height)
+            };
+            assert_eq!(place_of(shadow.window), around(before));
+            let after = area(341, 187, 380, 560);
+            move_panel(panel, after, Some(&mut shadow));
+            assert_eq!(place_of(panel), after);
+            assert_eq!(place_of(shadow.window), around(after));
+            // One for another size is painted with the next frame.
+            let wide = area(341, 187, 400, 560);
+            move_panel(panel, wide, Some(&mut shadow));
+            assert_eq!(place_of(panel), wide);
+            assert_eq!(place_of(shadow.window), around(after));
+        });
+    }
+
+    /// The opacity of the shadow of a panel at each pixel of its bitmap.
+    struct Picture {
+        painting: Painting,
+        pixels: Vec<u8>,
+    }
+
+    impl Picture {
+        fn new((width, height): (i32, i32), scale: f32, dark: bool, factor: f32) -> Self {
+            let painting = Painting::new(Look {
+                size: (width, height),
                 scale,
                 radius: 26.0 * scale,
-                dark: true,
-            };
-            let reach = (REACH * scale).ceil() as i32;
-            let columns = 300 + 2 * reach as usize;
-            let rows = 400 + 2 * reach as usize;
-            let mut pixels = vec![0; columns * rows * 4];
-            paint(&mut pixels, look, columns, reach);
-            let alpha = |x: i32, y: i32| {
-                let (x, y) = ((x + reach) as usize, (y + reach) as usize);
-                pixels[(y * columns + x) * 4 + 3]
-            };
-            assert_eq!(alpha(150, 200), 0);
-            // No gap shows around a panel that is still a little smaller.
-            let gap = (400.0 * (1.0 - SMALLEST) / 2.0) as i32;
-            for inside in 0..=gap {
-                assert!(alpha(150, 399 - inside) > 40 && alpha(inside, 200) > 30);
-            }
-            assert_eq!((alpha(150, 380), alpha(20, 200)), (0, 0));
+                dark,
+            });
+            let reach = painting.look.reach();
+            let mut pixels = vec![0; ((width + 2 * reach) * (height + 2 * reach) * 4) as usize];
+            painting.paint(&mut pixels, factor);
+            Self { painting, pixels }
+        }
+
+        /// From the upper left corner of the panel.
+        fn alpha(&self, x: i32, y: i32) -> u8 {
+            let (reach, width) = (self.painting.look.reach(), self.painting.look.size.0);
+            let row = (y + reach) * (width + 2 * reach);
+            self.pixels[(row + x + reach) as usize * 4 + 3]
+        }
+
+        /// How far the middle of a pixel is outside of a panel that is smaller by a `factor`.
+        fn distance(&self, x: i32, y: i32, factor: f32) -> f32 {
+            let Look { size, radius, .. } = self.painting.look;
+            let radius = radius * factor;
+            let [across, down] = [(x, size.0), (y, size.1)].map(|(at, length)| {
+                let half = length as f32 / 2.0;
+                (at as f32 + 0.5 - half).abs() - half * factor + radius
+            });
+            across.max(0.0).hypot(down.max(0.0)) + across.max(down).min(0.0) - radius
+        }
+
+        fn places(&self) -> impl Iterator<Item = (i32, i32)> {
+            let (reach, (width, height)) = (self.painting.look.reach(), self.painting.look.size);
+            (-reach..height + reach).flat_map(move |y| (-reach..width + reach).map(move |x| (x, y)))
+        }
+    }
+
+    #[test]
+    fn the_shadow_is_around_the_panel_and_ends_before_its_window_does() {
+        for scale in [1.0, 1.5] {
+            let shadow = Picture::new((300, 400), scale, true, 1.0);
+            let reach = shadow.painting.look.reach();
+            let alpha = |x: i32, y: i32| shadow.alpha(x, y);
             assert!(alpha(150, 402) > 60, "{}", alpha(150, 402));
-            assert!(alpha(1, 398) > 30);
+            assert!(alpha(1, 398) > 30 && alpha(-1, 200) > 30 && alpha(150, -1) > 20);
             // Both sides are the same, and nothing changes along the edges.
             for y in [-10, 0, 200, 390, 410] {
                 for x in -reach..150 {
@@ -696,9 +951,60 @@ mod tests {
             for x in [-20, -3, 0, 5] {
                 assert_eq!(alpha(x, 180), alpha(x, 220));
             }
-            for x in 0..columns as i32 {
-                assert!(alpha(x - reach, rows as i32 - reach - 1) <= 4);
-                assert!(alpha(x - reach, -reach) <= 1);
+            for x in -reach..300 + reach {
+                assert!(alpha(x, 399 + reach) <= 4 && alpha(x, -reach) <= 1);
+            }
+        }
+    }
+
+    /// A panel of glass would show it, and be darker along its edges.
+    #[test]
+    fn nothing_of_the_shadow_is_below_the_panel() {
+        for (size, scale) in [((380, 560), 1.0), ((381, 563), 1.25), ((760, 1120), 2.0)] {
+            for (dark, factor) in [(true, 1.0), (false, 1.0), (true, 0.94), (true, 0.9871)] {
+                let shadow = Picture::new(size, scale, dark, factor);
+                for (x, y) in shadow.places() {
+                    if shadow.distance(x, y, factor) < -0.501 {
+                        assert_eq!(shadow.alpha(x, y), 0, "{size:?} {factor}: {x} {y}");
+                    }
+                }
+                // Not even a trace below its straight edges when it is as large as its window.
+                if factor == 1.0 {
+                    let (x, y) = (size.0 / 2, size.1 / 2);
+                    let edges = [(0, y), (size.0 - 1, y), (x, 0), (x, size.1 - 1)];
+                    assert!(edges.iter().all(|(x, y)| shadow.alpha(*x, *y) == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn there_is_no_gap_around_a_panel_that_is_still_smaller() {
+        let size = (380, 560);
+        // Behind such a small one all of the shadow can be seen that is around the others.
+        let all = Picture::new(size, 1.0, true, 0.5);
+        for factor in [SMALLEST, 0.97, 0.9871, 0.999, 1.0] {
+            let shadow = Picture::new(size, 1.0, true, factor);
+            for (x, y) in shadow.places() {
+                // Also below the pixels that the panel covers partly.
+                if shadow.distance(x, y, factor) > -0.37 {
+                    assert_eq!(shadow.alpha(x, y), all.alpha(x, y), "{factor}: {x} {y}");
+                }
+            }
+        }
+        assert!(all.alpha(190, 542) > 90 && all.alpha(17, 280) > 60);
+    }
+
+    #[test]
+    fn a_shadow_that_follows_the_size_of_the_panel_looks_like_a_new_one() {
+        for (size, scale) in [((380, 560), 1.0), ((341, 403), 1.25), ((760, 1120), 2.0)] {
+            let steps = [0.94, 0.9412, 0.96, 0.9993, 1.0, 0.9999, 0.97, 1.0, 0.94];
+            let mut shadow = Picture::new(size, scale, false, steps[0]);
+            for step in steps.windows(2) {
+                let Picture { painting, pixels } = &mut shadow;
+                painting.change(pixels, step[0], step[1]);
+                let new = Picture::new(size, scale, false, step[1]);
+                assert!(shadow.pixels == new.pixels, "{size:?} {step:?}");
             }
         }
     }

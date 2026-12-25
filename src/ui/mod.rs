@@ -71,7 +71,8 @@ use live::Painter;
 
 /// Posted by the loader when something it was asked for is ready.
 pub const LOADED: u32 = WM_APP + 2;
-/// Posted when the rim of a panel of glass was painted anew, see `live`.
+/// Posted when the rim of a panel of glass was painted anew, or when what is drawn on the panel can be
+/// told again, see `live`.
 pub const BELOW: u32 = WM_APP + 4;
 pub const TIMER_CARET: usize = 1;
 pub const TIMER_TIP: usize = 2;

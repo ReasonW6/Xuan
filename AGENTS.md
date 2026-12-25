@@ -68,7 +68,8 @@ cargo fmt
 - 搜索分两步：预览文字在 `App::choose_shown` 中当场匹配；比预览长的文本由 `search.rs` 的线程查找，每帧最多等它 8 毫秒，没查完时先沿用上一次搜索的结果（`Hit::is_guess`）。
 - 为绘制准备的排版和图片放在 `Recent` 中，太多时只丢掉当前这一帧没有用到的。
 - `live.rs` 的 `Painter` 和 `optics.rs` 的 `Glass` 都在处理器上画玻璃，要和 `glass.hlsl` 的 `lens` 和 `lean` 一致；改动着色器或玻璃的参数后运行 `without_shaders`（三个测试）。发布构建为体积优化，不会自动向量化，所以这里手写 SSE2；小函数和闭包也不会内联，所以 `optics.rs` 最里层的计算用宏。玻璃的形状（`optics::Shape`）不能依赖下面的内容，因为它在读回画布之前算好，并留给下一帧用。
-- 面板下面的画面从自己的面板读回（`Painter::look_through`）：屏幕上看到的减去画上去的。因此提交新内容后要用 `Watch::forget_page` 和 `show_page` 告诉它。
+- 面板下面的画面从自己的面板读回（`Painter::look_through`）：屏幕上看到的减去画上去的。因此提交新内容后要用 `Watch::forget_page` 和 `show_page` 告诉它，面板隐藏或缩小之前要用 `Watch::stop`，否则没有面板的画面会被当成面板透出来的。这个线程的优先级较低，界面线程不能等它：像素在它看的时候借给它（`live::Page`），锁里不做费时的事。
+- 合成器会模糊面板背后的一切，读回时也看得到，所以阴影（`desktop.rs` 的 `Shadow`）不能伸到面板下面，面板打开和关闭时按它当时的大小挖去。
 - 条目看起来像什么（代码、表格、颜色、链接、图片等）由 `look.rs` 判断，比 `Kind` 更细。表格的识别和绘制在 `table.rs`，从 HTML 取出单元格在 `html.rs`。
 - 只有 `sites.rs` 联网，只为获取网站图标，约束见 [ADR 0006](docs/adr/0006-site-icons-from-the-sites.md)。测试中不联网。只有面板用得到的系统库在 `build.rs` 中设为延迟加载。
 

@@ -5,6 +5,7 @@
 //! the result. How it does that and what it costs is in docs/adr/0007.
 
 use std::arch::x86_64::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -805,18 +806,93 @@ pub struct Wish {
 // Windows can be asked about from every thread.
 unsafe impl Send for Wish {}
 
-/// What was drawn on the panel, as long as that is what the screen shows.
-#[derive(Default)]
+/// What was drawn on the panel, as long as that is what the screen shows. The panel says with every
+/// frame that it is not any more, and must not wait for that: the thread that looks at it has a lower
+/// priority, and can be held up for long while it does.
 struct Page {
-    pixels: Pixels,
-    /// Since when, and which one it is.
-    since: Option<Instant>,
-    number: u64,
+    start: Instant,
+    /// Since when it is shown, in microseconds from the start, or 0. No two have the same.
+    since: AtomicU64,
+    pixels: Mutex<Lent>,
+}
+
+/// The pixels are away while they are looked at. There is only one set of them, as they are large.
+#[derive(Default)]
+struct Lent {
+    pixels: Option<Pixels>,
+    is_away: bool,
+    /// Whether the panel has something newer for them by now.
+    is_awaited: bool,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            since: AtomicU64::new(0),
+            pixels: Mutex::default(),
+        }
+    }
+}
+
+impl Page {
+    fn forget(&self) {
+        self.since.store(0, Ordering::SeqCst);
+    }
+
+    fn is_shown(&self) -> bool {
+        self.since.load(Ordering::SeqCst) != 0
+    }
+
+    /// `copy` brings the pixels that were there before up to date. It is not called while they are away.
+    fn show(&self, copy: impl FnOnce(&mut Pixels) -> crate::win::Result<()>) {
+        let mut lent = lock(&self.pixels);
+        if lent.is_away {
+            lent.is_awaited = true;
+            return;
+        }
+        self.forget();
+        if copy(lent.pixels.get_or_insert_default()).is_ok() {
+            let since = self.start.elapsed().as_micros() as u64;
+            self.since.store(since.max(1), Ordering::SeqCst);
+        }
+    }
+
+    /// Which page the screen shows for certain, if it is a known one.
+    fn arrived(&self) -> Option<u64> {
+        let since = self.since.load(Ordering::SeqCst);
+        let time = self.start.elapsed().as_micros() as u64;
+        let has_arrived = time.saturating_sub(since) > ARRIVAL.as_micros() as u64;
+        (since != 0 && has_arrived).then_some(since)
+    }
+
+    /// The pixels of this page, unless it was forgotten or there is another one by now. What was on the
+    /// screen before this was asked for belongs to them.
+    fn borrow(&self, since: u64) -> Option<Pixels> {
+        let mut lent = lock(&self.pixels);
+        if self.since.load(Ordering::SeqCst) != since {
+            return None;
+        }
+        let pixels = lent.pixels.take();
+        lent.is_away = pixels.is_some();
+        pixels
+    }
+
+    /// Returns whether the panel should hear that they are there again.
+    fn give_back(&self, pixels: Pixels) -> bool {
+        let mut lent = lock(&self.pixels);
+        (lent.pixels, lent.is_away) = (Some(pixels), false);
+        std::mem::take(&mut lent.is_awaited)
+    }
 }
 
 #[derive(Default)]
 struct State {
     wish: Option<Wish>,
+    /// How often there was none any more. A rim that was begun before that is not wanted.
+    stops: u64,
+    /// The panel may not have got the last rim because of that.
+    starts_over: bool,
     /// When it changed last, and whether something has happened after which much may look different.
     moved: Option<Instant>,
     hurries: bool,
@@ -831,7 +907,7 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
-    page: Mutex<Page>,
+    page: Page,
     news: Condvar,
 }
 
@@ -848,10 +924,21 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Watch {
     /// `begun` has painted the rim of a panel in this area already.
     pub fn start(begun: Option<(Painter, RECT)>) -> Self {
+        Self::start_with(begun, || {
+            let mut camera = Camera::new();
+            move |area| camera.take(area)
+        })
+    }
+
+    /// `prepare` makes what takes the pictures of the screen, in the thread that does it.
+    fn start_with<Take: FnMut(RECT) -> crate::win::Result<Pixels>>(
+        begun: Option<(Painter, RECT)>,
+        prepare: impl FnOnce() -> Take + Send + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared::default());
         let thread = std::thread::spawn({
             let shared = Arc::clone(&shared);
-            move || watch(&shared, begun)
+            move || watch(&shared, begun, prepare())
         });
         Self {
             shared,
@@ -859,10 +946,21 @@ impl Watch {
         }
     }
 
-    /// Goes on with something else, or waits.
-    pub fn follow(&self, wish: Option<Wish>) {
+    /// Goes on with something else.
+    pub fn follow(&self, wish: Wish) {
         let mut state = lock(&self.shared.state);
-        (state.wish, state.moved, state.is_new) = (wish, Some(Instant::now()), true);
+        (state.wish, state.moved, state.is_new) = (Some(wish), Some(Instant::now()), true);
+        self.shared.news.notify_one();
+    }
+
+    /// Waits, because the panel goes away. It has to be told before the screen shows anything of that: no
+    /// picture that is taken from now on is used, and no rim comes any more.
+    pub fn stop(&self) {
+        self.forget_page();
+        let mut state = lock(&self.shared.state);
+        (state.wish, state.rim) = (None, None);
+        (state.starts_over, state.is_new) = (true, true);
+        state.stops += 1;
         self.shared.news.notify_one();
     }
 
@@ -875,15 +973,26 @@ impl Watch {
 
     /// Something else is drawn on the panel from now on.
     pub fn forget_page(&self) {
-        lock(&self.shared.page).since = None;
+        self.shared.page.forget();
+    }
+
+    /// Whether what is drawn on the panel is known.
+    pub fn has_page(&self) -> bool {
+        self.shared.page.is_shown()
+    }
+
+    /// Tells whether it is stopped at a moment, also while something else has it.
+    #[cfg(test)]
+    pub fn stopped(&self) -> impl Fn() -> bool + use<> {
+        let shared = Arc::clone(&self.shared);
+        move || !shared.page.is_shown() && lock(&shared.state).wish.is_none()
     }
 
     /// Tells what is drawn on the panel. It has not changed since the last frame. `copy` brings the
-    /// pixels that were there before up to date.
+    /// pixels that were there before up to date. If they are still being looked at, nothing happens, and
+    /// [`BELOW`] tells when it is worth another try.
     pub fn show_page(&self, copy: impl FnOnce(&mut Pixels) -> crate::win::Result<()>) {
-        let mut page = lock(&self.shared.page);
-        page.since = copy(&mut page.pixels).ok().map(|()| Instant::now());
-        page.number += 1;
+        self.shared.page.show(copy);
     }
 
     /// The last rim, if there is a new one.
@@ -908,14 +1017,21 @@ impl Drop for Watch {
     }
 }
 
-fn watch(shared: &Shared, begun: Option<(Painter, RECT)>) {
+fn tell(panel: HWND) {
+    let _ = unsafe { PostMessageW(Some(panel), BELOW, WPARAM(0), LPARAM(0)) };
+}
+
+fn watch(
+    shared: &Shared,
+    begun: Option<(Painter, RECT)>,
+    mut take: impl FnMut(RECT) -> crate::win::Result<Pixels>,
+) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let (mut painter, mut at) = begun.unzip();
     // A picture of what is around the panel while that moves, taken without it.
     let mut around: Option<Screen> = None;
-    let mut camera = Camera::new();
     let mut last: Option<(u64, Pixels)> = None;
     let mut changed = Instant::now();
     let mut state = lock(&shared.state);
@@ -939,7 +1055,8 @@ fn watch(shared: &Shared, begun: Option<(Painter, RECT)>) {
         let is_moving = |state: &State| state.moved.is_some_and(|at| at.elapsed() < REST);
         let moves = is_moving(&state);
         let has_arrived = |at: Option<Instant>| at.is_none_or(|at| at.elapsed() > ARRIVAL);
-        let is_rim_there = state.rim.is_none() && has_arrived(state.taken);
+        let (stops, starts_over) = (state.stops, std::mem::take(&mut state.starts_over));
+        let is_rim_there = state.rim.is_none() && has_arrived(state.taken) && !starts_over;
         drop(state);
 
         let RECT {
@@ -956,7 +1073,7 @@ fn watch(shared: &Shared, begun: Option<(Painter, RECT)>) {
                 painter.insert(Painter::new(&wish.lens, wish.scale, size))
             }
         };
-        let mut is_new = painter.set_color(&wish.lens);
+        let mut is_new = painter.set_color(&wish.lens) || starts_over;
         if at != Some(wish.area) {
             let screens = screen_around(wish.area);
             if !around
@@ -976,27 +1093,28 @@ fn watch(shared: &Shared, begun: Option<(Painter, RECT)>) {
             (at, is_new, last) = (Some(wish.area), true, None);
         } else if !moves {
             around = None;
-            let page = lock(&shared.page);
-            let number = page.number;
-            let is_there = |page: &Page| page.since.is_some() && has_arrived(page.since);
-            let is_settled = is_rim_there && is_there(&page);
-            drop(page);
-            if is_settled && let Ok(screen) = camera.take(wish.area) {
-                let page = lock(&shared.page);
-                let is_same = page.number == number && is_there(&page);
+            let shown = shared.page.arrived().filter(|_| is_rim_there);
+            if let Some(number) = shown
+                && let Ok(screen) = take(wish.area)
+            {
                 let is_known = last.as_ref().is_some_and(|(before, pixels)| {
                     *before == number && pixels.data == screen.data
                 });
-                let view = View {
-                    screen: &screen,
-                    before: last.as_ref().map(|(_, pixels)| pixels),
-                    page: &page.pixels,
-                };
-                // The panel may have got another size since the wish was read. There is a new one then.
-                if is_same && !is_known && view.has_size(size) {
-                    let above = Above::new(&wish);
-                    is_new |= painter.look_through(&view, |area| above.lets_see(area));
-                    last = Some((number, screen));
+                if !is_known && let Some(page) = shared.page.borrow(number) {
+                    let view = View {
+                        screen: &screen,
+                        before: last.as_ref().map(|(_, pixels)| pixels),
+                        page: &page,
+                    };
+                    // The panel may have got another size since the wish was read. There is a new one then.
+                    if view.has_size(size) {
+                        let above = Above::new(&wish);
+                        is_new |= painter.look_through(&view, |area| above.lets_see(area));
+                        last = Some((number, screen));
+                    }
+                    if shared.page.give_back(page) {
+                        tell(wish.panel);
+                    }
                 }
             }
         }
@@ -1008,9 +1126,9 @@ fn watch(shared: &Shared, begun: Option<(Painter, RECT)>) {
         // However often it is woken, there is nothing more to see before this.
         std::thread::sleep(MOVING.saturating_sub(start.elapsed()));
         state = lock(&shared.state);
-        if rim.is_some() {
+        if rim.is_some() && state.stops == stops {
             state.rim = rim;
-            let _ = unsafe { PostMessageW(Some(wish.panel), BELOW, WPARAM(0), LPARAM(0)) };
+            tell(wish.panel);
         }
         let pace = match changed.elapsed() {
             _ if is_moving(&state) => MOVING,
@@ -1348,6 +1466,148 @@ mod tests {
         }
     }
 
+    /// The rim that comes within this time.
+    fn wait_for(watch: &Watch, milliseconds: u64) -> Option<Rim> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(milliseconds) {
+            if let Some(rim) = watch.next() {
+                return Some(rim);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    }
+
+    #[test]
+    fn a_screen_without_the_panel_says_nothing_about_its_rim() {
+        const SIZE: (u32, u32) = (380, 560);
+        let area = whole(SIZE);
+        let lens = Lens {
+            area: rect(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32),
+            ..glass()
+        };
+        let mut painter = Painter::new(&lens, 1.0, SIZE);
+        painter.look(&gray(200, SIZE));
+        painter.paint();
+        // What the screen shows, how many pictures of it were begun, and what holds them up.
+        let shade = Arc::new(AtomicU64::new(200));
+        let begun = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(Mutex::new(()));
+        let watch = Watch::start_with(Some((painter, area)), {
+            let (shade, begun, gate) = (shade.clone(), begun.clone(), gate.clone());
+            move || {
+                move |_| {
+                    let shade = shade.load(Ordering::SeqCst) as u8;
+                    begun.fetch_add(1, Ordering::SeqCst);
+                    drop(lock(&gate));
+                    Ok(gray(shade, SIZE))
+                }
+            }
+        });
+        let follow = || {
+            watch.follow(Wish {
+                panel: HWND::default(),
+                shadow: None,
+                area,
+                lens,
+                scale: 1.0,
+            });
+        };
+        let show_page = || {
+            watch.show_page(|pixels| {
+                // Nothing is drawn on it.
+                pixels.data = vec![0; (SIZE.0 * SIZE.1 * 4) as usize];
+                (pixels.width, pixels.height) = SIZE;
+                Ok(())
+            });
+        };
+        follow();
+        assert!(wait_for(&watch, 300).is_none());
+        assert_eq!(begun.load(Ordering::SeqCst), 0, "its page is not known");
+        show_page();
+        let before = wait_for(&watch, 5000).unwrap();
+
+        // The panel is hidden while a picture is taken, which shows only a bright desktop.
+        let hold = lock(&gate);
+        let pictures = begun.load(Ordering::SeqCst);
+        shade.store(255, Ordering::SeqCst);
+        let start = Instant::now();
+        while begun.load(Ordering::SeqCst) == pictures {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        watch.stop();
+        drop(hold);
+        assert!(wait_for(&watch, 400).is_none());
+
+        // It comes back with the rim that it had, and is only looked at once its page is known.
+        follow();
+        let after = wait_for(&watch, 5000).unwrap();
+        assert_eq!(difference(&before, &after).1, 0);
+        let pictures = begun.load(Ordering::SeqCst);
+        assert!(wait_for(&watch, 300).is_none());
+        assert_eq!(begun.load(Ordering::SeqCst), pictures);
+        show_page();
+        let bright = wait_for(&watch, 5000).unwrap();
+        assert!(difference(&before, &bright).0 > 8.0);
+
+        // One that the panel has not taken yet is dropped as well.
+        shade.store(40, Ordering::SeqCst);
+        let start = Instant::now();
+        while lock(&watch.shared.state).rim.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        watch.stop();
+        assert!(watch.next().is_none() && watch.stopped()());
+
+        // So is one that is still being painted.
+        follow();
+        while lock(&watch.shared.state).is_new {
+            std::thread::yield_now();
+        }
+        watch.stop();
+        assert!(wait_for(&watch, 300).is_none());
+    }
+
+    #[test]
+    fn the_panel_does_not_wait_while_its_page_is_looked_at() {
+        let page = Page::default();
+        let draw = |shade: u8| {
+            move |pixels: &mut Pixels| {
+                if pixels.data.is_empty() {
+                    *pixels = gray(0, SIZE);
+                }
+                pixels.data[0] = shade;
+                Ok(())
+            }
+        };
+        let arrive = || {
+            std::thread::sleep(ARRIVAL + Duration::from_millis(2));
+            page.arrived().unwrap()
+        };
+        page.show(draw(1));
+        assert!(page.is_shown() && page.arrived().is_none());
+        let first = arrive();
+        let pixels = page.borrow(first).unwrap();
+        let place = pixels.data.as_ptr();
+
+        // Each of these would wait for ever if they were locked.
+        page.forget();
+        page.show(|_| panic!("they are away"));
+        assert!(!page.is_shown());
+        assert!(page.give_back(pixels), "the panel has something newer");
+        page.show(draw(2));
+        let second = arrive();
+        // It is the same memory, and a page that is gone is not mixed up with the one after it.
+        assert!(page.borrow(first).is_none());
+        let pixels = page.borrow(second).unwrap();
+        assert_eq!((pixels.data[0], pixels.data.as_ptr()), (2, place));
+        assert!(!page.give_back(pixels));
+        page.forget();
+        assert!(page.borrow(second).is_none() && page.arrived().is_none());
+    }
+
     /// It takes pictures of the real screen, but keeps none of them.
     #[test]
     #[ignore]
@@ -1372,18 +1632,16 @@ mod tests {
                     right: left + SIZE.0 as i32,
                     bottom: top + SIZE.1 as i32,
                 };
-                watch.follow(Some(Wish {
+                watch.follow(Wish {
                     panel: window,
                     shadow: None,
                     area,
                     lens: glass(),
                     scale: 1.0,
-                }));
+                });
                 assert!(wait(5000).is_some_and(|rim| rim.size == SIZE));
             }
-            watch.follow(None);
-            std::thread::sleep(Duration::from_millis(50));
-            watch.next();
+            watch.stop();
             assert!(wait(400).is_none());
             let start = Instant::now();
             drop(watch);

@@ -164,7 +164,7 @@ pub struct App {
     watched: Option<Watched>,
     /// What has painted the first rim, and where that was.
     painter: Option<(Painter, RECT)>,
-    shadow: Option<Shadow>,
+    pub shadow: Option<Shadow>,
     pub motion: Motion,
     pub loader: Loader,
 
@@ -920,11 +920,7 @@ impl App {
         let is_there = self.openness() == 1.0 || matches!(self.drag, Some(Drag::Window(_)));
         let is_shown = is_there && unsafe { IsWindowVisible(self.window) }.as_bool();
         if self.closing || !is_shown || !canvas.is_see_through() {
-            if self.watched.take().is_some()
-                && let Some(watch) = &self.watch
-            {
-                watch.follow(None);
-            }
+            self.stop_watching();
             return Ok(());
         }
         let area = self.window_area();
@@ -935,16 +931,25 @@ impl App {
             let watch = self
                 .watch
                 .get_or_insert_with(|| Watch::start(painter.take()));
-            watch.follow(Some(Wish {
+            watch.follow(Wish {
                 panel: self.window,
                 shadow,
                 area,
                 lens,
                 scale: self.scale,
-            }));
+            });
             self.watched = Some(wanted);
         }
         Ok(())
+    }
+
+    /// The panel keeps the rim that it has, until it is watched again.
+    fn stop_watching(&mut self) {
+        if self.watched.take().is_some()
+            && let Some(watch) = &self.watch
+        {
+            watch.stop();
+        }
     }
 
     /// Shows the rim that was painted meanwhile. Nothing else has to be drawn for that.
@@ -959,17 +964,9 @@ impl App {
     pub fn show_page(&self, canvas: &mut Canvas) {
         if let Some(watch) = &self.watch
             && self.watched.is_some()
-            && canvas.is_unread()
+            && (canvas.is_unread() || !watch.has_page())
         {
             watch.show_page(|pixels| canvas.read_page(pixels));
-        }
-    }
-
-    /// Moves its shadow along with the panel. If the panel looks different as well, the shadow
-    /// follows when that is drawn.
-    pub fn move_shadow(&mut self, area: RECT) {
-        if let Some(shadow) = &mut self.shadow {
-            let _ = shadow.move_to(area);
         }
     }
 
@@ -986,7 +983,8 @@ impl App {
         let start = if open < 1.0 { SMALLEST } else { 1.0 };
         let size = self.motion.swing("size", start, goal, spring);
         // The window ends where the panel does.
-        canvas.set_stance(size.min(1.0), open)?;
+        let stance = (size.min(1.0), open);
+        canvas.set_stance(stance.0, stance.1)?;
         let is_visible = unsafe { IsWindowVisible(self.window) }.as_bool();
         if is_visible && self.shadow.is_none() {
             self.shadow = Shadow::new().ok();
@@ -995,7 +993,7 @@ impl App {
         if let Some(shadow) = self.shadow.as_mut().filter(|_| is_visible) {
             let shape = (self.theme.corner * self.scale, self.scale);
             // A panel without its shadow is still usable.
-            let _ = shadow.place(self.window, area, shape, self.theme.dark, open);
+            let _ = shadow.place(self.window, area, shape, self.theme.dark, stance);
         }
         Ok(())
     }
@@ -1306,6 +1304,8 @@ impl App {
 
     /// Its shadow is a window of its own, which would stay until the process ends.
     fn hide(&mut self) {
+        // The desktop, as it is seen without the panel, would be taken for what the panel lets through.
+        self.stop_watching();
         unsafe {
             let _ = ShowWindow(self.window, SW_HIDE);
         }
@@ -2520,8 +2520,9 @@ pub mod tests {
     use crate::win::{test_dir, with_private_clipboard};
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongW, RegisterClassW,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GWLP_WNDPROC, GetWindowLongW,
+        RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SHOWWINDOW, WNDCLASSW,
+        WS_VISIBLE,
     };
 
     /// A panel that shows a history with one picture. Its window never has the focus.
@@ -2901,6 +2902,74 @@ pub mod tests {
             app.store.delete(&[id]).unwrap();
             app.perform(Action::Paste(id));
             assert!(is_visible() && app.toast.is_some() && !app.is_finished());
+        });
+    }
+
+    thread_local! {
+        /// Asked when a window is about to be hidden, and what it said.
+        static HIDES: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> = const {
+            std::cell::RefCell::new(None)
+        };
+        static HIDDEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    extern "system" fn hiding_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_SHOWWINDOW && wparam.0 == 0 {
+            HIDDEN.set(HIDES.take().map(|is_ready| is_ready()));
+        }
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// Otherwise its rim would be found out from the desktop without the panel.
+    #[test]
+    fn a_panel_is_not_watched_any_more_when_it_hides() {
+        with_private_clipboard(|_| {
+            let area = RECT {
+                right: 380,
+                bottom: 560,
+                ..Default::default()
+            };
+            let window = create_window(area).unwrap();
+            let mut app = glass_app("app-hide-glass", window);
+            unsafe {
+                let _ = ShowWindow(window, SW_SHOW);
+                SetWindowLongPtrW(window, GWLP_WNDPROC, hiding_proc as *const () as isize);
+            }
+            let watch = Watch::start(None);
+            watch.show_page(|_| Ok(()));
+            let is_stopped = watch.stopped();
+            app.watch = Some(watch);
+            app.watched = Some((area, 1.0, app.theme, 0.6, None));
+            assert!(!is_stopped());
+            HIDES.set(Some(Box::new(is_stopped)));
+            app.hide();
+            assert_eq!(HIDDEN.get(), Some(true));
+            assert!(app.watched.is_none());
+        });
+    }
+
+    #[test]
+    fn a_panel_that_is_watched_again_tells_what_is_drawn_on_it() {
+        with_private_clipboard(|window| {
+            let mut app = glass_app("app-watched-again", window);
+            let mut canvas = hidden_canvas();
+            app.draw(&mut canvas).unwrap();
+            let watched = Some((app.window_area(), 1.0, app.theme, 0.6, None));
+            app.watch = Some(Watch::start(None));
+            for _ in 0..2 {
+                app.watched = watched;
+                app.show_page(&mut canvas);
+                let watch = app.watch.as_ref().unwrap();
+                assert!(watch.has_page() && !canvas.is_unread());
+                // It comes back without another frame, so there is nothing new to read.
+                app.hide();
+                assert!(!app.watch.as_ref().unwrap().has_page());
+            }
         });
     }
 
