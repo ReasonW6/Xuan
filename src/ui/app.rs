@@ -2529,8 +2529,8 @@ pub mod tests {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GWLP_WNDPROC, GetWindowLongW,
-        RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SHOWWINDOW,
-        WM_WINDOWPOSCHANGING, WNDCLASSW, WS_VISIBLE,
+        RegisterClassW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_SHOWWINDOW, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_VISIBLE,
     };
 
     /// A panel that shows a history with one picture. Its window never has the focus.
@@ -3003,6 +3003,34 @@ pub mod tests {
             }
             add_text(&mut app, "another", 9);
             assert!(draw(&mut app));
+        });
+    }
+
+    #[test]
+    fn a_panel_is_not_moved_to_where_it_is() {
+        with_private_clipboard(|_| {
+            let area = RECT {
+                right: 380,
+                bottom: 560,
+                ..Default::default()
+            };
+            let window = create_window(area).unwrap();
+            let mut app = glass_app("app-drag-again", window);
+            unsafe {
+                SetWindowLongPtrW(window, GWLP_WNDPROC, asking_proc as *const () as isize);
+            }
+            app.drag = app.window_drag_at((100.0, 5.0), Some(&Action::Move));
+            // Nobody has seen it move yet, so the first time it does.
+            unsafe {
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                SetWindowPos(window, None, 50, 40, 380, 560, flags).unwrap();
+            }
+            for moves in [true, false] {
+                SAID.set(None);
+                ASKED.set(Some((WM_WINDOWPOSCHANGING, Box::new(|| true))));
+                app.drag_window();
+                assert_eq!((SAID.get().is_some(), app.window_area()), (moves, area));
+            }
         });
     }
 

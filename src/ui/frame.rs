@@ -288,7 +288,10 @@ impl App {
         let mouse = mouse_on_screen();
         let distance = (mouse.x - drag.from.x, mouse.y - drag.from.y);
         let area = dragged(drag.area, drag.edges, distance, self.pixels(MINIMUM));
-        self.place_window(area);
+        // The mouse can be reported more than once for a frame, and is where it was by then.
+        if area != self.window_area() {
+            self.place_window(area);
+        }
     }
 
     pub fn finish_drag(&mut self) {
