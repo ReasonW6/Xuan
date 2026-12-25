@@ -4,8 +4,12 @@
 //! someone wants its icon: the address of the page, which may contain secrets, is never sent.
 
 use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Globalization::IdnToAscii;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::Shell::UrlCombineW;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -72,14 +76,45 @@ pub fn site_of(link: &str) -> Option<String> {
     })
 }
 
+/// Whether icons are still wanted that were asked for before. They are not any more once the user
+/// has switched them off or deleted them.
+#[derive(Clone, Default)]
+pub struct Interest(Arc<AtomicU64>);
+
+/// The interest at the time of a request.
+#[derive(Clone)]
+pub struct Order {
+    interest: Interest,
+    number: u64,
+}
+
+impl Interest {
+    pub fn order(&self) -> Order {
+        Order {
+            interest: self.clone(),
+            number: self.0.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Nobody waits for the answers to earlier orders.
+    pub fn end(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Order {
+    pub fn is_wanted(&self) -> bool {
+        self.interest.0.load(Ordering::SeqCst) == self.number
+    }
+}
+
 /// Asks the site of a link for its icon.
-pub fn ask(link: &str) -> SiteIcon {
+pub fn ask(link: &str, order: &Order) -> SiteIcon {
     // Tests do not go online.
-    let found = if cfg!(test) { Ok(None) } else { find(link) };
-    let (file, wait) = match found {
-        Ok(Some(file)) => (Some(file), FOUND),
-        Ok(None) => (None, NOT_FOUND),
-        Err(_) => (None, NO_ANSWER),
+    let (file, wait) = if cfg!(test) {
+        (None, NOT_FOUND)
+    } else {
+        find(link, order)
     };
     SiteIcon {
         file,
@@ -87,12 +122,14 @@ pub fn ask(link: &str) -> SiteIcon {
     }
 }
 
-/// Fails if the site does not answer.
-fn find(link: &str) -> Result<Option<Vec<u8>>> {
+/// The icon of a site, and when to ask again.
+fn find(link: &str, order: &Order) -> (Option<Vec<u8>>, i64) {
     let Some(site) = Address::of_link(link) else {
-        return Ok(None);
+        return (None, NOT_FOUND);
     };
-    let session = Session::open()?;
+    let Ok(session) = Session::open(order) else {
+        return (None, NO_ANSWER);
+    };
     let mut best: Option<(u32, Vec<u8>)> = None;
     // Returns whether the best one is good enough.
     let mut take = |file: &[u8]| {
@@ -104,22 +141,40 @@ fn find(link: &str) -> Result<Option<Vec<u8>>> {
         best.as_ref().is_some_and(|(length, _)| *length >= ENOUGH)
     };
     // Most sites have one here, which is less to load than a page.
-    let usual = session.get(site.at("/favicon.ico"), None, LONGEST_ICON)?;
-    if !usual.is_some_and(|(_, file)| take(&file))
-        && let Some((page, text)) = session.get(site.at("/"), None, LONGEST_PAGE)?
-    {
-        let icons = html::icons(&String::from_utf8_lossy(&text), LENGTH);
-        let addresses = icons.iter().filter_map(|icon| page.join(icon));
-        for address in addresses.take(MOST_TRIES) {
-            let answer = session.get(address, Some(&page), LONGEST_ICON);
-            if let Ok(Some((_, file))) = answer
-                && take(&file)
-            {
-                break;
+    let mut fails = match session.get(site.at("/favicon.ico"), None, LONGEST_ICON) {
+        Ok(Answer::Found(_, file)) if take(&file) => {
+            return (best.map(|(_, file)| file), FOUND);
+        }
+        Ok(Answer::Busy) => true,
+        Ok(_) => false,
+        // The page would not answer either.
+        Err(_) => return (None, NO_ANSWER),
+    };
+    match session.get(site.at("/"), None, LONGEST_PAGE) {
+        Ok(Answer::Found(page, text)) => {
+            let icons = html::icons(&String::from_utf8_lossy(&text), LENGTH);
+            let addresses = icons.iter().filter_map(|icon| page.join(icon));
+            for address in addresses.take(MOST_TRIES) {
+                match session.get(address, Some(&page), LONGEST_ICON) {
+                    Ok(Answer::Found(_, file)) if take(&file) => {
+                        fails = false;
+                        break;
+                    }
+                    Ok(Answer::Found(..) | Answer::Nothing) => {}
+                    Ok(Answer::Busy) | Err(_) => fails = true,
+                }
             }
         }
+        Ok(Answer::Nothing) => {}
+        Ok(Answer::Busy) | Err(_) => fails = true,
     }
-    Ok(best.map(|(_, file)| file))
+    let wait = match (&best, fails) {
+        (Some(_), false) => FOUND,
+        // There may be a better one.
+        (Some(_), true) | (None, false) => NOT_FOUND,
+        (None, true) => NO_ANSWER,
+    };
+    (best.map(|(_, file)| file), wait)
 }
 
 /// Something on a public site.
@@ -155,7 +210,7 @@ impl Address {
             Some((host, port)) => (host, port.parse().ok()?),
             None => (place, if is_secure { 443 } else { 80 }),
         };
-        let host = host.trim_end_matches('.').to_lowercase();
+        let host = ascii(host.trim_end_matches('.'))?;
         let path = if path.starts_with('/') {
             path.to_owned()
         } else {
@@ -226,6 +281,56 @@ fn is_public(host: &str) -> bool {
         )
 }
 
+/// The name of a host as it is known to the servers for names.
+fn ascii(host: &str) -> Option<String> {
+    if host.is_ascii() {
+        return Some(host.to_ascii_lowercase());
+    }
+    let host: Vec<u16> = host.encode_utf16().collect();
+    let mut name = [0; 256];
+    let length = unsafe { IdnToAscii(0, &host, Some(&mut name)) };
+    let name = name.get(..usize::try_from(length).ok()?)?;
+    (!name.is_empty()).then(|| from_wide(name).to_ascii_lowercase())
+}
+
+/// Whether the name of a host leads into the network of the user or to this computer, which the
+/// name itself does not tell. Programs that hand out addresses of their own for all names, like some
+/// for proxies, hide that. If a name is unknown here, a proxy may still know it.
+fn leads_inside(address: &Address) -> bool {
+    let found = (address.host.as_str(), address.port).to_socket_addrs();
+    found.is_ok_and(|mut found| found.any(|found| is_inside(found.ip())))
+}
+
+fn is_inside(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_multicast()
+                || first == 0
+                || first >= 240
+                // Shared by the customers of a provider.
+                || (first == 100 && (64..128).contains(&second))
+        }
+        IpAddr::V6(address) => {
+            let embedded = match address.segments() {
+                [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                    Some(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)))
+                }
+                _ => None,
+            };
+            address.is_loopback()
+                || address.is_unspecified()
+                || address.is_unique_local()
+                || address.is_unicast_link_local()
+                || address.is_multicast()
+                || embedded.is_some_and(|address| is_inside(address.into()))
+        }
+    }
+}
+
 struct Handle(*mut c_void);
 
 impl Handle {
@@ -243,13 +348,23 @@ impl Drop for Handle {
     }
 }
 
-struct Session {
-    handle: Handle,
-    until: Instant,
+/// What a site has at an address.
+enum Answer {
+    /// Where it really is, and what.
+    Found(Address, Vec<u8>),
+    Nothing,
+    /// It cannot tell now.
+    Busy,
 }
 
-impl Session {
-    fn open() -> Result<Self> {
+struct Session<'a> {
+    handle: Handle,
+    until: Instant,
+    order: &'a Order,
+}
+
+impl<'a> Session<'a> {
+    fn open(order: &'a Order) -> Result<Self> {
         unsafe {
             // Some sites do not answer programs that they do not know.
             let agent = w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
@@ -268,40 +383,41 @@ impl Session {
             Ok(Self {
                 handle,
                 until: Instant::now() + PATIENCE,
+                order,
             })
         }
     }
 
-    /// What is at an address, but not much more than the first `longest` bytes, and where that
-    /// really is. `None` if there is nothing. Some sites only give an icon to who comes `from`
-    /// their page.
-    fn get(
-        &self,
-        mut address: Address,
-        from: Option<&Address>,
-        longest: usize,
-    ) -> Result<Option<(Address, Vec<u8>)>> {
+    /// What is at an address, but not much more than the first `longest` bytes. Some sites only give
+    /// an icon to who comes `from` their page. Fails if there is no connection.
+    fn get(&self, mut address: Address, from: Option<&Address>, longest: usize) -> Result<Answer> {
         for _ in 0..=MOST_REDIRECTS {
+            // Followed here and not by Windows, so that it leads nowhere it should not.
+            if leads_inside(&address) {
+                return Ok(Answer::Nothing);
+            }
             let request = self.send(&address, from)?;
             let next = match request.status()? {
                 200 => {
                     let data = self.read(&request, longest)?;
-                    return Ok(Some((address, data)));
+                    return Ok(Answer::Found(address, data));
                 }
                 301..=303 | 307 | 308 => request.target().and_then(|to| address.join(&to)),
-                429 | 500.. => return Err("网站暂时没有响应".into()),
+                429 | 500.. => return Ok(Answer::Busy),
                 _ => None,
             };
-            // Followed here and not by Windows, so that it leads nowhere it should not.
             let Some(next) = next else {
-                return Ok(None);
+                return Ok(Answer::Nothing);
             };
             address = next;
         }
-        Ok(None)
+        Ok(Answer::Nothing)
     }
 
-    fn check_time(&self) -> Result<()> {
+    fn go_on(&self) -> Result<()> {
+        if !self.order.is_wanted() {
+            return Err("不再需要这个图标".into());
+        }
         if Instant::now() > self.until {
             return Err("网站太久没有响应".into());
         }
@@ -309,7 +425,7 @@ impl Session {
     }
 
     fn send(&self, address: &Address, from: Option<&Address>) -> Result<Request> {
-        self.check_time()?;
+        self.go_on()?;
         let from = from.map(|page| HSTRING::from(page.root() + "/"));
         let from = from
             .as_ref()
@@ -358,7 +474,7 @@ impl Session {
         const STEP: usize = 1 << 14;
         let mut data = Vec::new();
         loop {
-            self.check_time()?;
+            self.go_on()?;
             let length = data.len();
             data.resize(length + STEP, 0);
             let (place, mut count) = (data[length..].as_mut_ptr(), 0);
@@ -426,7 +542,7 @@ mod tests {
             site("http://user:word@example.com:8080?a"),
             "example.com:8080"
         );
-        assert_eq!(site("https://例子.中国/路径"), "例子.中国");
+        assert_eq!(site("https://例子.中国/路径"), "xn--fsqu00a.xn--fiqs8s");
         for link in [
             "ftp://example.com/a",
             "http://localhost:3000/",
@@ -443,6 +559,42 @@ mod tests {
         ] {
             assert_eq!(site_of(link), None, "{link}");
         }
+    }
+
+    #[test]
+    fn names_that_lead_inside_are_noticed() {
+        for address in [
+            "10.1.2.3",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:192.168.1.1",
+            "64:ff9b::a00:1",
+        ] {
+            assert!(is_inside(address.parse().unwrap()), "{address}");
+        }
+        // Some programs for proxies give addresses like the first one to all sites.
+        for address in ["198.18.0.1", "140.82.112.3", "2606:4700::6810:1"] {
+            assert!(!is_inside(address.parse().unwrap()), "{address}");
+        }
+    }
+
+    #[test]
+    fn an_order_ends_with_the_interest() {
+        let interest = Interest::default();
+        let order = interest.order();
+        assert!(order.is_wanted());
+        interest.end();
+        assert!(!order.is_wanted() && interest.order().is_wanted());
+        // It does not even open a connection.
+        let session = Session::open(&order).unwrap();
+        assert!(session.go_on().is_err());
     }
 
     #[test]
@@ -484,15 +636,14 @@ mod tests {
                 scope.spawn(move || {
                     crate::win::initialize_com();
                     let start = Instant::now();
-                    let icon = find(link);
+                    let (icon, wait) = find(link, &Interest::default().order());
                     let time = start.elapsed();
-                    if let (Ok(Some(file)), Ok(folder)) = (&icon, std::env::var("SHOTS")) {
+                    if let (Some(file), Ok(folder)) = (&icon, std::env::var("SHOTS")) {
                         let site = site_of(link).unwrap().replace(':', "-");
                         std::fs::write(format!("{folder}/icon-{site}.png"), file).unwrap();
                     }
-                    let icon = icon
-                        .map(|file| file.map(|file| (image::size_of(&file).unwrap(), file.len())));
-                    println!("{link} {time:?} {icon:?}");
+                    let icon = icon.map(|file| (image::size_of(&file).unwrap(), file.len()));
+                    println!("{link} {time:?} {icon:?} for {} h", wait / HOUR);
                 });
             }
         });

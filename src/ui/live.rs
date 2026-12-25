@@ -36,6 +36,8 @@ const MOMENT: Duration = Duration::from_secs(1);
 const LONG: Duration = Duration::from_secs(5);
 /// When glass that lies on the panel should look exactly right again.
 const REST: Duration = Duration::from_millis(150);
+/// The sum of a cell with more pixels than 16 times 16 would not fit into 16 bits.
+const LARGEST_CELL: usize = 16;
 /// Changes of less than this, of 255, cannot be seen.
 const VISIBLE: f32 = 1.2;
 
@@ -86,7 +88,7 @@ impl Painter {
         };
         let constants = Constants::new(lens, &mapping);
         let sigma = constants.frost_blur * constants.unit;
-        let cell = ((sigma / 2.5) as usize).max(1);
+        let cell = ((sigma / 2.5) as usize).clamp(1, LARGEST_CELL);
         let length = |length: u32| (length + 2 * margin).div_ceil(cell as u32) as usize;
         let grid = (length(size.0), length(size.1));
         let sigma = sigma / cell as f32;
@@ -149,7 +151,6 @@ impl Painter {
             let columns = self.grid.0;
             let row = pixels.width as usize * 4;
             self.next.clear();
-            // The sums of a whole cell fit, because cells are not that large.
             let mut sums = vec![_mm_setzero_si128(); columns];
             for lines in pixels.data.chunks(row * self.cell) {
                 sums.fill(_mm_setzero_si128());
@@ -458,6 +459,12 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
             wait(None);
             continue;
         };
+        // The panel hears later of another screen.
+        if !Watch::is_possible() {
+            glass = None;
+            wait(Some(LONG));
+            continue;
+        }
         let around = overlap(Screen::seen_in(wish.area), wish.screen);
         if is_empty(around) {
             wait(None);
@@ -757,6 +764,20 @@ mod tests {
         };
         assert!(!fill(1));
         assert!(fill(16));
+    }
+
+    #[test]
+    fn glass_is_as_light_at_every_scale() {
+        let shade = |scale: f32| {
+            let mut painter = Painter::new(&glass(), scale, SIZE, MARGIN);
+            painter.look(&gray(255));
+            let panel = painter.paint();
+            let middle = (SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) as usize * 4;
+            panel.data[middle]
+        };
+        for scale in [1.5, 4.0, 4.5, 6.0] {
+            assert!(shade(scale).abs_diff(shade(1.0)) <= 1, "{scale}");
+        }
     }
 
     /// It takes pictures of the real screen, but keeps none of them.

@@ -151,6 +151,16 @@ fn bench_preview_table() {
 
 #[test]
 #[ignore]
+fn bench_preview_wide_table() {
+    preview("wide table", || {
+        let row = |row| (0..800).map(move |column| format!("{}", row * column));
+        let rows = (1..13).map(|index| row(index).collect::<Vec<_>>().join("\t") + "\r\n");
+        text(rows.collect())
+    });
+}
+
+#[test]
+#[ignore]
 fn bench_preview_json() {
     preview("JSON line", || {
         let items = (0..40_000).map(|index| format!("{{\"id\":{index},\"name\":\"条目{index}\"}}"));

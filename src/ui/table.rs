@@ -6,8 +6,10 @@ use super::canvas::{Canvas, Rect, Style, rect};
 use super::look::{find_terms, is_code};
 use super::theme::Theme;
 
-/// Cells do not merge more than this, whatever a page says.
+/// Cells do not merge more than this, whatever a page says, and there are no more columns.
 const MOST_SPAN: usize = 1000;
+/// What would have more cells than this, with those that are empty, is shown as a text.
+const MOST_CELLS: usize = 100_000;
 /// Rows are only as high as their text needs in tables with up to so many cells. Measuring takes
 /// too long for others, in which every cell shows one line.
 const FEW_CELLS: usize = 240;
@@ -105,24 +107,6 @@ impl Table {
         if columns < 2 || (rows.len() < 2 && !is_rich) {
             return None;
         }
-        // Entries begin with their first word, so empty cells before it are missing.
-        let first = &mut rows[0];
-        if first.len() < columns && is_rich {
-            let missing = columns - first.len();
-            first.splice(0..0, vec![String::new(); missing]);
-        }
-        let count = rows.len();
-        let is_full = |(index, row): (usize, &Vec<String>)| {
-            row.len() == columns || (goes_on && index + 1 == count)
-        };
-        let full = rows.iter().enumerate().filter(|row| is_full(*row)).count();
-        if if is_rich {
-            full * 2 < count
-        } else {
-            full < count
-        } {
-            return None;
-        }
         // Documents have tabs behind the numbers of a list.
         let is_marker = |row: &Vec<String>| {
             let marker = row[0].trim();
@@ -133,7 +117,37 @@ impl Table {
                         "•" | "·" | "-" | "*" | "o" | "§" | "\u{f0b7}" | "\u{f0a7}"
                     ))
         };
-        if columns == 2 && rows.iter().all(is_marker) {
+        let mut with_tabs = rows.iter().filter(|row| row.len() > 1);
+        if columns == 2 && with_tabs.all(is_marker) {
+            return None;
+        }
+        // And in front of a paragraph.
+        let has_text = |column: &usize| {
+            let mut cells = rows.iter().filter_map(|row| row.get(*column));
+            cells.any(|cell| !cell.trim().is_empty())
+        };
+        if (0..columns).filter(has_text).count() < 2 {
+            return None;
+        }
+        // Entries begin with their first word, so empty cells before it are missing. A row without
+        // any tab is a title rather than that.
+        let first = &mut rows[0];
+        if (2..columns).contains(&first.len()) && is_rich {
+            let missing = columns - first.len();
+            first.splice(0..0, vec![String::new(); missing]);
+        }
+        let count = rows.len();
+        let is_full = |(index, row): (usize, &Vec<String>)| {
+            row.len() == columns || (goes_on && index + 1 == count)
+        };
+        let full = rows.iter().enumerate().filter(|row| is_full(*row)).count();
+        // Merged cells make rows shorter. With two columns these would look like paragraphs.
+        let is_table = if is_rich && columns > 2 {
+            full * 2 > count
+        } else {
+            full == count
+        };
+        if !is_table || count * columns > MOST_CELLS {
             return None;
         }
         let rows = rows.into_iter().map(|row| {
@@ -165,6 +179,9 @@ impl Table {
             }
             rows.push(split_pipes(line));
         }
+        if rows.len() * columns > MOST_CELLS {
+            return None;
+        }
         let rows = rows.into_iter().map(|row| {
             let mut cells: Vec<_> = row.iter().map(|text| Some(plain_cell(text))).collect();
             cells.resize_with(columns, || Some(Cell::new("")));
@@ -176,44 +193,61 @@ impl Table {
     /// Puts cells into columns in the way of HTML. `heads` tells whether the first row was made of
     /// headings, if that is known.
     pub fn from_cells(cells: Vec<Vec<Cell>>, has_head: bool) -> Option<Self> {
-        let mut rows: Vec<Vec<Option<Cell>>> = Vec::with_capacity(cells.len());
-        // For each column, how many more rows are covered from above.
+        let count = cells.len();
+        // Each cell with the column it begins in.
+        let mut placed: Vec<Vec<(usize, Cell)>> = Vec::with_capacity(count);
+        // For each column, up to which row it is covered from above.
         let mut covered: Vec<usize> = Vec::new();
-        for row in cells {
-            let mut placed: Vec<Option<Cell>> = Vec::new();
+        // For each column, whether a cell begins there.
+        let mut begins: Vec<bool> = Vec::new();
+        for (index, row) in cells.into_iter().enumerate() {
+            let mut at = 0;
+            let mut cells = Vec::with_capacity(row.len());
             for mut cell in row {
-                while covered.get(placed.len()).is_some_and(|rows| *rows > 0) {
-                    covered[placed.len()] -= 1;
-                    placed.push(None);
+                while covered.get(at).is_some_and(|end| *end > index) {
+                    at += 1;
                 }
+                if at >= MOST_SPAN {
+                    break;
+                }
+                // Below the last row is nothing to cover.
+                let (columns, below) = cell.span;
                 cell.span = (
-                    cell.span.0.clamp(1, MOST_SPAN),
-                    cell.span.1.clamp(1, MOST_SPAN),
+                    columns.clamp(1, MOST_SPAN - at),
+                    below.clamp(1, MOST_SPAN).min(count - index),
                 );
-                let (start, (columns, below)) = (placed.len(), cell.span);
-                covered.resize(covered.len().max(start + columns), 0);
-                covered[start..start + columns].fill(below - 1);
-                placed.push(Some(cell));
-                placed.resize_with(start + columns, || None);
+                let end = at + cell.span.0;
+                if cell.span.1 > 1 {
+                    covered.resize(covered.len().max(end), 0);
+                    covered[at..end].fill(index + cell.span.1);
+                }
+                begins.resize(begins.len().max(end), false);
+                begins[at] = true;
+                cells.push((at, cell));
+                at = end;
             }
-            while placed.len() < covered.len() {
-                let above = &mut covered[placed.len()];
-                let is_covered = *above > 0;
-                *above = above.saturating_sub(1);
-                placed.push((!is_covered).then(|| Cell::new("")));
-            }
-            rows.push(placed);
+            placed.push(cells);
         }
-        let columns = covered.len();
-        let count = rows.len();
-        if columns < 2 || count == 0 {
+        // Pages have cells that say to cover more columns than there are. How many columns are there
+        // before each one?
+        let mut columns = 0;
+        let mut before = vec![0];
+        for begins in begins {
+            columns += usize::from(begins);
+            before.push(columns);
+        }
+        if columns < 2 || count == 0 || count * columns > MOST_CELLS {
             return None;
         }
-        for (index, row) in rows.iter_mut().enumerate() {
-            row.resize_with(columns, || Some(Cell::new("")));
-            // Below the last row is nothing to cover.
-            for cell in row.iter_mut().flatten() {
-                cell.span.1 = cell.span.1.min(count - index);
+        let mut rows = vec![vec![Some(Cell::new("")); columns]; count];
+        for (index, cells) in placed.into_iter().enumerate() {
+            for (at, mut cell) in cells {
+                let (start, end) = (before[at], before[at + cell.span.0]);
+                cell.span.0 = end - start;
+                for row in &mut rows[index..index + cell.span.1] {
+                    row[start..end].fill(None);
+                }
+                rows[index][start] = Some(cell);
             }
         }
         Some(Self::new(rows, has_head.then_some(true)))
@@ -683,6 +717,9 @@ mod tests {
         // Empty cells at the start were cut off, and those at the end stay.
         let table = Table::from_text("b\t\r\na\t1\t2\r\n", false, true).unwrap();
         assert_eq!(texts(&table), [["", "b", ""], ["a", "1", "2"]]);
+        // A title above several columns is a cell that covers them.
+        let table = Table::from_text("标题\na\tb\tc\n1\t2\t3", false, true).unwrap();
+        assert_eq!(texts(&table)[0], ["标题", "", ""]);
         // One row is only a table if it came from one.
         assert!(Table::from_text("a\tb", false, true).is_some());
         assert!(Table::from_text("a\tb", false, false).is_none());
@@ -706,6 +743,16 @@ mod tests {
             "普通的文字\n没有表格",
         ] {
             assert_eq!(of_text(text, false, false), None, "{text}");
+        }
+        for text in [
+            "要求如下：\n1.\t准时到达\n2.\t带上证件",
+            "1.\t准时\n2.\t带证\n以上请遵守",
+            "亲爱的同事：\n\t大家好，这是正文第一段。",
+            "第一段\n\t缩进的一段\n又一段",
+            "\t大家好\n\t第二段",
+            "说明：\n姓名\t张三\n电话\t123",
+        ] {
+            assert_eq!(of_text(text, false, true), None, "{text}");
         }
         let code = "int\ta = 1;\nint\tb = 2;";
         assert!(Table::from_text(code, false, false).is_some());
@@ -745,9 +792,28 @@ mod tests {
         // It ends with the table.
         assert_eq!(table.rows[1][0].as_ref().unwrap().span, (1, 2));
         assert_eq!(Table::from_cells(vec![vec![cell("a", 1, 1)]], false), None);
-        // Nobody needs that many columns.
-        let table = Table::from_cells(vec![vec![cell("a", usize::MAX, usize::MAX)]], false);
-        assert_eq!(table.unwrap().size(), (1, MOST_SPAN));
+        // Columns in which nothing begins are none.
+        let table = Table::from_cells(
+            vec![
+                vec![cell("a", 1, usize::MAX), cell("b", 1, 1)],
+                vec![cell("合计", usize::MAX, 1)],
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(texts(&table), [["a", "b"], ["^", "合计"]]);
+        assert_eq!(table.rows[1][1].as_ref().unwrap().span, (1, 1));
+        let row = || vec![cell("a", 1000, 1)];
+        assert_eq!(Table::from_cells(vec![row(); 8000], false), None);
+        // Many columns and many rows are not a table that anybody needs.
+        let wide = std::iter::repeat_with(|| cell("", 1, 1)).take(2000);
+        let mut cells = vec![wide.collect()];
+        assert_eq!(
+            Table::from_cells(cells.clone(), false).unwrap().size(),
+            (1, MOST_SPAN)
+        );
+        cells.extend(vec![vec![cell("a", 1, 1)]; 1000]);
+        assert_eq!(Table::from_cells(cells, false), None);
     }
 
     #[test]

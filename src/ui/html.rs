@@ -43,8 +43,8 @@ fn split(source: &str) -> (&str, &str) {
 /// Cells with more characters than this are parts of a page that is made of tables.
 const LONGEST_CELL: usize = 1000;
 
-/// The table that was copied, if there is nothing else.
-pub fn table(data: &[u8]) -> Option<Table> {
+/// The table that was copied, if there is nothing else, and whether it goes on.
+pub fn table(data: &[u8]) -> Option<(Table, bool)> {
     let source = String::from_utf8_lossy(data);
     let (before, mut html) = split(&source);
     let find = |html: &str, tag: &[u8]| {
@@ -89,7 +89,8 @@ pub fn table(data: &[u8]) -> Option<Table> {
             parser.open(&name, tag, &bold_classes)?;
         }
     }
-    parser.finish()
+    let goes_on = parser.characters >= MAX_LENGTH;
+    Some((parser.finish()?, goes_on))
 }
 
 /// Addresses of the icons that a page names. First those that are at least `length` pixels long,
@@ -199,13 +200,14 @@ impl TableParser {
         for word in text.split(is_space).filter(|word| !word.is_empty()) {
             if self.space && !cell.text.is_empty() && !cell.text.ends_with('\n') {
                 cell.text.push(' ');
+                self.characters += 1;
             }
+            self.characters += word.chars().count();
             cell.text.push_str(word);
             self.is_plain |= self.bold.is_empty() && !cell.is_bold;
             self.space = true;
         }
         self.space = text.ends_with(is_space) || (text.is_empty() && self.space);
-        self.characters += text.chars().count();
         (cell.text.len() <= 4 * LONGEST_CELL || cell.text.chars().count() <= LONGEST_CELL)
             .then_some(())
     }
@@ -781,7 +783,10 @@ mod tests {
             ],
             false,
         );
-        assert_eq!(table(excel.as_bytes()), expected);
+        assert_eq!(
+            table(excel.as_bytes()),
+            expected.map(|table| (table, false))
+        );
         let page = "<div><table><tr><th>a<th>b</tr><tr><td><p>1</p><p>2</p><td><b>x</b> y\
             <table><tr><td>c</td><td>d</td></tr></table></table> </div>";
         let expected = Table::from_cells(
@@ -791,7 +796,18 @@ mod tests {
             ],
             true,
         );
-        assert_eq!(table(page.as_bytes()), expected);
+        assert_eq!(table(page.as_bytes()), expected.map(|table| (table, false)));
+
+        // Only what is shown counts, not the spaces around it.
+        let space = " ".repeat(40);
+        let row = format!("\n{space}<tr>\n{space}<td>a</td>\n{space}<td>\n{space}b</td></tr>");
+        let page = format!("<table>{}</table>", row.repeat(2000));
+        let (whole, goes_on) = table(page.as_bytes()).unwrap();
+        assert_eq!((whole.size(), goes_on), ((2000, 2), false));
+        let row = format!("<tr><td>{}</td><td>b</td></tr>", "a".repeat(99));
+        let page = format!("<table>{}</table>", row.repeat(2000));
+        let (part, goes_on) = table(page.as_bytes()).unwrap();
+        assert_eq!((part.size(), goes_on), ((MAX_LENGTH / 100, 2), true));
     }
 
     #[test]

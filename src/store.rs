@@ -757,6 +757,13 @@ impl Store {
         self.limit_site_icons(most)
     }
 
+    pub fn delete_site_icon(&self, site: &str) -> Result<()> {
+        let hash = self.hash_of_site(site)?;
+        self.database
+            .execute("DELETE FROM site WHERE hash = ?1", [hash.as_slice()])?;
+        Ok(())
+    }
+
     /// Deletes the oldest icons of sites if they take more than `most` bytes. Those that were asked
     /// for last are the last to be asked for again.
     pub fn limit_site_icons(&self, most: i64) -> Result<()> {
@@ -1710,6 +1717,8 @@ mod tests {
         assert!(known(&store, "1").is_none() && known(&store, "2").is_some());
         store.limit_site_icons(most / 2).unwrap();
         assert_eq!(store.site_icons().unwrap(), (5, most / 2));
+        store.delete_site_icon("11").unwrap();
+        assert_eq!(store.site_icons().unwrap().0, 4);
         store.clear().unwrap();
         assert_eq!(count(&store, "SELECT count(*) FROM site"), 0);
     }

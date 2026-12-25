@@ -287,9 +287,10 @@ impl App {
             None => (entry.preview.as_str(), is_cut(entry)),
         };
         let look = match Look::of(entry) {
-            // What was found may only be seen in the words.
+            // What was found may only be seen in the words. Nothing was if it only comes from a
+            // program with such a name.
             Look::Table(table)
-                if !self.terms.is_empty()
+                if (passage.is_some() || !find_terms(&entry.preview, &self.terms).is_empty())
                     && !self.table_shows(canvas, &table, self.picture_width()) =>
             {
                 Look::Text(words(entry))
@@ -1679,7 +1680,7 @@ mod tests {
                 let entry = app.entry(id).unwrap().clone();
                 matches!(app.look(&mut canvas, &entry), Look::Table(_))
             };
-            assert!(is_table("第1行"));
+            assert!(is_table("第1行") && is_table("excel"));
             assert!(!is_table("值11"));
         });
     }

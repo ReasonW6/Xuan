@@ -122,9 +122,12 @@ impl Text {
             .char_indices()
             .nth(MAX_LENGTH)
             .map_or(plain, |(end, _)| &plain[..end]);
+        // Without a table in it, the text has to look exactly like one.
+        let is_rich = entry.rich && html.is_none();
         let table = html.as_deref().and_then(html::table);
-        let table = table.or_else(|| table::of_text(beginning, goes_on, entry.rich));
-        if let Some(table) = table {
+        let table = table.or_else(|| Some((table::of_text(beginning, goes_on, is_rich)?, goes_on)));
+        if let Some((table, is_cut)) = table {
+            let goes_on = goes_on || is_cut;
             let (rows, columns) = table.size();
             let rows = match goes_on {
                 // Cells can have several lines.

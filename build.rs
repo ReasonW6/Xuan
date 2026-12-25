@@ -31,7 +31,12 @@ fn main() {
 
     // Only the panel needs these, and only later. The background process should stay small, and the
     // panel should start fast.
-    for library in ["magnification.dll", "winhttp.dll"] {
+    for library in [
+        "magnification.dll",
+        "normaliz.dll",
+        "winhttp.dll",
+        "ws2_32.dll",
+    ] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}");
     }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");

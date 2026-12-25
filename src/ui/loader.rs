@@ -23,7 +23,7 @@ use windows::core::HSTRING;
 
 use super::LOADED;
 use super::preview::Text;
-use super::sites;
+use super::sites::{self, Order};
 use crate::clipboard::{
     Content, Refusal, exists, is_in_cloud, is_on_network, is_too_large, picture_from_pixels,
     read_picture,
@@ -110,6 +110,7 @@ pub enum Request {
         link: String,
         /// How much space the icons of all sites may take in the history.
         most: i64,
+        order: Order,
     },
     /// Part of a picture for the list.
     Picture {
@@ -314,11 +315,29 @@ impl Request {
                 let icon = shell_image(&path, size, SIIGBF_RESIZETOFIT);
                 Loaded::FileIcon(ticket, path, icon.ok().map(|(pixels, _)| pixels))
             }
-            Self::SiteIcon { site, link, most } => {
-                let icon = sites::ask(&link);
+            Self::SiteIcon {
+                site,
+                link,
+                most,
+                order,
+            } => {
+                // Many can wait while the user switches icons off.
+                if !order.is_wanted() {
+                    return Loaded::SiteIcon(site, None);
+                }
+                let icon = sites::ask(&link, &order);
                 // The panel shows it even if it cannot be kept.
-                let _ = archive.read(|store| store.set_site_icon(&site, &icon, most));
-                Loaded::SiteIcon(site, icon.file)
+                let _ = archive.read(|store| {
+                    if order.is_wanted() {
+                        store.set_site_icon(&site, &icon, most)?;
+                    }
+                    // All icons may have been deleted just before that.
+                    if !order.is_wanted() {
+                        store.delete_site_icon(&site)?;
+                    }
+                    Ok(())
+                });
+                Loaded::SiteIcon(site, icon.file.filter(|_| order.is_wanted()))
             }
             Self::Picture {
                 ticket,
@@ -510,6 +529,28 @@ mod tests {
             data: vec![0; 4],
         };
         assert_eq!(Request::Save(1, pixels).lane(), Lane::Separate);
+    }
+
+    #[test]
+    fn icons_that_nobody_wants_any_more_are_not_kept() {
+        let directory = test_dir("loader-sites");
+        let archive = Archive::new(&directory);
+        let interest = sites::Interest::default();
+        let ask = |site: &str, order: Order| {
+            let request = Request::SiteIcon {
+                site: site.to_owned(),
+                link: format!("https://{site}/"),
+                most: 1 << 20,
+                order,
+            };
+            request.perform(&archive, &Key::for_tests());
+            let store = Store::open(&directory).unwrap();
+            store.site_icon(site).unwrap().is_some()
+        };
+        let order = interest.order();
+        assert!(ask("a.example", order.clone()));
+        interest.end();
+        assert!(!ask("b.example", order) && ask("b.example", interest.order()));
     }
 
     #[test]

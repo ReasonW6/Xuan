@@ -30,7 +30,7 @@ use super::preview::Preview;
 use super::recent::Recent;
 use super::sample::Samples;
 use super::search::{self, Hit, Searcher};
-use super::sites::{self, Emblem};
+use super::sites::{self, Emblem, Interest};
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
 use super::{CARET_BLINK, Event, KeyPress, TIMER_CARET, TIMER_TIP, apply_material, screen_around};
@@ -140,8 +140,8 @@ pub enum Drag {
 /// Everything but the desktop that decides how the glass of the panel looks: where it is, at which
 /// scale, its colors and its tint.
 type GlassState = (RECT, f32, Theme, f32);
-/// The glass, the shadow below it and the ticket of that.
-type Watched = (GlassState, Option<HWND>, u64);
+/// The glass, the screen it is on, the shadow below it and the ticket of that.
+type Watched = (GlassState, RECT, Option<HWND>, u64);
 
 pub struct Toast {
     pub text: String,
@@ -256,6 +256,7 @@ pub struct App {
     /// Icons of sites, `None` for those without one that is known.
     site_icons: HashMap<String, Option<Emblem>>,
     loaded_site_icons: Vec<(String, Vec<u8>)>,
+    site_interest: Interest,
     /// With the ticket of the request for each.
     file_icons: HashMap<PathBuf, (u64, Option<Bitmap>)>,
     pub pictures: Recent<i64, ListPicture>,
@@ -389,6 +390,7 @@ impl App {
             source_icons: HashMap::new(),
             site_icons: HashMap::new(),
             loaded_site_icons: Vec::new(),
+            site_interest: Interest::default(),
             file_icons: HashMap::new(),
             pictures: Recent::new(MOST_PICTURES),
             missing: HashMap::new(),
@@ -929,8 +931,9 @@ impl App {
                 self.camera = Camera::new();
                 self.watched = None;
                 // Its end waits for what Windows is doing for it.
-                let watch = self.watch.take();
-                std::thread::spawn(move || drop(watch));
+                if let Some(watch) = self.watch.take() {
+                    std::thread::spawn(move || drop(watch));
+                }
             }
             return Ok(());
         }
@@ -1005,7 +1008,9 @@ impl App {
         }
         let shadow = self.shadow.as_ref().map(|shadow| shadow.window);
         let ticket = match self.watched {
-            Some((before, below, ticket)) if (before, below) == (state, shadow) => ticket,
+            Some((before, on, below, ticket)) if (before, on, below) == (state, screen, shadow) => {
+                ticket
+            }
             _ => {
                 let ticket = self.ticket();
                 let (area, scale, theme, tint) = state;
@@ -1021,7 +1026,7 @@ impl App {
                 self.watch
                     .get_or_insert_with(Watch::start)
                     .follow(Some(wish));
-                self.watched = Some((state, shadow, ticket));
+                self.watched = Some((state, screen, shadow, ticket));
                 self.is_followed = false;
                 ticket
             }
@@ -2506,6 +2511,7 @@ impl App {
                 site: site.clone(),
                 link: link.to_owned(),
                 most: self.settings.max_icon_bytes,
+                order: self.site_interest.order(),
             });
         }
         let file = known.and_then(|known| known.file);
@@ -2514,8 +2520,9 @@ impl App {
         icon
     }
 
-    /// Those that are still needed are loaded again.
+    /// Those that are still needed are loaded again. No site is asked any more for others.
     pub fn forget_site_icons(&mut self) {
+        self.site_interest.end();
         self.site_icons.clear();
         self.loaded_site_icons.clear();
     }
@@ -2702,6 +2709,34 @@ pub mod tests {
             app.perform(Action::OpenSettings);
             app.perform(Action::Option(Choice::ClearSiteIcons));
             assert!(app.site_icons.is_empty() && known(&app).is_none());
+        });
+    }
+
+    #[test]
+    fn a_text_is_no_table_if_its_formatting_has_none() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-table-text", window);
+            let mut canvas = hidden_canvas();
+            // The last row is shorter, as merged cells make it.
+            let text = "名称\t一\t二\r\n甲\t1\t2\r\n合计";
+            let mut shows_table = |html: &str| {
+                let content = Content {
+                    text: Some(text.to_owned()),
+                    html: Some(format!("Version:0.9\r\n<body>{html}</body>").into_bytes()),
+                    ..Default::default()
+                };
+                let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+                let limit = app.settings.limit();
+                let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+                app.load().unwrap();
+                app.perform(Action::OpenPreview(id));
+                app.draw(&mut canvas).unwrap();
+                app.preview.as_ref().unwrap().shown_table().is_some()
+            };
+            assert!(!shows_table("<p>名称 一 二</p><p>甲 1 2</p><p>合计</p>"));
+            assert!(shows_table(
+                "<table><tr><td>名称<td>一<td>二<tr><td>甲<td>1<td>2<tr><td colspan=3>合计</table>"
+            ));
         });
     }
 
