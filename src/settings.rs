@@ -55,6 +55,8 @@ impl PanelSize {
 pub struct Settings {
     pub max_count: i64,
     pub max_bytes: i64,
+    /// Space for the icons of sites, which do not count as part of the history.
+    pub max_icon_bytes: i64,
     pub paused: bool,
     /// Programs whose copies are not recorded.
     pub excluded: Vec<PathBuf>,
@@ -67,6 +69,8 @@ pub struct Settings {
     pub acrylic_tint: f32,
     pub glass_tint: f32,
     pub theme: Theme,
+    /// Links have the icons of their sites, for which the sites are asked.
+    pub site_icons: bool,
     pub panel_size: PanelSize,
     pub autostart: bool,
     pub run_as_admin: bool,
@@ -79,6 +83,7 @@ impl Default for Settings {
         Self {
             max_count: 500,
             max_bytes: 1 << 30,
+            max_icon_bytes: 10 << 20,
             paused: false,
             excluded: Vec::new(),
             take_win_v: false,
@@ -96,6 +101,7 @@ impl Default for Settings {
             acrylic_tint: 0.55,
             glass_tint: 0.6,
             theme: Theme::System,
+            site_icons: true,
             panel_size: PanelSize::default(),
             autostart: true,
             run_as_admin: false,
@@ -115,6 +121,7 @@ impl Settings {
         })?;
         settings.max_count = settings.max_count.max(1);
         settings.max_bytes = settings.max_bytes.max(1 << 20);
+        settings.max_icon_bytes = settings.max_icon_bytes.max(1);
         Ok(settings)
     }
 
@@ -176,6 +183,7 @@ impl Settings {
     ) -> Result<()> {
         visit("max_count", &mut self.max_count)?;
         visit("max_bytes", &mut self.max_bytes)?;
+        visit("max_icon_bytes", &mut self.max_icon_bytes)?;
         visit("paused", &mut self.paused)?;
         visit("excluded", &mut self.excluded)?;
         visit("take_win_v", &mut self.take_win_v)?;
@@ -186,6 +194,7 @@ impl Settings {
         visit("acrylic_tint", &mut self.acrylic_tint)?;
         visit("glass_tint", &mut self.glass_tint)?;
         visit("theme", &mut self.theme)?;
+        visit("site_icons", &mut self.site_icons)?;
         visit("panel_size", &mut self.panel_size)?;
         visit("autostart", &mut self.autostart)?;
         visit("run_as_admin", &mut self.run_as_admin)?;
@@ -380,9 +389,11 @@ mod tests {
         assert_eq!(Settings::load(&store).unwrap(), Settings::default());
         let changed = Settings {
             max_count: 42,
+            max_icon_bytes: 5 << 20,
             excluded: vec!["C:\\a b\\one.exe".into(), "D:\\two.exe".into()],
             material: Material::Acrylic,
             theme: Theme::Dark,
+            site_icons: false,
             panel_size: PanelSize {
                 width: 520,
                 height: 700,

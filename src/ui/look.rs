@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use super::canvas::{Color, Ink};
+use super::table::{self, Table};
 use crate::image;
 use crate::store::{Entry, Kind, PREVIEW_LENGTH};
 
@@ -20,6 +21,7 @@ const BEFORE_FOUND: usize = 8;
 pub enum Look {
     Text(String),
     Code(String),
+    Table(Table),
     /// A color and how it was written.
     Color(Color, String),
     /// The site and the rest of the address.
@@ -86,14 +88,23 @@ impl Look {
                 } else if is_code(text) {
                     let code = with_end(&entry.preview, is_cut(entry));
                     Self::Code(tidy_code(&code, MOST_CODE_LINES))
+                } else if let Some(table) =
+                    table::of_text(&entry.preview, is_cut(entry), entry.rich)
+                {
+                    Self::Table(table)
                 } else {
-                    let shown = tidy(text, MOST_LINES);
-                    let goes_on = is_cut(entry) && !shown.ends_with('…');
-                    Self::Text(with_end(&shown, goes_on))
+                    Self::Text(words(entry))
                 }
             }
         }
     }
+}
+
+/// The beginning of a text entry as it is shown in the list.
+pub fn words(entry: &Entry) -> String {
+    let shown = tidy(entry.preview.trim(), MOST_LINES);
+    let goes_on = is_cut(entry) && !shown.ends_with('…');
+    with_end(&shown, goes_on)
 }
 
 /// Text as shown in the list: without empty lines and indentation. An ellipsis stands for the lines

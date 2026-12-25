@@ -2,19 +2,22 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 
 use super::Event;
-use super::app::tests::{hidden_canvas, plain_app};
+use super::app::tests::{glass_app, hidden_canvas, plain_app};
 use super::app::{Action, App};
 use super::canvas::Canvas;
+use super::desktop::Screen;
 use super::frame::Frame;
-use crate::bench::{Meter, long_text, put, screenshot, wide};
+use super::live::Painter;
+use crate::bench::{Meter, long_text, processor_time, put, screenshot, wide};
 use crate::clipboard::{Content, picture_from_pixels};
 use crate::crypt::Key;
+use crate::image::{self, encode_png};
 use crate::recorder::{Job, Recorder, Source};
 use crate::settings::{Home, Settings};
-use crate::store::Limit;
+use crate::store::{Limit, SiteIcon};
 use crate::win::{initialize_com, test_dir, with_private_clipboard};
 
 const LIMIT: Limit = Limit {
@@ -142,6 +145,12 @@ fn bench_preview_large_text() {
 
 #[test]
 #[ignore]
+fn bench_preview_table() {
+    preview("table 2 MB", || text(table(30_000, 1)));
+}
+
+#[test]
+#[ignore]
 fn bench_preview_json() {
     preview("JSON line", || {
         let items = (0..40_000).map(|index| format!("{{\"id\":{index},\"name\":\"条目{index}\"}}"));
@@ -220,8 +229,7 @@ fn bench_search() {
 #[test]
 #[ignore]
 fn bench_list() {
-    with_private_clipboard(|window| {
-        let mut app = plain_app("bench-list", window);
+    list("pictures", |app| {
         for index in 0..12 {
             // Some are so long that their small version is not enough.
             let (width, height) = if index % 3 == 0 {
@@ -234,6 +242,58 @@ fn bench_list() {
                 .add(&entry, None, 2 + i64::from(index), LIMIT)
                 .unwrap();
         }
+    });
+}
+
+#[test]
+#[ignore]
+fn bench_list_of_tables() {
+    list("tables", |app| {
+        for index in 0..60 {
+            let entry = text(table(12, index)).into_entry(app.store.key());
+            let entry = entry.unwrap().unwrap();
+            app.store
+                .add(&entry, None, 2 + index as i64, LIMIT)
+                .unwrap();
+        }
+    });
+}
+
+/// All of the icons are in the history.
+#[test]
+#[ignore]
+fn bench_list_of_links() {
+    list("links", |app| {
+        let file = image::icon(&encode_png(&screenshot(180, 180)).unwrap(), 64);
+        let icon = SiteIcon {
+            file: Some(file.unwrap().1),
+            due: i64::MAX,
+        };
+        for index in 0..100 {
+            let site = format!("site{index}.example");
+            app.store.set_site_icon(&site, &icon, 100 << 20).unwrap();
+            let entry = text(format!("https://{site}/a/page"));
+            let entry = entry.into_entry(app.store.key()).unwrap().unwrap();
+            app.store.add(&entry, None, 2 + index, LIMIT).unwrap();
+        }
+    });
+}
+
+/// Rows as they are copied from a spreadsheet.
+fn table(rows: usize, first: usize) -> String {
+    let row = |row: usize| {
+        let id = first + row;
+        format!(
+            "{id}\t用户{id}\tuser{id}@example.com\t2026-12-24\t{id}.50\t备注，稍长一点的文字\r\n"
+        )
+    };
+    (0..rows).map(row).collect()
+}
+
+fn list(name: &'static str, fill: impl FnOnce(&mut App) + Send + 'static) {
+    with_private_clipboard(move |window| {
+        let mut app = plain_app(&format!("bench-list-{name}"), window);
+        fill(&mut app);
         app.load().unwrap();
         let mut canvas = hidden_canvas();
         let mut steps = Steps::default();
@@ -249,7 +309,7 @@ fn bench_list() {
             });
         }
         println!(
-            "BENCH list: first frame {first:.1?}, longest {:.1?}, scrolls in {:.1?} (at most {:.1?})",
+            "BENCH list of {name}: first frame {first:.1?}, longest {:.1?}, scrolls in {:.1?} (at most {:.1?})",
             steps.longest,
             scroll.average(),
             scroll.longest,
@@ -351,5 +411,104 @@ fn bench_open_while_recording() {
             "BENCH history opens in {alone:.1?}, while recording in at most {:.1?}",
             steps.longest
         );
+    });
+}
+
+/// Glass above something that changes with every frame.
+#[test]
+#[ignore]
+fn bench_live_glass() {
+    live_glass((380, 560), 1.0);
+}
+
+#[test]
+#[ignore]
+fn bench_live_large_glass() {
+    live_glass((760, 1120), 2.0);
+}
+
+fn live_glass((width, height): (u32, u32), scale: f32) {
+    const PICTURES: usize = 4;
+    with_private_clipboard(move |window| {
+        let mut app = glass_app("bench-live", window);
+        for index in 0..12 {
+            let entry = text(format!("{index} {}", long_text(300)));
+            let entry = entry.into_entry(app.store.key()).unwrap().unwrap();
+            app.store.add(&entry, None, 2 + index, LIMIT).unwrap();
+        }
+        app.load().unwrap();
+        (app.size, app.scale) = ((width, height), scale);
+        app.frame = Frame::new(app.size, scale);
+        let mut canvas = hidden_canvas();
+        let place = app.window_area();
+        let size = RECT {
+            left: place.left,
+            top: place.top,
+            right: place.left + width as i32,
+            bottom: place.top + height as i32,
+        };
+        let area = Screen::seen_in(size);
+        let (columns, rows) = (area.right - area.left, area.bottom - area.top);
+        let plain = screenshot(columns as u32, rows as u32);
+        let pictures: Vec<Screen> = (0..PICTURES)
+            .map(|index| {
+                let mut pixels = plain.clone();
+                for pixel in pixels.data.chunks_exact_mut(4) {
+                    pixel[0] = pixel[0].wrapping_add(index as u8 * 50);
+                }
+                Screen::new(area, pixels)
+            })
+            .collect();
+        app.show_below(Screen::new(area, plain));
+        let settling = Duration::from_millis(400);
+        settle(&mut app, &mut canvas, &mut Steps::default(), settling);
+
+        let whole = app.frame.full();
+        let lens = app.theme.panel(whole, app.settings.glass_tint);
+        let mut painter = Painter::new(&lens, scale, (width, height), 64);
+        let mut painting = Steps::default();
+        let mut panels = Vec::new();
+        for index in 0..20 {
+            painting.step(|| {
+                let desktop = pictures[index % PICTURES].below(size);
+                assert!(painter.look(&desktop));
+                let panel = painter.paint();
+                if panels.len() < PICTURES {
+                    panels.push(panel);
+                }
+            });
+        }
+        println!(
+            "BENCH a panel at {scale} is painted in {:.2?}",
+            painting.average()
+        );
+
+        // Without a change, painted before, and with shaders.
+        for name in ["still", "followed", "anew"] {
+            let mut steps = Steps::default();
+            let mut processor = Duration::ZERO;
+            for index in 0..60 {
+                if name == "anew" {
+                    app.show_below(pictures[index % PICTURES].clone());
+                }
+                app.redraw();
+                let before = processor_time();
+                steps.step(|| {
+                    if name == "followed" {
+                        canvas.update_panel(&panels[index % PICTURES]);
+                    }
+                    draw(&mut app, &mut canvas);
+                });
+                processor += processor_time() - before;
+                // As often as it is painted.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!(
+                "BENCH glass {name} at {scale}: {:.2?} (at most {:.2?}), processor {:.2?}",
+                steps.average(),
+                steps.longest,
+                processor / steps.count,
+            );
+        }
     });
 }

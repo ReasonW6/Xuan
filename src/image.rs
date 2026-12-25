@@ -264,6 +264,52 @@ pub fn scale(pixels: &Pixels, (width, height): (u32, u32)) -> Result<Pixels> {
     }
 }
 
+/// The largest picture in an icon file, if that is a PNG. Windows reads only some kinds of them there,
+/// but all of them on their own.
+fn largest_png(file: &[u8]) -> Option<&[u8]> {
+    if !file.starts_with(&[0, 0, 1, 0]) {
+        return None;
+    }
+    let pictures = file.get(6..)?.chunks_exact(16);
+    let pictures = pictures.take(number(file, 4, 2)? as usize);
+    let pictures = pictures.filter_map(|note| {
+        // The width of 256 does not fit into its byte.
+        let width = note[0].wrapping_sub(1);
+        let (length, start) = (number(note, 8, 4)?, number(note, 12, 4)?);
+        let picture = file.get(start as usize..)?.get(..length as usize)?;
+        Some((width, picture))
+    });
+    let (_, picture) = pictures.max_by_key(|(width, _)| *width)?;
+    picture.starts_with(b"\x89PNG").then_some(picture)
+}
+
+/// An icon as a PNG that is at most `length` pixels long, and how long its shorter side was before.
+pub fn icon(file: &[u8], length: u32) -> Result<(u32, Vec<u8>)> {
+    /// No icon is larger than that.
+    const MOST: u32 = 4096;
+    let factory = factory()?;
+    let source = open(&factory, largest_png(file).unwrap_or(file))?;
+    let (width, height) = size(&source)?;
+    if width.max(height) > MOST || width.min(height) < 8 {
+        return Err("图片尺寸不受支持".into());
+    }
+    let scale = (f64::from(length) / f64::from(width.max(height))).min(1.0);
+    let scaled = |length: u32| ((f64::from(length) * scale).round() as u32).max(1);
+    let pixels = unsafe {
+        // Transparent pixels only blend correctly when premultiplied.
+        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source)?;
+        let scaler = factory.CreateBitmapScaler()?;
+        let mode = WICBitmapInterpolationModeFant;
+        scaler.Initialize(&source, scaled(width), scaled(height), mode)?;
+        read(&scaler.cast()?, &GUID_WICPixelFormat32bppBGRA)?
+    };
+    // Some sites have an empty one, so that browsers stop asking.
+    if pixels.data.chunks_exact(4).all(|pixel| pixel[3] < 16) {
+        return Err("图片是空的".into());
+    }
+    Ok((width.min(height), encode_png(&pixels)?))
+}
+
 /// Turns an image file of any format into a PNG.
 pub fn to_png(file: Vec<u8>) -> Result<Vec<u8>> {
     if file.starts_with(b"\x89PNG") {
@@ -621,6 +667,46 @@ pub mod tests {
             encoder.Commit().unwrap();
             read_stream(&stream).unwrap()
         }
+    }
+
+    #[test]
+    fn icons_become_small_pictures() {
+        initialize_com();
+        let square = |length: u32, color: [u8; 4]| {
+            let pixels = Pixels {
+                width: length,
+                height: length,
+                data: color.repeat((length * length) as usize),
+            };
+            encode_png(&pixels).unwrap()
+        };
+        let blue = [200, 100, 50, 255];
+        let (length, file) = icon(&square(180, blue), 64).unwrap();
+        let pixels = decode(&file).unwrap();
+        assert_eq!((length, pixels.width, pixels.height), (180, 64, 64));
+        assert_eq!(pixels.data[..4], blue);
+
+        // The largest picture of an icon file.
+        let pictures = [
+            (16, square(16, blue)),
+            (48, square(48, blue)),
+            (32, vec![1, 2, 3]),
+        ];
+        let mut file = vec![0, 0, 1, 0, 3, 0];
+        let mut start = 6 + 16 * pictures.len();
+        for (length, picture) in &pictures {
+            file.extend([*length, *length, 0, 0, 1, 0, 32, 0]);
+            file.extend((picture.len() as u32).to_le_bytes());
+            file.extend((start as u32).to_le_bytes());
+            start += picture.len();
+        }
+        file.extend(pictures.iter().flat_map(|(_, picture)| picture));
+        assert_eq!(icon(&file, 64).unwrap().0, 48);
+
+        // Neither what cannot be seen nor what is no picture.
+        assert!(icon(&square(32, [0, 0, 0, 0]), 64).is_err());
+        assert!(icon(&square(1, blue), 64).is_err());
+        assert!(icon(&file[..20], 64).is_err() && icon(b"<html>", 64).is_err());
     }
 
     #[test]

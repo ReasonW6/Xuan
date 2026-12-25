@@ -35,7 +35,7 @@ fn private_bytes() -> usize {
     counters.PrivateUsage
 }
 
-fn processor_time() -> Duration {
+pub fn processor_time() -> Duration {
     let mut times = [FILETIME::default(); 4];
     let [created, ended, kernel, user] = &mut times;
     unsafe { GetProcessTimes(GetCurrentProcess(), created, ended, kernel, user).unwrap() };
@@ -164,7 +164,7 @@ pub fn screenshot(width: u32, height: u32) -> Pixels {
             } else {
                 back
             };
-            data.extend([shade, shade, back.min(shade + 9), 255]);
+            data.extend([shade, shade, back.min(shade.saturating_add(9)), 255]);
         }
     }
     Pixels {

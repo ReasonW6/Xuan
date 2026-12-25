@@ -651,6 +651,22 @@ impl Canvas {
         self.set_pane(Pane::new(pipeline, desktop, lens, self.size, self.scale)?)
     }
 
+    /// Replaces the picture of the panel by one that was painted for the same size.
+    pub fn update_panel(&mut self, pixels: &Pixels) {
+        if let Some(pipeline) = &mut self.glass
+            && (pixels.width, pixels.height) == self.size
+        {
+            pipeline.update_panel(pixels);
+        }
+    }
+
+    /// The panel stays as it is now, so what lies on it should fit exactly.
+    pub fn settle_panel(&mut self) {
+        if let Some(pipeline) = &mut self.glass {
+            pipeline.catch_up(self.size);
+        }
+    }
+
     pub fn set_pane(&mut self, pane: Pane) -> Result<()> {
         let properties = self.bitmap_properties();
         self.panel = Some(unsafe {

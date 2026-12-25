@@ -16,9 +16,10 @@ use super::liquid::{Rest, Slide, smooth};
 use super::loader::{Original, Request};
 use super::look::{
     Look, code_excerpt, code_shows, excerpt, find_terms, fold, found_word, has_files,
-    heading_length, is_cut, shorten_link, show_found, with_end,
+    heading_length, is_cut, shorten_link, show_found, split_link, with_end, words,
 };
 use super::motion::{FAST, GENTLE, SMOOTH};
+use super::table::LIST_ROW;
 use super::widgets::{GROOVE, MARGIN, OPENS, Tab, draw_dot, keys_width};
 use crate::image::Pixels;
 use crate::store::{Entry, Kind};
@@ -285,7 +286,17 @@ impl App {
             Some(passage) => (passage.text.as_str(), passage.goes_on),
             None => (entry.preview.as_str(), is_cut(entry)),
         };
-        match Look::of(entry) {
+        let look = match Look::of(entry) {
+            // What was found may only be seen in the words.
+            Look::Table(table)
+                if !self.terms.is_empty()
+                    && !self.table_shows(canvas, &table, self.picture_width()) =>
+            {
+                Look::Text(words(entry))
+            }
+            look => look,
+        };
+        match look {
             Look::Image if entry.kind == Kind::Files && self.unreadable.contains(&entry.id) => {
                 Look::File
             }
@@ -353,6 +364,10 @@ impl App {
                 framing.height + INSET - PADDING + 7.0 + DETAILS
             }
             Look::Images => self.strip_height() + INSET - PADDING + 7.0 + DETAILS,
+            Look::Table(table) => {
+                let height = LIST_ROW * self.table_rows(&table) as f32;
+                height + INSET - PADDING + 7.0 + DETAILS
+            }
             // Two lines need a little more than the tile beside them.
             Look::Color(..) | Look::Link(..) | Look::File | Look::Files => TILE + 7.0,
         }
@@ -830,6 +845,15 @@ impl App {
                 canvas.mark(&layout, content.x, content.y, &found, theme.found);
                 canvas.draw_layout(&layout, content.x, content.y, theme.text);
             }
+            Look::Table(table) => {
+                self.draw_table(canvas, &table, picture);
+                let (rows, columns) = table.size();
+                extra = if is_cut(entry) {
+                    format!("{columns} 列")
+                } else {
+                    format!("{rows} 行 × {columns} 列")
+                };
+            }
             Look::Color(color, text) => {
                 canvas.fill(tile, INNER, color);
                 canvas.stroke(tile, INNER, theme.outline.fade(1.6), 1.0);
@@ -837,9 +861,7 @@ impl App {
                 line = beside_tile(details);
             }
             Look::Link(site, rest) => {
-                canvas.fill(tile, INNER, theme.tinted);
-                let letter = site_letter(&site);
-                canvas.text(&letter, Style::Heading, tile, Align::Center, theme.accent);
+                self.draw_site(canvas, &entry.preview, tile, (INNER, Style::Heading));
                 // What was found behind a long site stays visible.
                 let room = match found_word(&rest, &self.terms) {
                     Some(word) if find_terms(&site, &self.terms).is_empty() => {
@@ -1150,6 +1172,46 @@ impl App {
             [] => {}
         }
         canvas.opacity = opacity;
+    }
+
+    /// The icon of the site that a link leads to, or a letter as long as there is none.
+    pub fn draw_site(
+        &mut self,
+        canvas: &mut Canvas,
+        link: &str,
+        tile: Rect,
+        (corner, style): (f32, Style),
+    ) {
+        let theme = self.theme;
+        let Some(icon) = self.site_icon(canvas, link) else {
+            canvas.fill(tile, corner, theme.tinted);
+            let letter = site_letter(split_link(link).0);
+            canvas.text(&letter, style, tile, Align::Center, theme.accent);
+            return;
+        };
+        // A dark sign in the dark could not be seen, nor could a white one on a light panel.
+        let back = match icon.light {
+            Some(..0.4) if theme.dark => Color::hex(0xffffff).alpha(0.88),
+            Some(0.85..) if !theme.dark => Color::hex(0x30343c),
+            _ => theme.tinted,
+        };
+        canvas.fill(tile, corner, back);
+        let size = unsafe { icon.bitmap.GetSize() };
+        let snap = |value: f32| (value * self.scale).round() / self.scale;
+        let factor = snap(tile.width * 0.56) / size.width.max(size.height);
+        let (width, height) = (size.width * factor, size.height * factor);
+        let area = rect(
+            snap(tile.x + (tile.width - width) / 2.0),
+            snap(tile.y + (tile.height - height) / 2.0),
+            width,
+            height,
+        );
+        let corner = if icon.light.is_none() {
+            width * 0.2
+        } else {
+            0.0
+        };
+        canvas.bitmap(&icon.bitmap, area, corner);
     }
 
     pub fn draw_file_icon(&mut self, canvas: &mut Canvas, file: &Path, area: Rect) {
@@ -1477,6 +1539,8 @@ pub fn describe_day(time: SYSTEMTIME, now: SYSTEMTIME) -> String {
 mod tests {
     use super::*;
     use crate::store::Kind;
+    use crate::ui::app::tests::{add_text, hidden_canvas, plain_app};
+    use crate::win::with_private_clipboard;
 
     fn at(month: u16, day: u16, hour: u16) -> SYSTEMTIME {
         SYSTEMTIME {
@@ -1601,6 +1665,23 @@ mod tests {
         };
         assert_eq!(day(&at(1, 1, 0)) - day(&last), 1);
         assert_eq!(day(&at(12, 31, 0)) - day(&last), 365);
+    }
+
+    #[test]
+    fn what_a_table_hides_is_found_in_its_words() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-table-search", window);
+            let mut canvas = hidden_canvas();
+            let rows: Vec<_> = (0..12).map(|row| format!("第{row}行\t值{row}")).collect();
+            let id = add_text(&mut app, &rows.join("\r\n"), 2);
+            let mut is_table = |term: &str| {
+                app.terms = vec![term.to_owned()];
+                let entry = app.entry(id).unwrap().clone();
+                matches!(app.look(&mut canvas, &entry), Look::Table(_))
+            };
+            assert!(is_table("第1行"));
+            assert!(!is_table("值11"));
+        });
     }
 
     #[test]

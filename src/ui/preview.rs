@@ -5,18 +5,17 @@ use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::app::{Action, App, Focus};
+use super::app::{Action, App, Drag, Focus};
 use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Rect, Style, rect};
 use super::edit::can_change;
 use super::flow::{Flow, Script};
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
-use super::list::{
-    BESIDE_ICON, SOURCE_ICON, describe_day, describe_time, file_name, local_time, site_letter,
-};
+use super::list::{BESIDE_ICON, SOURCE_ICON, describe_day, describe_time, file_name, local_time};
 use super::loader::{Original, Request, View};
 use super::look::{Look, has_files, is_code, split_link};
-use super::motion::SMOOTH;
+use super::motion::{FAST, SMOOTH};
+use super::table::{self, Grid, Table};
 use super::widgets::{BUTTON, Button, MARGIN, draw_dot};
 use crate::clipboard::is_on_network;
 use crate::image::{self, Pixels};
@@ -49,6 +48,7 @@ enum Body {
     /// A sentence, or an address with the letter of its site. Its lines are balanced for a width.
     Short(String, Option<(f32, Layout)>),
     Code(Flow),
+    Table(Grid),
     /// A color, and how it was written if that is none of the ways below it.
     Color(Color, Option<String>),
     Image(Picture),
@@ -66,6 +66,7 @@ enum Page {
     Text(Script),
     Short(String),
     Code(Script),
+    Table(Table),
     Color(Color, Option<String>),
 }
 
@@ -75,6 +76,7 @@ impl From<Page> for Body {
             Page::Text(script) => Self::Text(Flow::new(script)),
             Page::Short(text) => Self::Short(text, None),
             Page::Code(script) => Self::Code(Flow::new(script)),
+            Page::Table(table) => Self::Table(Grid::new(table)),
             Page::Color(color, written) => Self::Color(color, written),
         }
     }
@@ -103,7 +105,8 @@ impl Text {
             let page = Page::Short(plain.trim().to_owned());
             return Self { page, details };
         }
-        if entry.length > MAX_LENGTH {
+        let goes_on = entry.length > MAX_LENGTH;
+        if goes_on {
             details += " · 只显示开头";
         }
         // Editors copy code as HTML too, but the original keeps its indentation.
@@ -112,6 +115,25 @@ impl Text {
             let count = plain.trim_end().lines().count();
             let details = format!("{count} 行 · {details}");
             let page = Page::Code(Script::code(code));
+            return Self { page, details };
+        }
+        // Merged cells and headings are only known from the formatting.
+        let beginning = plain
+            .char_indices()
+            .nth(MAX_LENGTH)
+            .map_or(plain, |(end, _)| &plain[..end]);
+        let table = html.as_deref().and_then(html::table);
+        let table = table.or_else(|| table::of_text(beginning, goes_on, entry.rich));
+        if let Some(table) = table {
+            let (rows, columns) = table.size();
+            let rows = match goes_on {
+                // Cells can have several lines.
+                true => format!("约 {} 行", plain.trim_end().lines().count()),
+                false => format!("{rows} 行"),
+            };
+            let end = if goes_on { " · 只显示开头" } else { "" };
+            let details = format!("{rows} × {columns} 列{end}");
+            let page = Page::Table(table);
             return Self { page, details };
         }
         // Some programs provide HTML that contains nothing readable.
@@ -203,6 +225,9 @@ pub struct Preview {
     pub entry: i64,
     pub scroll: f32,
     pub height: f32,
+    /// How far a wide table is moved to the left, and how much further than the page it reaches.
+    pub across: f32,
+    beyond: f32,
     body: Body,
     details: String,
     /// The text is too long to read it here, or the files are too far away to look at them. The
@@ -372,10 +397,19 @@ impl Preview {
         }
     }
 
+    #[cfg(test)]
+    pub fn shown_table(&self) -> Option<&Table> {
+        match &self.body {
+            Body::Table(grid) => Some(grid.table()),
+            _ => None,
+        }
+    }
+
     /// Takes the place of an earlier preview of the same entry.
     pub fn go_on_from(&mut self, before: Self) {
         if discriminant(&self.body) == discriminant(&before.body) {
             (self.scroll, self.height) = (before.scroll, before.height);
+            (self.across, self.beyond) = (before.across, before.beyond);
         }
         match (&mut self.body, before.body) {
             (Body::Image(picture), Body::Image(old))
@@ -389,9 +423,10 @@ impl Preview {
                 self.details = before.details;
             }
             // The same for the beginning of a text.
-            (Body::Text(_) | Body::Code(_), old @ (Body::Text(_) | Body::Code(_)))
-                if self.is_waiting =>
-            {
+            (
+                Body::Text(_) | Body::Code(_) | Body::Table(_),
+                old @ (Body::Text(_) | Body::Code(_) | Body::Table(_)),
+            ) if self.is_waiting => {
                 (self.body, self.details) = (old, before.details);
                 (self.scroll, self.height) = (before.scroll, before.height);
             }
@@ -415,6 +450,8 @@ impl Preview {
             entry,
             scroll: 0.0,
             height: 0.0,
+            across: 0.0,
+            beyond: 0.0,
             body,
             details,
             is_waiting: false,
@@ -515,6 +552,27 @@ impl App {
                     flow.draw(canvas, (x, y), visible, theme.text);
                 });
             }
+            Body::Table(grid) => {
+                let stage = self.frame.sheet().inset(AROUND);
+                let (width, height) = grid.arrange(canvas, stage.width);
+                preview.height = height + 2.0 * AROUND;
+                preview.beyond = (width - stage.width).max(0.0);
+                preview.across = preview.across.clamp(0.0, preview.beyond);
+                let name = ("preview across", entry.id);
+                let across = self.motion.approach(name, 0.0, preview.across, SMOOTH);
+                // Whole pixels, so that its lines are sharp.
+                let place = canvas.snap(rect(stage.x - across, stage.y - scroll, width, height));
+                let table = rect(stage.x, place.y, stage.width, height);
+                let visible = table.intersect(&stage);
+                canvas.clip(visible, |canvas| {
+                    grid.draw(canvas, (place.x, place.y), visible, &theme);
+                });
+                canvas.stroke(visible, theme.inner, theme.outline, 1.0);
+                // Below the last row if there is space for it.
+                let bottom = (visible.bottom() + 11.0).min(stage.bottom());
+                let bar = rect(visible.x, bottom - 11.0, visible.width, 10.0);
+                self.draw_across(canvas, bar, across, preview.beyond);
+            }
             Body::Short(text, balanced) => {
                 let ends_wide = text.ends_with(|end| "，。、；：！？".contains(end));
                 let is_link = entry.kind == Kind::Link;
@@ -548,9 +606,7 @@ impl App {
                         let (site, _) = split_link(&entry.preview);
                         let middle = sheet.x + sheet.width / 2.0;
                         let tile = rect(middle - 28.0, y, 56.0, 56.0);
-                        canvas.fill(tile, 14.0, theme.tinted);
-                        let letter = site_letter(site);
-                        canvas.text(&letter, Style::Title, tile, Align::Center, theme.accent);
+                        self.draw_site(canvas, &entry.preview, tile, (14.0, Style::Title));
                         let line = rect(x, tile.bottom() + 16.0, width, 24.0);
                         canvas.text(site, Style::Heading, line, Align::Center, theme.text);
                     }
@@ -739,7 +795,12 @@ impl App {
         let x = back.right() + self.theme.beside_back();
         let header = self.frame.header();
         let line = rect(x, header.y - 1.0, start - 6.0 - x, 22.0);
-        let look = Look::of(entry);
+        let look = match (&preview.body, Look::of(entry)) {
+            // The formatting can say that a text is a table, or the rest of it that it is none.
+            (Body::Table(grid), Look::Text(_)) => Look::Table(grid.table().clone()),
+            (Body::Text(_), Look::Table(_)) => Look::Text(String::new()),
+            (_, look) => look,
+        };
         let title = describe(entry, &look);
         canvas.text(&title, Style::Name, line, Align::Start, theme.text);
         self.draw_origin(
@@ -882,6 +943,36 @@ impl App {
         draw_facts(canvas, &file.facts, line, theme.tertiary);
     }
 
+    /// The scrollbar in `area` for a table that is `beyond` wider than that.
+    fn draw_across(&mut self, canvas: &mut Canvas, area: Rect, across: f32, beyond: f32) {
+        if beyond < 1.0 {
+            return;
+        }
+        let track = rect(area.x + 6.0, area.y, area.width - 12.0, area.height);
+        let length = (track.width * area.width / (area.width + beyond)).max(32.0);
+        let room = (track.width - length).max(1.0);
+        if self.interactive {
+            self.scroll_ratio_across = beyond / room;
+        }
+        let x = track.x + room * (across / beyond).clamp(0.0, 1.0);
+        let dragging = matches!(self.drag, Some(Drag::Across(..)));
+        let near = self.is_over(canvas, track) || dragging;
+        let grow = self.motion.toggle("across", near, FAST);
+        let height = 2.5 + 1.5 * grow;
+        let thumb = rect(x, track.bottom() - 2.0 - height, length, height);
+        canvas.fill(
+            thumb,
+            height / 2.0,
+            self.theme.text.alpha(0.24 + 0.2 * grow),
+        );
+        self.on_click(canvas, track, Action::Nothing);
+        self.on_click(
+            canvas,
+            rect(x, track.y, length, track.height),
+            Action::Across,
+        );
+    }
+
     /// The scrollbar of a page whose sheet has content of this height. It is beside the sheet.
     pub fn draw_sheet_scrollbar(&mut self, canvas: &mut Canvas, scroll: f32, height: f32) {
         let sheet = self.frame.sheet();
@@ -901,6 +992,7 @@ fn describe(entry: &Entry, look: &Look) -> String {
         Look::Text(_) if entry.rich => "富文本",
         Look::Text(_) => "文本",
         Look::Code(_) => "代码",
+        Look::Table(_) => "表格",
         Look::Color(..) => "颜色",
         Look::Link(..) => "链接",
         Look::Image if entry.height > entry.width * 2 => "长图",

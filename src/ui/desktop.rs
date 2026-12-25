@@ -20,21 +20,11 @@ use crate::win::Result;
 const AROUND: u32 = 64;
 
 /// A picture of a screen, or of a part of it.
+#[derive(Clone)]
 pub struct Screen {
     /// Where it is on the desktop.
     area: RECT,
     pixels: Pixels,
-}
-
-/// What is seen in a panel at `panel`.
-fn seen_in(panel: RECT) -> RECT {
-    let margin = AROUND as i32;
-    RECT {
-        left: panel.left - margin,
-        top: panel.top - margin,
-        right: panel.right + margin,
-        bottom: panel.bottom + margin,
-    }
 }
 
 /// Screens of different heights leave places in a picture of all of them that are on none. They are
@@ -82,9 +72,24 @@ fn fill_gaps(pixels: &mut Pixels, area: RECT, screens: &[RECT]) {
 }
 
 impl Screen {
+    pub fn new(area: RECT, pixels: Pixels) -> Self {
+        Self { area, pixels }
+    }
+
+    /// What is seen in a panel at `panel`.
+    pub fn seen_in(panel: RECT) -> RECT {
+        let margin = AROUND as i32;
+        RECT {
+            left: panel.left - margin,
+            top: panel.top - margin,
+            right: panel.right + margin,
+            bottom: panel.bottom + margin,
+        }
+    }
+
     /// Only what is needed for a panel at `panel`, which takes much less time than all of `screen`.
     pub fn capture_below(panel: RECT, screen: RECT, windows: &[HWND]) -> Result<Self> {
-        Self::capture_without(overlap(seen_in(panel), screen), windows)
+        Self::capture_without(overlap(Self::seen_in(panel), screen), windows)
     }
 
     fn capture(area: RECT) -> Result<Self> {
@@ -175,7 +180,7 @@ impl Screen {
 
     /// Whether this is enough for a panel at `panel`, which is on `screen`.
     pub fn is_enough(&self, panel: RECT, screen: RECT) -> bool {
-        let seen = overlap(seen_in(panel), screen);
+        let seen = overlap(Self::seen_in(panel), screen);
         is_empty(seen) || overlap(seen, self.area) == seen
     }
 
@@ -185,7 +190,7 @@ impl Screen {
 
     /// The part below a panel at `area`. Beyond the edges of the screen they continue.
     pub fn below(&self, area: RECT) -> Desktop {
-        let seen = seen_in(area);
+        let seen = Self::seen_in(area);
         let (width, height) = (
             (seen.right - seen.left) as usize,
             (seen.bottom - seen.top) as usize,
@@ -220,11 +225,6 @@ impl Screen {
             },
             margin: AROUND,
         }
-    }
-
-    #[cfg(test)]
-    pub fn from_pixels(area: RECT, pixels: Pixels) -> Self {
-        Self { area, pixels }
     }
 }
 
@@ -588,7 +588,7 @@ mod tests {
             height: height as u32,
             data,
         };
-        let screen = Screen::from_pixels(area(1000, 0, width, height), pixels);
+        let screen = Screen::new(area(1000, 0, width, height), pixels);
         let margin = AROUND as i32;
         for (left, top) in [(1100, 100), (1000, 0), (1350, 260), (900, -40), (3000, 900)] {
             let below = screen.below(area(left, top, 80, 60));
@@ -670,20 +670,20 @@ mod tests {
     fn a_picture_is_enough_until_the_panel_moves_away_from_it() {
         let screen = area(0, 0, 1920, 1080);
         let panel = area(500, 300, 380, 560);
-        let part = overlap(seen_in(panel), screen);
+        let part = overlap(Screen::seen_in(panel), screen);
         let pixels = Pixels {
             width: 1,
             height: 1,
             data: vec![0; 4],
         };
-        let picture = Screen::from_pixels(part, pixels);
+        let picture = Screen::new(part, pixels);
         assert!(picture.is_enough(panel, screen));
         assert!(!picture.is_enough(area(501, 300, 380, 560), screen));
         assert!(!picture.is_enough(area(500, 300, 380, 561), screen));
         // Beyond the edges of the screen is nothing to see.
         let corner = area(-20, -30, 380, 560);
         let picture = Screen {
-            area: overlap(seen_in(corner), screen),
+            area: overlap(Screen::seen_in(corner), screen),
             ..picture
         };
         assert!(picture.is_enough(corner, screen));

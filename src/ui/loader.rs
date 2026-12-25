@@ -8,7 +8,7 @@ use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -23,6 +23,7 @@ use windows::core::HSTRING;
 
 use super::LOADED;
 use super::preview::Text;
+use super::sites;
 use crate::clipboard::{
     Content, Refusal, exists, is_in_cloud, is_on_network, is_too_large, picture_from_pixels,
     read_picture,
@@ -39,7 +40,7 @@ const PICTURE_SIZE: i32 = 256;
 const THUMBNAIL_SIZE: i32 = 712;
 
 /// The history for other threads than that of the panel. Each of them opens it for itself, only for
-/// as long as it reads.
+/// as long as it needs it.
 #[derive(Clone)]
 pub struct Archive {
     directory: Arc<RwLock<PathBuf>>,
@@ -102,6 +103,14 @@ pub enum Request {
     SourceIcon(i64, PathBuf),
     /// Icon or thumbnail of a file.
     FileIcon(u64, PathBuf),
+    /// Icon of a site.
+    SiteIcon {
+        site: String,
+        /// Leads there.
+        link: String,
+        /// How much space the icons of all sites may take in the history.
+        most: i64,
+    },
     /// Part of a picture for the list.
     Picture {
         ticket: u64,
@@ -231,6 +240,8 @@ pub enum Loaded {
     /// The icon as pixels to draw and as a file to keep.
     SourceIcon(i64, Option<(Pixels, Vec<u8>)>),
     FileIcon(u64, PathBuf, Option<Pixels>),
+    /// The icon as a file, `None` if there is no new one.
+    SiteIcon(String, Option<Vec<u8>>),
     Picture(u64, Option<Pixels>),
     PictureFile(u64, i64, PictureFile),
     Text(u64, Result<Text>),
@@ -246,12 +257,17 @@ pub enum Loaded {
 /// More files than this take a while even on a fast drive.
 const MANY: usize = 100;
 
+/// Sites that are asked for their icons at the same time.
+const SITES_AT_ONCE: usize = 6;
+
 /// Requests that wait for each other.
 #[derive(Debug, PartialEq)]
 enum Lane {
     Quick,
     /// Icons of files. Making a small version of a film can take seconds.
     Icons,
+    /// Icons of sites. Several are asked at the same time, because one may not answer for long.
+    Sites,
     /// Whole texts and pictures. They need a lot of memory, so there is only one at a time.
     Large,
     /// Nothing waits here, so this is also for many files at once. A drive that is gone can take minutes to say so, which must not hold up
@@ -275,6 +291,7 @@ impl Request {
             _ if files.iter().any(|file| is_on_network(file)) => Lane::Separate,
             Self::Save(..) => Lane::Separate,
             Self::FileIcon(..) => Lane::Icons,
+            Self::SiteIcon { .. } => Lane::Sites,
             Self::Text(..) | Self::View { .. } | Self::Open(..) | Self::Picture { .. } => {
                 Lane::Large
             }
@@ -296,6 +313,12 @@ impl Request {
                 };
                 let icon = shell_image(&path, size, SIIGBF_RESIZETOFIT);
                 Loaded::FileIcon(ticket, path, icon.ok().map(|(pixels, _)| pixels))
+            }
+            Self::SiteIcon { site, link, most } => {
+                let icon = sites::ask(&link);
+                // The panel shows it even if it cannot be kept.
+                let _ = archive.read(|store| store.set_site_icon(&site, &icon, most));
+                Loaded::SiteIcon(site, icon.file)
             }
             Self::Picture {
                 ticket,
@@ -377,9 +400,15 @@ impl Clerk {
         });
     }
 
-    fn queue(&self) -> Sender<Request> {
+    /// Requests that are performed by so many threads.
+    fn queue(&self, threads: usize) -> Sender<Request> {
         let (sender, requests) = channel();
-        self.clone().work(requests);
+        let requests = Arc::new(Mutex::new(requests));
+        for _ in 0..threads {
+            let requests = requests.clone();
+            let next = move || requests.lock().ok()?.recv().ok();
+            self.clone().work(std::iter::from_fn(next));
+        }
         sender
     }
 }
@@ -404,11 +433,17 @@ impl Loader {
         let (requests, queue) = channel::<Request>();
         // Even asking what kind of drive a file is on may take a moment.
         std::thread::spawn(move || {
-            let [quick, icons, large] = std::array::from_fn(|_| clerk.queue());
+            let [quick, icons, large] = std::array::from_fn(|_| clerk.queue(1));
+            // Most panels are closed without a new link.
+            let mut sites = None;
             for request in queue {
                 let _ = match request.lane() {
                     Lane::Quick => quick.send(request),
                     Lane::Icons => icons.send(request),
+                    Lane::Sites => {
+                        let sites = sites.get_or_insert_with(|| clerk.queue(SITES_AT_ONCE));
+                        sites.send(request)
+                    }
                     Lane::Large => large.send(request),
                     Lane::Separate => {
                         clerk.clone().work([request]);

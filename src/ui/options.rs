@@ -80,6 +80,8 @@ pub enum Choice {
     Tint,
     Theme(Theme),
     ResetSize,
+    SiteIcons,
+    ClearSiteIcons,
     Autostart,
     Admin,
     MoveData,
@@ -100,7 +102,10 @@ pub struct Options {
     pub height: f32,
     pub max_count: Field,
     pub max_space: Field,
+    pub max_icons: Field,
     pub recording: Option<Recording>,
+    /// Number of icons of sites and how much space they take.
+    site_icons: (i64, i64),
     /// Track of the tint slider in window coordinates.
     slider: Rect,
 }
@@ -112,8 +117,10 @@ impl Options {
             scroll: 0.0,
             height: 0.0,
             max_count: Field::with_text(&settings.max_count.to_string()),
-            max_space: Field::with_text(&format_gigabytes(settings.max_bytes)),
+            max_space: Field::with_text(&format_amount(settings.max_bytes, GIGABYTE)),
+            max_icons: Field::with_text(&format_amount(settings.max_icon_bytes, MEGABYTE)),
             recording: None,
+            site_icons: (0, 0),
             slider: Rect::default(),
         }
     }
@@ -123,17 +130,20 @@ impl Options {
     }
 }
 
-fn format_gigabytes(bytes: i64) -> String {
-    let text = format!("{:.2}", bytes as f64 / (1u64 << 30) as f64);
+const MEGABYTE: i64 = 1 << 20;
+const GIGABYTE: i64 = 1 << 30;
+
+fn format_amount(bytes: i64, unit: i64) -> String {
+    let text = format!("{:.2}", bytes as f64 / unit as f64);
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// `None` if the text is not a usable amount.
-fn parse_gigabytes(text: &str) -> Option<i64> {
+fn parse_amount(text: &str, unit: i64) -> Option<i64> {
     let amount: f64 = text.trim().replace(['，', ','], ".").parse().ok()?;
     (0.01..=1024.0)
         .contains(&amount)
-        .then_some((amount * (1u64 << 30) as f64) as i64)
+        .then_some((amount * unit as f64) as i64)
 }
 
 pub fn shortcut_name(shortcut: Shortcut) -> String {
@@ -482,40 +492,57 @@ impl App {
         sheet.bottom()
     }
 
+    /// How many of something there are at the top of `area`, with a button to delete them and a bar
+    /// that tells how much of the space is used.
+    fn draw_usage(
+        &mut self,
+        canvas: &mut Canvas,
+        area: Rect,
+        name: &'static str,
+        (count, text, used): (i64, &str, f32),
+        (label, action): (&str, Action),
+    ) {
+        let theme = self.theme;
+        let number = rect(area.x, area.y + 9.0, 200.0, 34.0);
+        let shown = count.to_string();
+        let width = canvas.text(&shown, Style::Title, number, Align::Start, theme.text);
+        let button = rect(area.right() - 60.0, area.y + 11.0, 60.0, SMALL);
+        // Both stand on the same line.
+        let x = area.x + width + 6.0;
+        let line = rect(x, area.y + 16.7, button.x - 8.0 - x, 26.0);
+        canvas.text(text, Style::Label, line, Align::Start, theme.secondary);
+        self.draw_button(canvas, button, label, Button::Plain, action);
+
+        let used = used.clamp(0.0, 1.0);
+        let used = self.motion.approach(name, 0.0, used, SMOOTH);
+        let bar = rect(area.x, area.y + 57.0, area.width, 4.0);
+        canvas.fill(bar, 2.0, theme.text.alpha(0.1));
+        if count > 0 {
+            let filled = rect(bar.x, bar.y, (bar.width * used).max(10.0), bar.height);
+            canvas.fill(filled, 2.0, theme.primary);
+        }
+    }
+
     fn draw_history(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
         let theme = self.theme;
         let usage = self.usage;
-        let sheet = self.sheet(canvas, y, 102.0);
+        // Two parts with a line between them.
+        let sheet = self.sheet(canvas, y, 102.0 + 76.0);
         let inner = rect(
             sheet.x + PADDING,
             sheet.y,
             sheet.width - 2.0 * PADDING,
             sheet.height,
         );
-        let number = rect(inner.x, sheet.y + 9.0, 200.0, 34.0);
-        let count = usage.count.to_string();
-        let width = canvas.text(&count, Style::Title, number, Align::Start, theme.text);
-        let most = self.settings.max_count;
-        let unit = format!("/ {most} 条，占用 {}", format_size(usage.bytes));
-        // Both stand on the same line.
-        let line = rect(inner.x + width + 6.0, sheet.y + 16.7, 0.0, 26.0);
-        let clear = rect(inner.right() - 60.0, sheet.y + 11.0, 60.0, SMALL);
-        let line = rect(line.x, line.y, clear.x - 8.0 - line.x, line.height);
-        canvas.text(&unit, Style::Label, line, Align::Start, theme.secondary);
-        let action = Action::Option(Choice::ClearHistory);
-        self.draw_button(canvas, clear, "清空…", Button::Plain, action);
-
+        let settings = &self.settings;
         // Whichever limit is closer counts.
-        let used = (usage.count as f32 / self.settings.max_count as f32)
-            .max(usage.bytes as f32 / self.settings.max_bytes as f32)
-            .clamp(0.0, 1.0);
-        let used = self.motion.approach("used", 0.0, used, SMOOTH);
-        let bar = rect(inner.x, sheet.y + 57.0, inner.width, 4.0);
-        canvas.fill(bar, 2.0, theme.text.alpha(0.1));
-        if usage.count > 0 {
-            let filled = rect(bar.x, bar.y, (bar.width * used).max(10.0), bar.height);
-            canvas.fill(filled, 2.0, theme.primary);
-        }
+        let used = (usage.count as f32 / settings.max_count as f32)
+            .max(usage.bytes as f32 / settings.max_bytes as f32);
+        let (most, taken) = (settings.max_count, format_size(usage.bytes));
+        let text = format!("/ {most} 条，占用 {taken}");
+        let action = Action::Option(Choice::ClearHistory);
+        let amount = (usage.count, text.as_str(), used);
+        self.draw_usage(canvas, inner, "used", amount, ("清空…", action));
         let kept = format!(
             "收藏、置顶和分组里的 {} 条一直保留，共 {}",
             usage.kept_count,
@@ -524,7 +551,18 @@ impl App {
         let line = rect(inner.x, sheet.y + 74.0, inner.width, 16.0);
         canvas.text(&kept, Style::Label, line, Align::Start, theme.tertiary);
 
-        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 2.0 * ROW);
+        let line = rect(inner.x, sheet.y + 102.0, inner.width, 1.0);
+        canvas.fill(line, 0.0, theme.divider);
+        let (count, bytes) = self.options.site_icons;
+        let most = self.settings.max_icon_bytes;
+        let (taken, limit) = (format_size(bytes), format_amount(most, MEGABYTE));
+        let text = format!("个网站图标，占用 {taken} / {limit} MB");
+        let action = Action::Option(Choice::ClearSiteIcons);
+        let amount = (count, text.as_str(), bytes as f32 / most as f32);
+        let part = rect(inner.x, line.y, inner.width, 76.0);
+        self.draw_usage(canvas, part, "used by icons", amount, ("清理", action));
+
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 3.0 * ROW);
         for (index, label, details, focus, unit) in [
             (
                 0,
@@ -534,6 +572,13 @@ impl App {
                 "条",
             ),
             (1, "最多占用", "两个上限，先到先算", Focus::MaxSpace, "GB"),
+            (
+                2,
+                "图标最多占用",
+                "超出后从最旧的开始清理",
+                Focus::MaxIcons,
+                "MB",
+            ),
         ] {
             let row = self.row(canvas, sheet, index, label, details);
             const FIELD: f32 = 82.0;
@@ -554,6 +599,12 @@ impl App {
         let row = self.row(canvas, sheet, 0, "暂停记录", details);
         let action = Action::Option(Choice::Pause);
         self.draw_switch(canvas, "pause", row, self.settings.paused, action);
+
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW);
+        let details = "向网站本身获取，不发送完整网址";
+        let row = self.row(canvas, sheet, 0, "链接显示网站图标", details);
+        let action = Action::Option(Choice::SiteIcons);
+        self.draw_switch(canvas, "site icons", row, self.settings.site_icons, action);
 
         let excluded = self.settings.excluded.clone();
         const PROGRAM: f32 = 40.0;
@@ -615,8 +666,13 @@ impl App {
         let action = Action::Option(Choice::MoveData);
         self.draw_button(canvas, change, "更改位置…", Button::Plain, action);
 
+        let online = if self.settings.site_icons {
+            "只为网站图标联网"
+        } else {
+            "不联网"
+        };
         let text = format!(
-            "Xuan {}，历史加密保存在本机，不联网",
+            "Xuan {}，历史加密保存在本机，{online}",
             env!("CARGO_PKG_VERSION")
         );
         let line = rect(
@@ -654,18 +710,25 @@ impl App {
     pub fn apply_limits(&mut self) {
         let count = self.options.max_count.text().trim().parse().ok();
         let count = count.filter(|count| (1..=1_000_000).contains(count));
-        let bytes = parse_gigabytes(&self.options.max_space.text());
-        if count.is_none() || bytes.is_none() {
+        let bytes = parse_amount(&self.options.max_space.text(), GIGABYTE);
+        let icons = parse_amount(&self.options.max_icons.text(), MEGABYTE);
+        if count.is_none() || bytes.is_none() || icons.is_none() {
             self.notify("请输入有效的数字");
         }
-        let old = (self.settings.max_count, self.settings.max_bytes);
-        self.settings.max_count = count.unwrap_or(old.0);
-        self.settings.max_bytes = bytes.unwrap_or(old.1);
-        self.options.max_count = Field::with_text(&self.settings.max_count.to_string());
-        self.options.max_space = Field::with_text(&format_gigabytes(self.settings.max_bytes));
-        if (self.settings.max_count, self.settings.max_bytes) != old {
+        let settings = &mut self.settings;
+        let old = settings.clone();
+        settings.max_count = count.unwrap_or(old.max_count);
+        settings.max_bytes = bytes.unwrap_or(old.max_bytes);
+        settings.max_icon_bytes = icons.unwrap_or(old.max_icon_bytes);
+        let fields = Options::new(settings);
+        self.options.max_count = fields.max_count;
+        self.options.max_space = fields.max_space;
+        self.options.max_icons = fields.max_icons;
+        if *settings != old {
+            let (limit, icons) = (settings.limit(), settings.max_icon_bytes);
             self.save_settings();
-            let _ = self.store.enforce(self.settings.limit());
+            let _ = self.store.enforce(limit);
+            let _ = self.store.limit_site_icons(icons);
             let _ = self.load();
         }
     }
@@ -759,6 +822,20 @@ impl App {
                 self.save_settings();
             }
             Choice::ResetSize => self.reset_size(),
+            Choice::SiteIcons => {
+                self.settings.site_icons = !self.settings.site_icons;
+                // Sites are asked again that did not answer before.
+                self.forget_site_icons();
+                self.save_settings();
+            }
+            Choice::ClearSiteIcons => {
+                self.forget_site_icons();
+                match self.store.clear_site_icons() {
+                    Ok(()) => self.notify("图标缓存已清理"),
+                    Err(error) => self.notify(format!("没有清理：{error}")),
+                }
+                self.count_site_icons();
+            }
             Choice::Autostart => self.switch_autostart(),
             Choice::Admin => self.switch_admin_mode(),
             Choice::OpenData => system::open(&self.arguments.home().data().to_string_lossy()),
@@ -781,6 +858,10 @@ impl App {
                 }
             }
         }
+    }
+
+    pub fn count_site_icons(&mut self) {
+        self.options.site_icons = self.store.site_icons().unwrap_or_default();
     }
 
     pub fn stop_recording(&mut self) {
@@ -1031,13 +1112,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn space_is_entered_in_gigabytes() {
-        assert_eq!(format_gigabytes(1 << 30), "1");
-        assert_eq!(format_gigabytes(3 << 29), "1.5");
-        assert_eq!(parse_gigabytes("0.5"), Some(1 << 29));
-        assert_eq!(parse_gigabytes("2，5"), Some(5 << 29));
+    fn space_is_entered_in_large_units() {
+        assert_eq!(format_amount(1 << 30, GIGABYTE), "1");
+        assert_eq!(format_amount(3 << 29, GIGABYTE), "1.5");
+        assert_eq!(format_amount(10 << 20, MEGABYTE), "10");
+        assert_eq!(parse_amount("0.5", GIGABYTE), Some(1 << 29));
+        assert_eq!(parse_amount("2，5", GIGABYTE), Some(5 << 29));
+        assert_eq!(parse_amount("20", MEGABYTE), Some(20 << 20));
         for text in ["", "abc", "0", "-1", "99999"] {
-            assert_eq!(parse_gigabytes(text), None, "{text}");
+            assert_eq!(parse_amount(text, GIGABYTE), None, "{text}");
         }
     }
 

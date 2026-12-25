@@ -29,6 +29,13 @@ fn main() {
         .compile()
         .expect("resource compiler of the Windows SDK");
 
+    // Only the panel needs these, and only later. The background process should stay small, and the
+    // panel should start fast.
+    for library in ["magnification.dll", "winhttp.dll"] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
+
     let source = std::fs::read("src/ui/glass.hlsl").expect("source of the shaders");
     let folder = std::env::var("OUT_DIR").expect("OUT_DIR");
     for (name, target) in SHADERS {

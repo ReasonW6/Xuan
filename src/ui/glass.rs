@@ -5,6 +5,7 @@
 //! MIT License, Copyright (c) 2026 Bilal Abdullah Gürşen, see LICENSES.md.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::*;
@@ -24,6 +25,13 @@ pub const DESIGN_HEIGHT: f32 = 120.0;
 const LEVELS: u32 = 5;
 /// Areas begin and end at whole pixels of the smallest level.
 const COARSE: i32 = 1 << (LEVELS - 1);
+
+/// How far the panel may be from what glass on it shows of it, of 255, and the time between two
+/// corrections while it changes. Most of that glass is colored, so much less can be seen of it.
+const LAG: u8 = 3;
+const BETWEEN_STILLS: Duration = Duration::from_millis(150);
+/// Distance of the pixels that are compared for that.
+const SAMPLES: usize = 16;
 
 /// How far around it glass mirrors, as a share of its height, and its limits in pixels.
 const REACH: (f32, f32, f32) = (0.55, 24.0, 96.0);
@@ -239,67 +247,67 @@ impl Mapping {
 /// `Lens` in `glass.hlsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
-struct Constants {
-    center: [f32; 2],
-    unit: f32,
-    device_pixel: f32,
-    half: [f32; 2],
-    radius: f32,
-    bevel: f32,
-    droplet: [f32; 3],
-    light_mix: f32,
-    band: f32,
-    refraction: f32,
-    magnify: f32,
-    dispersion: f32,
-    blur: [f32; 2],
-    blur_shift: f32,
-    tint: f32,
-    frost_blur: f32,
-    frost_mix: f32,
-    bend_curve: f32,
-    edge_band: f32,
-    radial: [f32; 2],
-    saturation: f32,
-    is_clear: f32,
-    rim: f32,
-    rim_width: f32,
-    fresnel: f32,
-    inner: f32,
-    caustic: f32,
-    top_reflection: f32,
-    top_base: f32,
-    edge_clear: f32,
-    shadow: f32,
-    shadow_softness: f32,
-    shadow_offset: f32,
-    shadow_flush: f32,
-    surface: [f32; 3],
-    css_pixel: f32,
-    color: [f32; 3],
-    opacity: f32,
-    color_edge: [f32; 3],
-    unused: f32,
-    border: [f32; 4],
-    outline: [f32; 4],
-    border_width: f32,
-    outline_width: f32,
-    light_direction: [f32; 2],
-    glow: [f32; 4],
-    light: [f32; 4],
-    mirror: [f32; 4],
-    reach: f32,
-    softness: f32,
-    below_offset: [f32; 2],
-    below_scale: [f32; 2],
-    frost_scale: [f32; 2],
-    bounds: [f32; 4],
-    frost_offset: [f32; 2],
-    unused2: [f32; 2],
+pub struct Constants {
+    pub center: [f32; 2],
+    pub unit: f32,
+    pub device_pixel: f32,
+    pub half: [f32; 2],
+    pub radius: f32,
+    pub bevel: f32,
+    pub droplet: [f32; 3],
+    pub light_mix: f32,
+    pub band: f32,
+    pub refraction: f32,
+    pub magnify: f32,
+    pub dispersion: f32,
+    pub blur: [f32; 2],
+    pub blur_shift: f32,
+    pub tint: f32,
+    pub frost_blur: f32,
+    pub frost_mix: f32,
+    pub bend_curve: f32,
+    pub edge_band: f32,
+    pub radial: [f32; 2],
+    pub saturation: f32,
+    pub is_clear: f32,
+    pub rim: f32,
+    pub rim_width: f32,
+    pub fresnel: f32,
+    pub inner: f32,
+    pub caustic: f32,
+    pub top_reflection: f32,
+    pub top_base: f32,
+    pub edge_clear: f32,
+    pub shadow: f32,
+    pub shadow_softness: f32,
+    pub shadow_offset: f32,
+    pub shadow_flush: f32,
+    pub surface: [f32; 3],
+    pub css_pixel: f32,
+    pub color: [f32; 3],
+    pub opacity: f32,
+    pub color_edge: [f32; 3],
+    pub unused: f32,
+    pub border: [f32; 4],
+    pub outline: [f32; 4],
+    pub border_width: f32,
+    pub outline_width: f32,
+    pub light_direction: [f32; 2],
+    pub glow: [f32; 4],
+    pub light: [f32; 4],
+    pub mirror: [f32; 4],
+    pub reach: f32,
+    pub softness: f32,
+    pub below_offset: [f32; 2],
+    pub below_scale: [f32; 2],
+    pub frost_scale: [f32; 2],
+    pub bounds: [f32; 4],
+    pub frost_offset: [f32; 2],
+    pub unused2: [f32; 2],
 }
 
 impl Constants {
-    fn new(lens: &Lens, place: &Mapping) -> Self {
+    pub fn new(lens: &Lens, place: &Mapping) -> Self {
         // As in the original, one of its pixels is one at a scale of 100 %.
         let unit = lens.unit.max(1e-3);
         let device = unit * place.factor;
@@ -481,6 +489,11 @@ pub struct Pipeline {
     /// The panel itself without anything on it, and how often it was made.
     panel: Option<Levels>,
     panels: u32,
+    /// Some pixels of the panel as it was when `panels` was counted last, and when that was.
+    samples: Vec<u8>,
+    sampled: Instant,
+    /// The panel has changed since then.
+    lags: bool,
     stills: HashMap<u64, Still>,
 }
 
@@ -571,6 +584,9 @@ impl Pipeline {
                 frosted: None,
                 panel: None,
                 panels: 0,
+                samples: Vec::new(),
+                sampled: Instant::now(),
+                lags: false,
                 stills: HashMap::new(),
                 context,
                 device,
@@ -637,11 +653,68 @@ impl Pipeline {
         let result = self.draw_lens(lens, &levels, &panel, area, constants);
         self.shrink(&panel, area, (width, height));
         self.panels += 1;
+        (self.samples, self.lags) = (Vec::new(), false);
         let surface = panel.surface();
         (self.desktop, self.panel) = (Some(levels), Some(panel));
         self.release();
         result?;
         surface
+    }
+
+    /// Replaces the picture of the panel by another one of the same size. Glass that lies on it is
+    /// not drawn anew for changes that can hardly be seen in it, or more often than would be
+    /// noticed. [`catch_up`](Self::catch_up) does that for the last one.
+    pub fn update_panel(&mut self, pixels: &Pixels) {
+        let size = (pixels.width, pixels.height);
+        let Some(panel) = self.panel.as_ref().filter(|panel| fits(panel.size, size)) else {
+            return;
+        };
+        let area = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: size.0,
+            bottom: size.1,
+            back: 1,
+        };
+        unsafe {
+            let data = pixels.data.as_ptr().cast();
+            self.context
+                .UpdateSubresource(&panel.texture, 0, Some(&area), data, size.0 * 4, 0);
+        }
+        let row = size.0 as usize * 4;
+        let lines = pixels.data.chunks_exact(row).skip(SAMPLES / 2);
+        let samples = lines.step_by(SAMPLES).flat_map(|line| {
+            let pixels = line.chunks_exact(4).skip(SAMPLES / 2);
+            pixels.step_by(SAMPLES).flat_map(|pixel| &pixel[..3])
+        });
+        let samples: Vec<u8> = samples.copied().collect();
+        let differs = |(one, other): (&u8, &u8)| one.abs_diff(*other) > LAG;
+        let is_far =
+            samples.len() != self.samples.len() || samples.iter().zip(&self.samples).any(differs);
+        self.lags |= samples != self.samples;
+        if is_far && self.sampled.elapsed() >= BETWEEN_STILLS {
+            self.samples = samples;
+            self.renew_stills(size);
+        }
+    }
+
+    /// Lets all glass that lies on the panel show it as it is now.
+    pub fn catch_up(&mut self, size: (u32, u32)) {
+        if self.lags {
+            self.samples.clear();
+            self.renew_stills(size);
+        }
+    }
+
+    fn renew_stills(&mut self, size: (u32, u32)) {
+        if let Some(panel) = self.panel.take() {
+            self.shrink(&panel, whole(size), size);
+            self.panel = Some(panel);
+            self.release();
+        }
+        self.panels += 1;
+        (self.sampled, self.lags) = (Instant::now(), false);
     }
 
     fn draw_lens(
@@ -1161,7 +1234,7 @@ fn inverse((width, height): (u32, u32)) -> [f32; 2] {
     [1.0 / width as f32, 1.0 / height as f32]
 }
 
-fn whole((width, height): (u32, u32)) -> RECT {
+pub fn whole((width, height): (u32, u32)) -> RECT {
     RECT {
         left: 0,
         top: 0,
@@ -1256,6 +1329,85 @@ pub mod tests {
                 assert_eq!(left, right);
                 assert!(left[1] > 150 && left[0] < 60 && left[2] < 60, "{left:?}");
             }
+        }
+    }
+
+    /// Text in black on white, white in the dark, and large areas in strong colors.
+    fn colorful(size: (u32, u32)) -> Desktop {
+        let (width, height) = (size.0 + 2 * MARGIN, size.1 + 2 * MARGIN);
+        let color = |x: u32, y: u32| {
+            let is_ink = (x / 3 + y / 5) & 1 == 0 && y % 20 < 13;
+            match (x / 90 + y / 70) % 5 {
+                0 if is_ink => [20, 20, 20, 255],
+                0 => [255, 255, 255, 255],
+                1 if is_ink => [230, 230, 230, 255],
+                1 => [30, 24, 20, 255],
+                2 => [0, 0, 255, 255],
+                3 => [255, 120, 0, 255],
+                _ => [10, 210, 60, 255],
+            }
+        };
+        let places = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let data = places.flat_map(|(x, y)| color(x, y)).collect();
+        Desktop {
+            pixels: Pixels {
+                width,
+                height,
+                data,
+            },
+            margin: MARGIN,
+        }
+    }
+
+    #[test]
+    fn a_panel_painted_without_shaders_looks_the_same() {
+        use super::super::live::Painter;
+        use super::super::theme::Theme;
+        use crate::settings::{Material, Settings, Theme as Choice};
+        let device = Canvas::create_device().unwrap();
+        let mut pipeline = Pipeline::new(&device).unwrap();
+        for (scale, theme, tint) in [
+            (1.0, Choice::Light, 0.6),
+            (1.0, Choice::Dark, 0.0),
+            (1.5, Choice::Light, 0.0),
+            (2.0, Choice::Dark, 0.3),
+        ] {
+            let settings = Settings {
+                material: Material::Glass,
+                theme,
+                ..Default::default()
+            };
+            let size = [380.0, 560.0].map(|length: f32| (length * scale) as u32);
+            let size = (size[0], size[1]);
+            let lens = Theme::new(&settings).panel(rect(0.0, 0.0, 380.0, 560.0), tint);
+            let desktop = colorful(size);
+            let place = Mapping {
+                factor: scale,
+                clip: whole(size),
+                ..place()
+            };
+            pipeline.make_panel(&desktop, &lens, &place, size).unwrap();
+            let panel = pipeline.panel.as_ref().unwrap();
+            let expected = read(&pipeline.device, &panel.texture).unwrap();
+            let mut painter = Painter::new(&lens, scale, size, MARGIN);
+            assert!(painter.look(&desktop));
+            let painted = painter.paint();
+            assert!(!painter.look(&desktop));
+            let (mut sum, mut most, mut at) = (0u64, 0, (0, 0));
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let (one, other) = (pixel(&expected, x, y), pixel(&painted, x, y));
+                    for channel in 0..3 {
+                        let differs = one[channel].abs_diff(other[channel]);
+                        sum += u64::from(differs);
+                        if differs > most {
+                            (most, at) = (differs, (x, y));
+                        }
+                    }
+                }
+            }
+            let average = sum as f32 / (size.0 * size.1 * 3) as f32;
+            assert!(average < 1.6 && most < 20, "{average} {most} at {at:?}");
         }
     }
 

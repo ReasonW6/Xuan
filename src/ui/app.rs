@@ -20,6 +20,7 @@ use super::glass::overlap;
 use super::icons::Icon;
 use super::liquid::{TabRow, Touch};
 use super::list::{ListPicture, Row};
+use super::live::{Watch, Wish};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
 use super::look::{Look, has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH, Spring};
@@ -29,6 +30,7 @@ use super::preview::Preview;
 use super::recent::Recent;
 use super::sample::Samples;
 use super::search::{self, Hit, Searcher};
+use super::sites::{self, Emblem};
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
 use super::{CARET_BLINK, Event, KeyPress, TIMER_CARET, TIMER_TIP, apply_material, screen_around};
@@ -39,6 +41,7 @@ use crate::image::Pixels;
 use crate::settings::Settings;
 use crate::store::{Entry, Format, Group, Kind, Source, Store, Usage};
 use crate::trail::Marks;
+use crate::win::now_ms;
 use crate::{image, paste, system, win};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,6 +79,7 @@ pub enum Focus {
     Content,
     MaxCount,
     MaxSpace,
+    MaxIcons,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +117,8 @@ pub enum Action {
     Cancel,
     Edit(Focus),
     Scrollbar,
+    /// The same for what is wider than the page.
+    Across,
     Option(Choice),
     /// Moves the panel.
     Move,
@@ -124,11 +130,18 @@ pub enum Drag {
     Text(Focus),
     /// Mouse and scroll position when the drag began.
     Scrollbar(f32, f32),
+    Across(f32, f32),
     Tint,
     /// Draws on a picture or crops it.
     Sketch,
     Window(WindowDrag),
 }
+
+/// Everything but the desktop that decides how the glass of the panel looks: where it is, at which
+/// scale, its colors and its tint.
+type GlassState = (RECT, f32, Theme, f32);
+/// The glass, the shadow below it and the ticket of that.
+type Watched = (GlassState, Option<HWND>, u64);
 
 pub struct Toast {
     pub text: String,
@@ -154,8 +167,13 @@ pub struct App {
     pub screen: Option<Screen>,
     camera: Camera,
     is_uncovered: bool,
+    /// Follows what is below the panel while that stays where it is.
+    watch: Option<Watch>,
+    /// What it was asked for, the ticket of that, and whether there was an answer.
+    watched: Option<Watched>,
+    is_followed: bool,
     /// Where the panel was when its glass was made, at which scale, and how it looked.
-    glass_at: Option<(RECT, f32, Theme, f32)>,
+    glass_at: Option<GlassState>,
     shadow: Option<Shadow>,
     pub motion: Motion,
     pub loader: Loader,
@@ -235,6 +253,9 @@ pub struct App {
     deleted: Vec<(i64, i64)>,
 
     pub source_icons: HashMap<i64, Option<Bitmap>>,
+    /// Icons of sites, `None` for those without one that is known.
+    site_icons: HashMap<String, Option<Emblem>>,
+    loaded_site_icons: Vec<(String, Vec<u8>)>,
     /// With the ticket of the request for each.
     file_icons: HashMap<PathBuf, (u64, Option<Bitmap>)>,
     pub pictures: Recent<i64, ListPicture>,
@@ -254,6 +275,7 @@ pub struct App {
     pub touches: HashMap<u64, Touch>,
     /// How far the page scrolls when its scrollbar moves by one pixel, as it was drawn last.
     pub scroll_ratio: f32,
+    pub scroll_ratio_across: f32,
     pub tab_row: TabRow,
     pub tab_drag: bool,
     /// Whether the mouse was used more recently than the keys that select entries.
@@ -314,6 +336,9 @@ impl App {
             screen: None,
             camera: Camera::new(),
             is_uncovered: false,
+            watch: None,
+            watched: None,
+            is_followed: false,
             glass_at: None,
             shadow: None,
             motion: Motion::new(),
@@ -362,6 +387,8 @@ impl App {
             reveal_selection: false,
             deleted: Vec::new(),
             source_icons: HashMap::new(),
+            site_icons: HashMap::new(),
+            loaded_site_icons: Vec::new(),
             file_icons: HashMap::new(),
             pictures: Recent::new(MOST_PICTURES),
             missing: HashMap::new(),
@@ -373,6 +400,7 @@ impl App {
             pressed_at: (0.0, 0.0),
             touches: HashMap::new(),
             scroll_ratio: 1.0,
+            scroll_ratio_across: 1.0,
             tab_row: TabRow::default(),
             tab_drag: false,
             by_mouse: false,
@@ -413,6 +441,9 @@ impl App {
         self.sources = self.store.sources()?;
         self.groups = self.store.groups()?;
         self.usage = self.store.usage()?;
+        if self.view == View::Settings {
+            self.count_site_icons();
+        }
         self.pictures
             .retain(|id| self.entries.iter().any(|entry| entry.id == *id));
         self.update_shown();
@@ -877,8 +908,13 @@ impl App {
         self.glass_at = Some(self.glass_state(self.window_area()));
     }
 
-    /// Everything but the desktop that decides how the glass of the panel looks.
-    fn glass_state(&self, area: RECT) -> (RECT, f32, Theme, f32) {
+    #[cfg(test)]
+    pub fn show_below(&mut self, screen: Screen) {
+        self.screen = Some(screen);
+        self.glass_at = None;
+    }
+
+    fn glass_state(&self, area: RECT) -> GlassState {
         (area, self.scale, self.theme, self.settings.glass_tint)
     }
 
@@ -891,6 +927,10 @@ impl App {
                 canvas.set_panel(None)?;
                 (self.screen, self.shadow) = (None, None);
                 self.camera = Camera::new();
+                self.watched = None;
+                // Its end waits for what Windows is doing for it.
+                let watch = self.watch.take();
+                std::thread::spawn(move || drop(watch));
             }
             return Ok(());
         }
@@ -912,6 +952,10 @@ impl App {
                 self.screen = Some(Screen::plain(around, self.theme.pane));
                 is_new = true;
             }
+        }
+        self.follow_below(canvas, state, around);
+        if self.is_followed {
+            self.is_uncovered = false;
         }
         let color = self.theme.pane;
         let window = self.window;
@@ -941,6 +985,59 @@ impl App {
             self.glass_at = Some(state);
         }
         Ok(())
+    }
+
+    /// Takes over what the panel looks like above what is below it now, and has that watched as long
+    /// as the panel stays where it is.
+    fn follow_below(&mut self, canvas: &mut Canvas, state: GlassState, screen: RECT) {
+        let moves = matches!(self.drag, Some(Drag::Window(_)));
+        let is_there = !moves && !self.closing && self.openness() == 1.0;
+        let is_shown = is_there && unsafe { IsWindowVisible(self.window) }.as_bool();
+        if !is_shown || !Watch::is_possible() || self.watch.as_ref().is_some_and(Watch::has_failed)
+        {
+            if self.watched.take().is_some()
+                && let Some(watch) = &self.watch
+            {
+                watch.follow(None);
+            }
+            self.is_followed = false;
+            return;
+        }
+        let shadow = self.shadow.as_ref().map(|shadow| shadow.window);
+        let ticket = match self.watched {
+            Some((before, below, ticket)) if (before, below) == (state, shadow) => ticket,
+            _ => {
+                let ticket = self.ticket();
+                let (area, scale, theme, tint) = state;
+                let wish = Wish {
+                    ticket,
+                    panel: self.window,
+                    shadow,
+                    area,
+                    screen,
+                    lens: theme.panel(self.frame.full(), tint),
+                    scale,
+                };
+                self.watch
+                    .get_or_insert_with(Watch::start)
+                    .follow(Some(wish));
+                self.watched = Some((state, shadow, ticket));
+                self.is_followed = false;
+                ticket
+            }
+        };
+        let Some(watch) = &self.watch else { return };
+        let (picture, rests) = watch.next();
+        if let Some(picture) = picture.filter(|picture| picture.ticket == ticket)
+            && self.glass_at == Some(state)
+        {
+            canvas.update_panel(&picture.panel);
+            self.screen = Some(picture.screen);
+            self.is_followed = true;
+        }
+        if rests {
+            canvas.settle_panel();
+        }
     }
 
     /// Glass comes up as a whole, and its shadow with it.
@@ -1136,6 +1233,7 @@ impl App {
             Event::Rescaled(scale, area) => self.rescale(scale, area),
             Event::RightClick(x, y) => self.right_click(x, y),
             Event::Wheel(notches) => self.wheel(notches),
+            Event::WheelAcross(notches) => self.move_across(notches * 96.0),
             Event::Key(press) => self.key(press),
             Event::KeyUp => {}
             Event::Character(unit) => self.edit(|field| field.unit(unit)),
@@ -1170,6 +1268,7 @@ impl App {
                 self.dirty = was_dirty || self.theme.glass;
                 self.is_uncovered = true;
             }
+            Event::Below => self.dirty = was_dirty || self.theme.glass,
             Event::Refresh => {
                 // Recording can be paused in the tray as well.
                 if let Ok(settings) = Settings::load(&self.store) {
@@ -1355,6 +1454,10 @@ impl App {
                 self.begin_gesture(x, y);
             }
             Some(Action::Scrollbar) => self.drag = Some(Drag::Scrollbar(y, self.current_scroll())),
+            Some(Action::Across) => {
+                let across = self.preview.as_ref().map_or(0.0, |preview| preview.across);
+                self.drag = Some(Drag::Across(x, across));
+            }
             Some(Action::Option(Choice::Tint)) => {
                 self.drag = Some(Drag::Tint);
                 self.drag_to(x, y);
@@ -1374,6 +1477,12 @@ impl App {
             Some(Drag::Sketch) => self.drag_gesture(x, y),
             Some(Drag::Scrollbar(from, scroll)) => {
                 self.set_scroll(scroll + (y - from) * self.scroll_ratio);
+            }
+            Some(Drag::Across(from, across)) => {
+                let across = across + (x - from) * self.scroll_ratio_across;
+                if let Some(preview) = &mut self.preview {
+                    preview.across = across;
+                }
             }
             Some(Drag::Tint) => {
                 let tint = self.options.tint_at(x);
@@ -1435,6 +1544,15 @@ impl App {
         self.set_scroll(self.current_scroll() - notches * 96.0);
     }
 
+    /// Moves a wide table. The limits are applied while drawing.
+    fn move_across(&mut self, distance: f32) {
+        let is_covered = self.menu.is_some() || self.dialog.is_some();
+        let preview = self.preview.as_mut().filter(|_| self.view == View::Preview);
+        if let Some(preview) = preview.filter(|_| !is_covered) {
+            preview.across += distance;
+        }
+    }
+
     fn current_scroll(&self) -> f32 {
         match (self.view, &self.preview) {
             (View::Preview, Some(preview)) => preview.scroll,
@@ -1465,6 +1583,7 @@ impl App {
             Focus::Content => self.editor.as_mut()?.field(),
             Focus::MaxCount => Some(&mut self.options.max_count),
             Focus::MaxSpace => Some(&mut self.options.max_space),
+            Focus::MaxIcons => Some(&mut self.options.max_icons),
         }
     }
 
@@ -1481,7 +1600,8 @@ impl App {
         if self.focus == focus {
             return;
         }
-        if matches!(self.focus, Some(Focus::MaxCount | Focus::MaxSpace)) {
+        let limits = [Focus::MaxCount, Focus::MaxSpace, Focus::MaxIcons];
+        if self.focus.is_some_and(|focus| limits.contains(&focus)) {
             self.apply_limits();
         }
         self.focus = focus;
@@ -1587,6 +1707,10 @@ impl App {
                     _ => 0.0,
                 };
                 self.set_scroll(scroll);
+                true
+            }
+            (View::Preview, VK_LEFT | VK_RIGHT) => {
+                self.move_across(if key == VK_LEFT { -80.0 } else { 80.0 });
                 true
             }
             (View::Settings, VK_LEFT | VK_RIGHT) if self.focus.is_none() => {
@@ -1771,7 +1895,8 @@ impl App {
             | Action::Move
             | Action::CloseMenu
             | Action::Edit(_)
-            | Action::Scrollbar => {}
+            | Action::Scrollbar
+            | Action::Across => {}
             Action::Paste(id) => self.paste(id, false),
             Action::PastePlain(id) => self.paste(id, true),
             Action::Copy(text) => {
@@ -2171,7 +2296,10 @@ impl App {
                 }
                 self.store.delete_group(group)
             }
-            DialogKind::ClearHistory => self.store.clear(),
+            DialogKind::ClearHistory => {
+                self.forget_site_icons();
+                self.store.clear()
+            }
             DialogKind::RestartExplorer(take) => return self.switch_win_v(take),
             DialogKind::DiscardChanges(close) => return self.discard_changes(close),
         };
@@ -2195,6 +2323,12 @@ impl App {
                     }
                     // Decoded from the stored file with the next frame.
                     self.source_icons.remove(&id);
+                }
+            }
+            Loaded::SiteIcon(site, file) => {
+                self.loaded_site_icons.extend(file.map(|file| (site, file)));
+                if self.view == View::Settings {
+                    self.count_site_icons();
                 }
             }
             Loaded::FileIcon(ticket, path, pixels) => {
@@ -2353,6 +2487,39 @@ impl App {
         icon
     }
 
+    /// The icon of the site that a link leads to, if there is one that is known by now.
+    pub fn site_icon(&mut self, canvas: &Canvas, link: &str) -> Option<Emblem> {
+        for (site, file) in std::mem::take(&mut self.loaded_site_icons) {
+            self.site_icons
+                .insert(site, Emblem::new(canvas, &file).ok());
+        }
+        if !self.settings.site_icons {
+            return None;
+        }
+        let site = sites::site_of(link)?;
+        if let Some(icon) = self.site_icons.get(&site) {
+            return icon.clone();
+        }
+        let known = self.store.site_icon(&site).ok().flatten();
+        if known.as_ref().is_none_or(|known| known.due <= now_ms()) {
+            self.loader.request(Request::SiteIcon {
+                site: site.clone(),
+                link: link.to_owned(),
+                most: self.settings.max_icon_bytes,
+            });
+        }
+        let file = known.and_then(|known| known.file);
+        let icon = file.and_then(|file| Emblem::new(canvas, &file).ok());
+        self.site_icons.insert(site, icon.clone());
+        icon
+    }
+
+    /// Those that are still needed are loaded again.
+    pub fn forget_site_icons(&mut self) {
+        self.site_icons.clear();
+        self.loaded_site_icons.clear();
+    }
+
     pub fn file_icon(&mut self, canvas: &Canvas, path: &std::path::Path) -> Option<Bitmap> {
         for (ticket, path, pixels) in std::mem::take(&mut self.loaded_icons) {
             if let Some((awaited, icon)) = self.file_icons.get_mut(&path)
@@ -2465,6 +2632,111 @@ pub mod tests {
         let window = create_window(area).unwrap();
         let device = Canvas::create_device().unwrap();
         Canvas::new(device, window, (380, 560), 1.0).unwrap()
+    }
+
+    pub fn add_text(app: &mut App, text: &str, time: i64) -> i64 {
+        let content = Content {
+            text: Some(text.to_owned()),
+            ..Default::default()
+        };
+        let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+        let limit = app.settings.limit();
+        let id = app.store.add(&entry, None, time, limit).unwrap().unwrap();
+        app.load().unwrap();
+        id
+    }
+
+    #[test]
+    fn a_site_is_asked_once_and_only_if_links_have_icons() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-site-icons", window);
+            let mut canvas = hidden_canvas();
+            for (index, link) in [
+                "https://one.example/a",
+                "http://ONE.example/b",
+                "http://nas/",
+            ]
+            .iter()
+            .enumerate()
+            {
+                add_text(&mut app, link, 2 + index as i64);
+            }
+            app.settings.site_icons = false;
+            app.draw(&mut canvas).unwrap();
+            assert!(app.site_icons.is_empty());
+
+            app.settings.site_icons = true;
+            app.draw(&mut canvas).unwrap();
+            let sites: Vec<_> = app.site_icons.keys().collect();
+            assert_eq!(sites, ["one.example"]);
+            let known = |app: &App| app.store.site_icon("one.example").unwrap();
+            let start = Instant::now();
+            while known(&app).is_none() {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The next panel does not ask again.
+            let icon = known(&app).unwrap();
+            assert!(icon.file.is_none() && icon.due > now_ms());
+
+            // An icon that arrives is drawn, and one in the history at once.
+            let pixels = Pixels {
+                width: 32,
+                height: 32,
+                data: [0, 0, 0, 255].repeat(32 * 32),
+            };
+            let file = image::encode_png(&pixels).unwrap();
+            app.take(Loaded::SiteIcon("one.example".into(), Some(file.clone())));
+            let icon = app.site_icon(&canvas, "https://one.example").unwrap();
+            assert_eq!(icon.light, None);
+            app.forget_site_icons();
+            let due = i64::MAX;
+            let kept = crate::store::SiteIcon {
+                file: Some(file),
+                due,
+            };
+            app.store
+                .set_site_icon("one.example", &kept, 1 << 20)
+                .unwrap();
+            assert!(app.site_icon(&canvas, "https://one.example").is_some());
+            app.perform(Action::OpenSettings);
+            app.perform(Action::Option(Choice::ClearSiteIcons));
+            assert!(app.site_icons.is_empty() && known(&app).is_none());
+        });
+    }
+
+    #[test]
+    fn a_wide_table_moves_sideways_in_the_preview() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-table", window);
+            app.motion = Motion::always();
+            let mut canvas = hidden_canvas();
+            let row = |name: &str| (0..12).map(|at| format!("{name} {at}")).collect::<Vec<_>>();
+            let text = [row("名称").join("\t"), row("内容").join("\t")].join("\r\n");
+            let id = add_text(&mut app, &text, 2);
+            app.perform(Action::OpenPreview(id));
+            app.draw(&mut canvas).unwrap();
+            let preview = |app: &App| {
+                let preview = app.preview.as_ref().unwrap();
+                (
+                    preview.shown_table().map(|table| table.size()),
+                    preview.across,
+                )
+            };
+            assert_eq!(preview(&app), (Some((2, 12)), 0.0));
+            app.handle(Event::WheelAcross(1.0));
+            app.draw(&mut canvas).unwrap();
+            let (_, moved) = preview(&app);
+            assert!(moved > 0.0);
+            // Not farther than to its end.
+            app.handle(Event::WheelAcross(1000.0));
+            app.draw(&mut canvas).unwrap();
+            let (_, end) = preview(&app);
+            assert!(end > moved && end < 5000.0);
+            app.handle(Event::WheelAcross(-2000.0));
+            app.draw(&mut canvas).unwrap();
+            assert_eq!(preview(&app).1, 0.0);
+        });
     }
 
     #[test]

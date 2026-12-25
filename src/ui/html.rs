@@ -1,4 +1,7 @@
-//! Reduces copied HTML to calm rich text: bold, italic, lists and links, nothing else.
+//! Reduces copied HTML to calm rich text: bold, italic, lists and links, nothing else. A copy that
+//! is only a table keeps its cells.
+
+use super::table::{Cell, Table};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Emphasis {
@@ -23,17 +26,288 @@ pub const MAX_LENGTH: usize = 40_000;
 /// Parses the clipboard's `HTML Format`: a header followed by the page.
 pub fn parse(data: &[u8]) -> Document {
     let source = String::from_utf8_lossy(data);
-    let mut html = match source.find('<') {
-        Some(start) => &source[start..],
-        None => return Document::default(),
+    Parser::default().run(split(&source).1)
+}
+
+/// What is before the copied part of the page, and that part.
+fn split(source: &str) -> (&str, &str) {
+    let (head, html) = source.split_at(source.find('<').unwrap_or(source.len()));
+    let Some(start) = html.find("<!--StartFragment-->") else {
+        return (head, html);
     };
-    if let Some(start) = html.find("<!--StartFragment-->") {
-        html = &html[start..];
-        html = html
-            .find("<!--EndFragment-->")
-            .map_or(html, |end| &html[..end]);
+    let (before, html) = html.split_at(start);
+    let end = html.find("<!--EndFragment-->").unwrap_or(html.len());
+    (before, &html[..end])
+}
+
+/// Cells with more characters than this are parts of a page that is made of tables.
+const LONGEST_CELL: usize = 1000;
+
+/// The table that was copied, if there is nothing else.
+pub fn table(data: &[u8]) -> Option<Table> {
+    let source = String::from_utf8_lossy(data);
+    let (before, mut html) = split(&source);
+    let find = |html: &str, tag: &[u8]| {
+        let mut places = html.as_bytes().windows(tag.len());
+        places.rposition(|place| place.eq_ignore_ascii_case(tag))
+    };
+    // The copied part of a spreadsheet begins within its table.
+    let is_inside = find(before, b"<table") > find(before, b"</table");
+    // Most pages have none.
+    if !is_inside && find(html, b"<table").is_none() {
+        return None;
     }
-    Parser::default().run(html)
+    let bold_classes = bold_classes(before);
+    let mut parser = TableParser {
+        depth: usize::from(is_inside),
+        ..Default::default()
+    };
+    while !html.is_empty() && parser.characters < MAX_LENGTH {
+        let (text, rest) = html.split_at(html.find('<').unwrap_or(html.len()));
+        parser.text(text)?;
+        html = rest;
+        if html.is_empty() {
+            break;
+        }
+        if html.starts_with("<!--") {
+            html = html.find("-->").map_or("", |end| &html[end + 3..]);
+            continue;
+        }
+        let end = tag_end(html);
+        let tag = html[1..end].trim_end_matches('/').trim();
+        html = html.get(end + 1..).unwrap_or("");
+        let name = tag.split(char::is_whitespace).next().unwrap_or("");
+        let name = name.to_ascii_lowercase();
+        if let Some(name) = name.strip_prefix('/') {
+            parser.close(name);
+        } else if matches!(
+            name.as_str(),
+            "style" | "script" | "head" | "title" | "template"
+        ) {
+            html = skip_past(html, &name);
+        } else {
+            parser.open(&name, tag, &bold_classes)?;
+        }
+    }
+    parser.finish()
+}
+
+/// Addresses of the icons that a page names. First those that are at least `length` pixels long,
+/// beginning with the smallest, then the others, beginning with the largest.
+pub fn icons(page: &str, length: u32) -> Vec<String> {
+    let mut icons = Vec::new();
+    let mut html = page;
+    while let Some(start) = html.find('<') {
+        html = &html[start..];
+        if html.starts_with("<!--") {
+            html = html.find("-->").map_or("", |end| &html[end + 3..]);
+            continue;
+        }
+        let end = tag_end(html);
+        let tag = html[1..end].trim_end_matches('/').trim();
+        html = html.get(end + 1..).unwrap_or("");
+        let name = tag.split(char::is_whitespace).next().unwrap_or("");
+        match name.to_ascii_lowercase().as_str() {
+            "body" => break,
+            name @ ("script" | "style" | "noscript") => html = skip_past(html, name),
+            "link" => icons.extend(icon(tag)),
+            _ => {}
+        }
+    }
+    icons.sort_by_key(|(size, _)| {
+        if *size >= length {
+            (false, *size)
+        } else {
+            (true, u32::MAX - size)
+        }
+    });
+    icons.into_iter().map(|(_, address)| address).collect()
+}
+
+/// Size and address of the icon that a `link` names, if it is one that Windows can read.
+fn icon(tag: &str) -> Option<(u32, String)> {
+    let relation = attribute(tag, "rel")?.to_ascii_lowercase();
+    let mut relations = relation.split_whitespace();
+    // An icon for phones is large, others are small unless they tell.
+    let usual = relations.find_map(|name| match name {
+        "icon" => Some(32),
+        "apple-touch-icon" | "apple-touch-icon-precomposed" => Some(180),
+        _ => None,
+    })?;
+    let address = unescape(attribute(tag, "href")?.trim());
+    let path = address.split(['?', '#']).next()?.to_ascii_lowercase();
+    let kind = attribute(tag, "type").unwrap_or("");
+    if path.is_empty()
+        || path.starts_with("data:")
+        || path.ends_with(".svg")
+        || kind.contains("svg")
+    {
+        return None;
+    }
+    let sizes = attribute(tag, "sizes").unwrap_or("").split_whitespace();
+    let sizes = sizes.filter_map(|size| size.split(['x', 'X']).next()?.parse().ok());
+    Some((sizes.max().unwrap_or(usual), address))
+}
+
+/// Spreadsheets describe the looks of cells in front of them.
+fn bold_classes(styles: &str) -> Vec<&str> {
+    let rules = styles.split('}').filter_map(|rule| rule.split_once('{'));
+    let bold = rules.filter(|(_, style)| is_bold(&style.to_ascii_lowercase()) == Some(true));
+    let names = bold.flat_map(|(names, _)| names.split(','));
+    names
+        .filter_map(|name| name.trim().rsplit('.').next())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Whether a style makes text bold, if it says something about that.
+fn is_bold(style: &str) -> Option<bool> {
+    let weight = declaration(style, "font-weight")?;
+    let number = weight.parse::<u32>();
+    Some(matches!(weight, "bold" | "bolder") || number.is_ok_and(|weight| weight >= 600))
+}
+
+#[derive(Default)]
+struct TableParser {
+    rows: Vec<Vec<Cell>>,
+    /// The cell that is being read, whether something in it is not bold, and whether a space
+    /// follows if there is more text.
+    cell: Option<Cell>,
+    is_plain: bool,
+    space: bool,
+    /// Tables around the current place, and whether one has ended.
+    depth: usize,
+    is_over: bool,
+    /// The row is not shown.
+    is_hidden: bool,
+    /// The first row has only headings.
+    has_head: bool,
+    /// Names of the elements that make their text bold.
+    bold: Vec<String>,
+    characters: usize,
+}
+
+impl TableParser {
+    /// `None` if there is something outside of the table.
+    fn text(&mut self, raw: &str) -> Option<()> {
+        let text = unescape(raw);
+        let is_space = |letter: char| letter.is_whitespace();
+        let Some(cell) = &mut self.cell else {
+            return text.chars().all(is_space).then_some(());
+        };
+        self.space |= text.starts_with(is_space);
+        for word in text.split(is_space).filter(|word| !word.is_empty()) {
+            if self.space && !cell.text.is_empty() && !cell.text.ends_with('\n') {
+                cell.text.push(' ');
+            }
+            cell.text.push_str(word);
+            self.is_plain |= self.bold.is_empty() && !cell.is_bold;
+            self.space = true;
+        }
+        self.space = text.ends_with(is_space) || (text.is_empty() && self.space);
+        self.characters += text.chars().count();
+        (cell.text.len() <= 4 * LONGEST_CELL || cell.text.chars().count() <= LONGEST_CELL)
+            .then_some(())
+    }
+
+    fn open(&mut self, name: &str, tag: &str, bold_classes: &[&str]) -> Option<()> {
+        match name {
+            "table" => {
+                if self.is_over {
+                    return None;
+                }
+                self.depth += 1;
+            }
+            "tr" if self.depth == 1 => {
+                self.end_cell();
+                let style = attribute(tag, "style").unwrap_or("").to_ascii_lowercase();
+                self.is_hidden = declaration(&style, "display") == Some("none");
+                if !self.is_hidden {
+                    self.rows.push(Vec::new());
+                }
+            }
+            "td" | "th" if self.depth == 1 => {
+                self.end_cell();
+                if self.is_hidden {
+                    return Some(());
+                }
+                let is_head = name == "th";
+                if self.rows.is_empty() {
+                    self.rows.push(Vec::new());
+                }
+                if self.rows.len() == 1 {
+                    let is_first = self.rows[0].is_empty();
+                    self.has_head = is_head && (is_first || self.has_head);
+                }
+                let style = attribute(tag, "style").unwrap_or("").to_ascii_lowercase();
+                let mut classes = attribute(tag, "class").unwrap_or("").split_whitespace();
+                let has_bold_class = classes.any(|class| bold_classes.contains(&class));
+                let span = |name| attribute(tag, name)?.trim().parse().ok();
+                self.cell = Some(Cell {
+                    is_bold: is_bold(&style).unwrap_or(is_head || has_bold_class),
+                    span: (span("colspan").unwrap_or(1), span("rowspan").unwrap_or(1)),
+                    ..Cell::default()
+                });
+                (self.is_plain, self.space) = (false, false);
+                self.bold.clear();
+            }
+            "br" => self.start_line(),
+            _ if is_block(name) => self.start_line(),
+            "b" | "strong" => self.bold.push(name.to_owned()),
+            _ => {
+                let style = attribute(tag, "style").unwrap_or("").to_ascii_lowercase();
+                if is_bold(&style) == Some(true) {
+                    self.bold.push(name.to_owned());
+                }
+            }
+        }
+        // Cells of a table within a cell.
+        self.space |= matches!(name, "td" | "th");
+        Some(())
+    }
+
+    fn close(&mut self, name: &str) {
+        match name {
+            "table" => {
+                self.depth = self.depth.saturating_sub(1);
+                if self.depth == 0 {
+                    self.end_cell();
+                    self.is_over = true;
+                }
+            }
+            "td" | "th" | "tr" if self.depth == 1 => self.end_cell(),
+            _ if is_block(name) => self.start_line(),
+            _ => {
+                if let Some(at) = self.bold.iter().rposition(|open| open == name) {
+                    self.bold.truncate(at);
+                }
+            }
+        }
+    }
+
+    fn start_line(&mut self) {
+        self.space = false;
+        if let Some(cell) = &mut self.cell
+            && !cell.text.is_empty()
+            && !cell.text.ends_with('\n')
+        {
+            cell.text.push('\n');
+        }
+    }
+
+    fn end_cell(&mut self) {
+        if let (Some(mut cell), Some(row)) = (self.cell.take(), self.rows.last_mut()) {
+            cell.text.truncate(cell.text.trim_end().len());
+            cell.is_bold |= !self.is_plain && !cell.text.is_empty();
+            row.push(cell);
+        }
+    }
+
+    fn finish(mut self) -> Option<Table> {
+        self.end_cell();
+        self.rows.retain(|row| !row.is_empty());
+        Table::from_cells(self.rows, self.has_head)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -121,10 +395,7 @@ impl Parser {
         let style = attribute(tag, "style")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if let Some(weight) = declaration(&style, "font-weight") {
-            emphasis.bold = matches!(weight, "bold" | "bolder")
-                || weight.parse::<u32>().is_ok_and(|weight| weight >= 600);
-        }
+        emphasis.bold = is_bold(&style).unwrap_or(emphasis.bold);
         if let Some(slant) = declaration(&style, "font-style") {
             emphasis.italic = matches!(slant, "italic" | "oblique");
         }
@@ -464,6 +735,80 @@ mod tests {
             parse(b"<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>").text,
             "1    2\n3"
         );
+    }
+
+    #[test]
+    fn a_page_names_its_icons() {
+        let page = r#"<!DOCTYPE html><html><head><!-- <link rel="icon" href="/no.png"> -->
+            <script>"<link rel=icon href=/no.png>"</script>
+            <link rel="stylesheet" href="/a.css">
+            <link rel="mask-icon" href="/mask.png">
+            <link rel="icon" type="image/svg+xml" href="/icon">
+            <link rel="icon" href="/icon.svg?a">
+            <link rel="icon" href="data:image/png;base64,AA==">
+            <LINK REL='shortcut icon' HREF='/small.ico' />
+            <link rel="icon" sizes="16x16 48x48" href="/48.png">
+            <link rel="icon" sizes="512x512" href="/512.png?a=1&amp;b=2">
+            <link href=/phone.png rel=apple-touch-icon>
+            </head><body><link rel="icon" href="/no.png"></body>"#;
+        let icons = icons(page, 64);
+        let expected = ["/phone.png", "/512.png?a=1&b=2", "/48.png", "/small.ico"];
+        assert_eq!(icons, expected);
+        assert!(super::icons("<", 64).is_empty() && super::icons("<link rel=icon", 64).is_empty());
+    }
+
+    #[test]
+    fn a_copied_table_keeps_its_cells() {
+        let excel = "Version:1.0\r\n<html><head><style>\r\n<!--td\r\n\t{padding:0;}\r\n.xl65\r\n\t{\
+            font-weight:700;}\r\n.xl66\r\n\t{color:red;}\r\n--></style></head><body>\r\n<table border=0>\
+            <!--StartFragment-->\r\n <col width=72>\r\n <tr height=19>\r\n  <td class=xl65 \
+            colspan=2>合计 &amp; <br>\r\n  其他</td>\r\n </tr>\r\n <tr>\r\n  <td>&nbsp;</td>\r\n  <td \
+            class=xl66 align=right>1</td>\r\n </tr>\r\n <![if supportMisalignedColumns]>\r\n \
+            <tr height=0 style='display:none'>\r\n  <td width=72></td>\r\n </tr>\r\n <![endif]>\r\n\
+            <!--EndFragment-->\r\n</table>";
+        // Its fragment begins within the table.
+        let found = table(excel.replace("<table border=0>", "").as_bytes());
+        assert_eq!(found, None);
+        let cell = |text: &str, is_bold, columns| Cell {
+            is_bold,
+            span: (columns, 1),
+            ..Cell::new(text)
+        };
+        let expected = Table::from_cells(
+            vec![
+                vec![cell("合计 &\n其他", true, 2)],
+                vec![cell("", false, 1), cell("1", false, 1)],
+            ],
+            false,
+        );
+        assert_eq!(table(excel.as_bytes()), expected);
+        let page = "<div><table><tr><th>a<th>b</tr><tr><td><p>1</p><p>2</p><td><b>x</b> y\
+            <table><tr><td>c</td><td>d</td></tr></table></table> </div>";
+        let expected = Table::from_cells(
+            vec![
+                vec![cell("a", true, 1), cell("b", true, 1)],
+                vec![cell("1\n2", false, 1), cell("x y\nc d", false, 1)],
+            ],
+            true,
+        );
+        assert_eq!(table(page.as_bytes()), expected);
+    }
+
+    #[test]
+    fn a_page_with_a_table_in_it_is_a_text() {
+        let cells = "<table><tr><td>a</td><td>b</td></tr></table>";
+        assert!(table(cells.as_bytes()).is_some());
+        for page in [
+            format!("<p>text</p>{cells}"),
+            format!("{cells}text"),
+            format!("{cells}{cells}"),
+            cells.replace("b", &"long ".repeat(400)),
+            "<table><tr><td>one</td></tr></table>".to_owned(),
+            "<p>none</p>".to_owned(),
+            "<table".to_owned(),
+        ] {
+            assert_eq!(table(page.as_bytes()), None, "{page}");
+        }
     }
 
     #[test]

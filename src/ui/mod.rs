@@ -14,6 +14,7 @@ mod html;
 mod icons;
 mod liquid;
 mod list;
+mod live;
 mod loader;
 mod look;
 mod motion;
@@ -23,7 +24,9 @@ mod preview;
 mod recent;
 mod sample;
 mod search;
+mod sites;
 mod sketch;
+mod table;
 mod theme;
 mod widgets;
 
@@ -62,6 +65,8 @@ use glass::Pipeline;
 
 /// Posted by the loader when something it was asked for is ready.
 pub const LOADED: u32 = WM_APP + 2;
+/// Posted when the panel of glass was painted anew, see `live`.
+pub const BELOW: u32 = WM_APP + 4;
 pub const TIMER_CARET: usize = 1;
 pub const TIMER_TIP: usize = 2;
 const TIMER_UNCOVERED: usize = 3;
@@ -91,6 +96,8 @@ pub enum Event {
     Rescaled(f32, RECT),
     RightClick(f32, f32),
     Wheel(f32),
+    /// The same to the right.
+    WheelAcross(f32),
     Key(KeyPress),
     KeyUp,
     Character(u16),
@@ -104,6 +111,8 @@ pub enum Event {
     Activated,
     /// What is below the panel may look different since then.
     Uncovered,
+    /// What is below the panel has changed or stopped doing so.
+    Below,
     /// The history or the pause changed in the background process.
     Refresh,
     /// The user asked for the settings outside of the panel.
@@ -612,9 +621,15 @@ extern "system" fn window_proc(
             }
             WM_CAPTURECHANGED => push(Event::CaptureLost),
             WM_RBUTTONUP => push(Event::RightClick(x, y)),
-            WM_MOUSEWHEEL => push(Event::Wheel(
-                (wparam.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32,
-            )),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                const SHIFT: usize = 4;
+                let notches = (wparam.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+                push(match message {
+                    WM_MOUSEHWHEEL => Event::WheelAcross(notches),
+                    _ if wparam.0 & SHIFT != 0 => Event::WheelAcross(-notches),
+                    _ => Event::Wheel(notches),
+                })
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => push(Event::Key(KeyPress {
                 key: VIRTUAL_KEY(wparam.0 as u16),
                 repeated: lparam.0 >> 30 & 1 == 1,
@@ -658,6 +673,7 @@ extern "system" fn window_proc(
             REFRESH => push(Event::Refresh),
             OPEN_SETTINGS => push(Event::OpenSettings),
             LOADED => push(Event::Loaded),
+            BELOW => push(Event::Below),
             _ => DefWindowProcW(window, message, wparam, lparam),
         }
     }

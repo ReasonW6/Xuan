@@ -7,7 +7,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::crypt::{Fingerprint, Key, OVERHEAD};
-use crate::win::Result;
+use crate::win::{Result, now_ms};
 
 const DATABASE: &str = "history.db";
 const KEY: &str = "key";
@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS member (
 CREATE INDEX IF NOT EXISTS member_entry ON member(entry);
 CREATE TABLE IF NOT EXISTS pin (
     entry INTEGER PRIMARY KEY REFERENCES entry(id) ON DELETE CASCADE, time INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS site (
+    hash BLOB PRIMARY KEY, icon BLOB, due INTEGER NOT NULL
 );
 ";
 
@@ -142,6 +145,15 @@ pub struct Source {
 pub struct Group {
     pub id: i64,
     pub name: String,
+}
+
+/// What is known about the icon of a site.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SiteIcon {
+    /// `None` if there is none.
+    pub file: Option<Vec<u8>>,
+    /// When to ask the site again.
+    pub due: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -465,11 +477,12 @@ impl Store {
         self.release_space()
     }
 
-    /// Deletes everything except favorites, pinned and grouped entries.
+    /// Deletes everything except favorites, pinned and grouped entries. The icons of sites would
+    /// still tell something about what was there.
     pub fn clear(&mut self) -> Result<()> {
         self.database
             .execute(&format!("DELETE FROM entry WHERE {TEMPORARY}"), [])?;
-        self.release_space()
+        self.clear_site_icons()
     }
 
     fn release_space(&self) -> Result<()> {
@@ -704,6 +717,77 @@ impl Store {
             params![source, icon],
         )?;
         Ok(())
+    }
+
+    /// What is known about the icon of a site, `None` if it was never asked.
+    pub fn site_icon(&self, site: &str) -> Result<Option<SiteIcon>> {
+        let hash = self.hash_of_site(site)?;
+        let mut statement = self
+            .database
+            .prepare_cached("SELECT icon, due FROM site WHERE hash = ?1")?;
+        let mut rows = statement.query([hash.as_slice()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let file: Option<Vec<u8>> = row.get(0)?;
+        Ok(Some(SiteIcon {
+            file: file
+                .map(|file| self.key.decrypt_as(&hash, &file))
+                .transpose()?,
+            due: row.get(1)?,
+        }))
+    }
+
+    /// Keeps the icon of a site, as long as all of them take less than `most` bytes. One that is
+    /// known stays if there is none now.
+    pub fn set_site_icon(&self, site: &str, icon: &SiteIcon, most: i64) -> Result<()> {
+        let hash = self.hash_of_site(site)?;
+        let file = icon.file.as_ref();
+        let file = file.map(|file| self.key.encrypt_as(&hash, file));
+        self.database.execute(
+            "INSERT INTO site (hash, icon, due) VALUES (?1, ?2, ?3)
+             ON CONFLICT (hash) DO UPDATE SET icon = coalesce(?2, icon), due = ?3",
+            params![hash.as_slice(), file.transpose()?, icon.due],
+        )?;
+        // It does not matter any more that these had none.
+        self.database.execute(
+            "DELETE FROM site WHERE icon IS NULL AND due < ?1",
+            [now_ms()],
+        )?;
+        self.limit_site_icons(most)
+    }
+
+    /// Deletes the oldest icons of sites if they take more than `most` bytes. Those that were asked
+    /// for last are the last to be asked for again.
+    pub fn limit_site_icons(&self, most: i64) -> Result<()> {
+        let deleted = self.database.execute(
+            "DELETE FROM site WHERE hash IN (SELECT hash FROM
+                 (SELECT hash, sum(length(icon)) OVER (ORDER BY due DESC, hash) AS total
+                  FROM site WHERE icon IS NOT NULL)
+             WHERE total > ?1)",
+            [most],
+        )?;
+        if deleted > 0 {
+            self.release_space()?;
+        }
+        Ok(())
+    }
+
+    /// The database does not tell which sites these are.
+    fn hash_of_site(&self, site: &str) -> Result<Fingerprint> {
+        self.key.fingerprint(&[b"site ", site.as_bytes()])
+    }
+
+    /// Number of icons of sites and how much space they take.
+    pub fn site_icons(&self) -> Result<(i64, i64)> {
+        let sql = "SELECT count(icon), coalesce(sum(length(icon)), 0) FROM site";
+        let row = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?));
+        Ok(self.database.query_row(sql, [], row)?)
+    }
+
+    pub fn clear_site_icons(&self) -> Result<()> {
+        self.database.execute("DELETE FROM site", [])?;
+        self.release_space()
     }
 
     pub fn groups(&self) -> Result<Vec<Group>> {
@@ -1585,6 +1669,49 @@ mod tests {
         store.clear().unwrap();
         drop(store);
         assert!(std::fs::metadata(dir.join(DATABASE)).unwrap().len() < 1 << 20);
+    }
+
+    #[test]
+    fn icons_of_sites_are_kept_until_they_are_cleared() {
+        let mut store = Store::open(&test_dir("store-sites")).unwrap();
+        let icon = |file: Option<&[u8]>, due| SiteIcon {
+            file: file.map(<[u8]>::to_vec),
+            due,
+        };
+        assert_eq!(store.site_icon("a.example").unwrap(), None);
+        let later = now_ms() + 1000;
+        let set = |store: &Store, site, icon| store.set_site_icon(site, &icon, 1 << 20).unwrap();
+        set(&store, "a.example", icon(Some(b"old"), later + 1));
+        set(&store, "a.example", icon(Some(b"new"), later + 2));
+        // A site that does not answer this time keeps its icon.
+        set(&store, "a.example", icon(None, later + 3));
+        set(&store, "b.example", icon(None, later + 4));
+        let known = |store: &Store, site| store.site_icon(site).unwrap();
+        assert_eq!(
+            known(&store, "a.example"),
+            Some(icon(Some(b"new"), later + 3))
+        );
+        assert_eq!(known(&store, "b.example"), Some(icon(None, later + 4)));
+        assert_eq!(store.site_icons().unwrap(), (1, (OVERHEAD + 3) as i64));
+        let readable =
+            "SELECT count(*) FROM site WHERE instr(hash, 'example') OR instr(icon, 'new')";
+        assert_eq!(count(&store, readable), 0);
+
+        // The oldest ones make room for others.
+        let most = 10 * (OVERHEAD + 3) as i64;
+        for index in 0..12 {
+            let icon = icon(Some(b"abc"), later + 10 + index);
+            store
+                .set_site_icon(&index.to_string(), &icon, most)
+                .unwrap();
+        }
+        assert_eq!(store.site_icons().unwrap(), (10, most));
+        assert_eq!(known(&store, "a.example"), None);
+        assert!(known(&store, "1").is_none() && known(&store, "2").is_some());
+        store.limit_site_icons(most / 2).unwrap();
+        assert_eq!(store.site_icons().unwrap(), (5, most / 2));
+        store.clear().unwrap();
+        assert_eq!(count(&store, "SELECT count(*) FROM site"), 0);
     }
 
     #[test]
