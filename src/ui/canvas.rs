@@ -623,8 +623,19 @@ impl Canvas {
         }
     }
 
-    /// Draws one frame with `backdrop` below it. Only what differs from the last one costs time.
+    #[cfg(test)]
     pub fn frame(&mut self, backdrop: Backdrop, draw: impl FnOnce(&mut Self)) -> Result<()> {
+        self.frame_after(backdrop, draw, || ())
+    }
+
+    /// Draws one frame with `backdrop` below it. Only what differs from the last one costs time. If
+    /// anything does, `before` is called when the screen is about to show it.
+    pub fn frame_after(
+        &mut self,
+        backdrop: Backdrop,
+        draw: impl FnOnce(&mut Self),
+        before: impl FnOnce(),
+    ) -> Result<()> {
         self.steps.get_mut().clear();
         self.clips.clear();
         self.opacity = 1.0;
@@ -654,6 +665,7 @@ impl Canvas {
         if !areas.is_empty() {
             unsafe {
                 self.draw_steps(&steps, &areas)?;
+                before();
                 self.present(areas)?;
             }
         }
@@ -3005,6 +3017,26 @@ mod tests {
             assert_eq!(count(&canvas).unwrap(), before);
             draw_things(&mut canvas, 0.0, 3);
             assert_eq!(count(&canvas).unwrap(), before + 1);
+        });
+    }
+
+    #[test]
+    fn it_is_told_before_the_screen_shows_something_else() {
+        with_private_clipboard(|_| {
+            let mut canvas = canvas(1.0);
+            let swap_chain = canvas.swap_chain.clone();
+            let count = || unsafe { swap_chain.GetLastPresentCount() }.unwrap();
+            let start = count();
+            let mut told = Vec::new();
+            for width in [20.0, 20.0, 30.0] {
+                let area = rect(10.0, 10.0, width, 20.0);
+                let draw = |canvas: &mut Canvas| canvas.fill(area, 0.0, Color::hex(0xffffff));
+                let black = Backdrop::Color(Color::hex(0));
+                let tell = || told.push(count() - start);
+                canvas.frame_after(black, draw, tell).unwrap();
+            }
+            // The second one looks like the first one.
+            assert_eq!((told, count() - start), (vec![0, 1], 2));
         });
     }
 

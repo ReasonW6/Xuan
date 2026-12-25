@@ -886,10 +886,11 @@ impl App {
         } else {
             Backdrop::Color(self.theme.backdrop)
         };
-        canvas.frame(backdrop, |canvas| self.draw_content(canvas))?;
-        if let Some(watch) = self.watch.as_ref().filter(|_| canvas.is_unread()) {
-            watch.forget_page();
-        }
+        let watch = self.watch.take();
+        let forget = || watch.iter().for_each(Watch::forget_page);
+        let result = canvas.frame_after(backdrop, |canvas| self.draw_content(canvas), forget);
+        self.watch = watch;
+        result?;
         self.set_stance(canvas)?;
         self.retain_touches();
         self.schedule_tip(tip);
@@ -949,6 +950,13 @@ impl App {
             && let Some(watch) = &self.watch
         {
             watch.stop();
+        }
+    }
+
+    /// Has to be called before the panel is moved.
+    pub fn forget_page(&self) {
+        if let Some(watch) = &self.watch {
+            watch.forget_page();
         }
     }
 
@@ -2282,7 +2290,7 @@ impl App {
                 self.report(result);
             }
             Loaded::View(ticket, view) => {
-                if let (Some(preview), Some(view)) = (&mut self.preview, view) {
+                if let Some(preview) = &mut self.preview {
                     preview.picture_loaded(ticket, view);
                 }
             }
@@ -2521,8 +2529,8 @@ pub mod tests {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GWLP_WNDPROC, GetWindowLongW,
-        RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SHOWWINDOW, WNDCLASSW,
-        WS_VISIBLE,
+        RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SHOWWINDOW,
+        WM_WINDOWPOSCHANGING, WNDCLASSW, WS_VISIBLE,
     };
 
     /// A panel that shows a history with one picture. Its window never has the focus.
@@ -2905,22 +2913,25 @@ pub mod tests {
         });
     }
 
+    type Question = Box<dyn FnOnce() -> bool>;
+
     thread_local! {
-        /// Asked when a window is about to be hidden, and what it said.
-        static HIDES: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> = const {
+        /// Asked when a window gets this message, and what it said.
+        static ASKED: std::cell::RefCell<Option<(u32, Question)>> = const {
             std::cell::RefCell::new(None)
         };
-        static HIDDEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        static SAID: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
-    extern "system" fn hiding_proc(
+    extern "system" fn asking_proc(
         window: HWND,
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if message == WM_SHOWWINDOW && wparam.0 == 0 {
-            HIDDEN.set(HIDES.take().map(|is_ready| is_ready()));
+        let asked = ASKED.with_borrow_mut(|asked| asked.take_if(|(at, _)| *at == message));
+        if let Some((_, is_ready)) = asked {
+            SAID.set(Some(is_ready()));
         }
         unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
@@ -2938,7 +2949,7 @@ pub mod tests {
             let mut app = glass_app("app-hide-glass", window);
             unsafe {
                 let _ = ShowWindow(window, SW_SHOW);
-                SetWindowLongPtrW(window, GWLP_WNDPROC, hiding_proc as *const () as isize);
+                SetWindowLongPtrW(window, GWLP_WNDPROC, asking_proc as *const () as isize);
             }
             let watch = Watch::start(None);
             watch.show_page(|_| Ok(()));
@@ -2946,10 +2957,52 @@ pub mod tests {
             app.watch = Some(watch);
             app.watched = Some((area, 1.0, app.theme, 0.6, None));
             assert!(!is_stopped());
-            HIDES.set(Some(Box::new(is_stopped)));
+            ASKED.set(Some((WM_SHOWWINDOW, Box::new(is_stopped))));
             app.hide();
-            assert_eq!(HIDDEN.get(), Some(true));
+            assert_eq!(SAID.get(), Some(true));
             assert!(app.watched.is_none());
+        });
+    }
+
+    /// What was drawn on it would be compared with a picture that shows something else.
+    #[test]
+    fn a_page_is_forgotten_before_the_screen_shows_another_one() {
+        with_private_clipboard(|_| {
+            let area = RECT {
+                right: 380,
+                bottom: 560,
+                ..Default::default()
+            };
+            let window = create_window(area).unwrap();
+            let mut app = glass_app("app-forget-page", window);
+            unsafe {
+                SetWindowLongPtrW(window, GWLP_WNDPROC, asking_proc as *const () as isize);
+            }
+            let watch = Watch::start(None);
+            watch.show_page(|_| Ok(()));
+            // It has nothing to follow, so it is stopped once its page is forgotten.
+            let is_forgotten = watch.stopped();
+            app.watch = Some(watch);
+            ASKED.set(Some((WM_WINDOWPOSCHANGING, Box::new(is_forgotten))));
+            app.rescale(1.0, RECT { left: 9, ..area });
+            assert_eq!(SAID.get(), Some(true));
+
+            let mut canvas = hidden_canvas();
+            let mut draw = |app: &mut App| {
+                app.watch.as_ref().unwrap().show_page(|_| Ok(()));
+                app.draw(&mut canvas).unwrap();
+                !app.watch.as_ref().unwrap().has_page()
+            };
+            assert!(draw(&mut app));
+            let start = Instant::now();
+            while draw(&mut app) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "nothing changes any more"
+                );
+            }
+            add_text(&mut app, "another", 9);
+            assert!(draw(&mut app));
         });
     }
 
@@ -3540,6 +3593,45 @@ pub mod tests {
                 std::thread::sleep(Duration::from_millis(5));
                 app.handle(Event::Loaded);
             }
+        });
+    }
+
+    /// It is drawn as well as possible once nothing better will come.
+    #[test]
+    fn nobody_waits_for_a_picture_that_cannot_be_read() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-lost-picture", window, None);
+            let mut canvas = hidden_canvas();
+            let pixels = |width, height| Pixels {
+                width,
+                height,
+                data: vec![255; (width * height * 4) as usize],
+            };
+            let small = image::encode_png(&pixels(60, 40)).unwrap();
+            let file = test_dir("app-lost-picture-file").join("large.png");
+            std::fs::write(&file, image::encode_png(&pixels(900, 600)).unwrap()).unwrap();
+            let content = Content {
+                files: vec![file.clone()],
+                ..Default::default()
+            };
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            app.examine(&app.entry(id).unwrap().clone());
+            let read = PictureFile::Thumbnail((900, 600), small);
+            app.take(Loaded::PictureFile(app.examined[&id], id, read));
+            app.take_pictures();
+            // Only the small version is left.
+            std::fs::remove_file(&file).unwrap();
+            app.perform(Action::OpenPreview(id));
+            let waits = |app: &App| app.preview.as_ref().unwrap().awaits_picture();
+            app.draw(&mut canvas).unwrap();
+            assert!(app.preview.as_ref().unwrap().shows_picture() && waits(&app));
+            wait_until(&mut app, |app| !waits(app));
+            // It is not asked for again with every frame.
+            app.draw(&mut canvas).unwrap();
+            assert!(app.preview.as_ref().unwrap().shows_picture() && !waits(&app));
         });
     }
 

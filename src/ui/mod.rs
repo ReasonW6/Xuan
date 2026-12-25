@@ -254,6 +254,10 @@ fn show_panel(arguments: Arguments) -> Result<()> {
             }
             if app.needs_frame() {
                 app.draw(&mut canvas)?;
+                // As with the first one, what is behind glass would be a frame late otherwise.
+                if canvas.is_see_through() && !process_messages() {
+                    return Ok(());
+                }
                 place_input_method(window, app.caret_area(), app.scale);
                 let _ = DwmFlush();
             } else {

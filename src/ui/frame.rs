@@ -425,6 +425,8 @@ impl App {
 
     fn place_window(&mut self, area: RECT) {
         let (width, height) = (area.right - area.left, area.bottom - area.top);
+        // What the screen shows in the old place is not the panel any more.
+        self.forget_page();
         move_panel(self.window, area, self.shadow.as_mut());
         self.size = (width as u32, height as u32);
         let frame = Frame::new(self.size, self.scale);

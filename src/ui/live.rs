@@ -746,7 +746,8 @@ impl Constants {
         }
     }
 
-    /// The lines around the glass at a pixel, above as much of its color as `opacity` says.
+    /// The lines around the glass at a pixel, above as much of its color as `opacity` says. Outside of it
+    /// is nothing but its color, and corners are cut out later.
     fn veil(&self, pixel: [f32; 2], opacity: f32) -> [u8; 4] {
         let (_, distance) = self.inside(pixel);
         let soft = (self.device_pixel * 0.75).max(1e-4);
@@ -762,7 +763,9 @@ impl Constants {
                 color = [0, 1, 2].map(|at| color[at] * (1.0 - much) + line[at] * much);
             }
         }
-        let [r, g, b] = color;
+        let mask = 1.0 - smooth(-soft, soft, distance);
+        share *= mask;
+        let [r, g, b] = [0, 1, 2].map(|at| color[at] * mask + self.color[at] * (1.0 - mask));
         [b, g, r, 1.0 - share].map(|value| (value * 255.0).round() as u8)
     }
 }

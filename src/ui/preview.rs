@@ -218,6 +218,8 @@ struct Picture {
     loaded: Option<Pixels>,
     /// The size that the loader was asked for, and the ticket of that request.
     asked: Option<([u32; 2], u64)>,
+    /// It has not answered yet.
+    is_awaited: bool,
 }
 
 impl Picture {
@@ -230,6 +232,7 @@ impl Picture {
             small: None,
             loaded,
             asked: None,
+            is_awaited: false,
         }
     }
 }
@@ -331,14 +334,16 @@ impl Preview {
         Ok(Self::new(entry.id, body, details))
     }
 
-    /// The loader has read the picture file.
-    pub fn picture_loaded(&mut self, ticket: u64, view: View) {
+    /// The loader has read the picture file, or could not. The small version stays then.
+    pub fn picture_loaded(&mut self, ticket: u64, view: Option<View>) {
         let Body::Image(picture) = &mut self.body else {
             return;
         };
         if picture.asked.is_none_or(|(_, asked)| asked != ticket) {
             return;
         }
+        picture.is_awaited = false;
+        let Some(view) = view else { return };
         let (width, height) = view.size;
         self.details = format!("{width}×{height} · {}", format_size(view.length as i64));
         if view.pixels.is_none() {
@@ -399,6 +404,11 @@ impl Preview {
         };
         let bitmap = picture.bitmap.as_ref()?;
         Some((unsafe { bitmap.GetPixelSize() }.width, picture.is_old))
+    }
+
+    #[cfg(test)]
+    pub fn awaits_picture(&self) -> bool {
+        matches!(&self.body, Body::Image(picture) if picture.is_awaited)
     }
 
     #[cfg(test)]
@@ -658,7 +668,7 @@ impl App {
                         if !fits && picture.asked.is_none_or(|(asked, _)| asked != pixels) =>
                     {
                         let ticket = self.ticket();
-                        picture.asked = Some((pixels, ticket));
+                        (picture.asked, picture.is_awaited) = (Some((pixels, ticket)), true);
                         self.loader.request(Request::View {
                             ticket,
                             original: original.clone(),
@@ -684,7 +694,7 @@ impl App {
                 let radius = picture_radius(size, theme.inner);
                 // Long ones move behind a frame.
                 let visible = area.intersect(&stage);
-                let stands_in = self.drag.is_some() || picture.asked.is_some();
+                let stands_in = self.drag.is_some() || picture.is_awaited;
                 canvas.part(bitmap, [area, visible], radius, stands_in);
                 canvas.stroke(visible, radius, theme.outline, 1.0);
             }

@@ -1027,21 +1027,40 @@ pub mod tests {
             let corner = (lens.radius * scale).ceil() as u32;
             let is_corner =
                 |x: u32, y: u32| x.min(size.0 - 1 - x) < corner && y.min(size.1 - 1 - y) < corner;
+            // Its edge is soft, and beyond it is the color of the panel. The shader is told of the
+            // desktop there, which makes up this part of the outermost pixels.
+            const BEYOND: f32 = 2.0 / 27.0;
+            let [red, green, blue] = [lens.color.r, lens.color.g, lens.color.b];
+            let color = [blue, green, red].map(|value| value * 255.0);
+            let is_outermost =
+                |x: u32, y: u32| x.min(size.0 - 1 - x).min(y).min(size.1 - 1 - y) == 0;
+            let expected_at = |x: u32, y: u32, channel: usize| {
+                let share = if is_outermost(x, y) { BEYOND } else { 0.0 };
+                let desktop = f32::from(pixel(&desktop, x, y)[channel]);
+                let shaded = f32::from(pixel(&expected, x, y)[channel]);
+                (shaded + (color[channel] - desktop) * share).round() as u8
+            };
             let (mut sum, mut most, mut at) = (0u64, 0, (0, 0));
+            let mut lighter = Vec::new();
             let places = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
             for (x, y) in places.filter(|(x, y)| !is_corner(*x, *y)) {
-                let (one, other) = (pixel(&expected, x, y), pixel(&painted, x, y));
                 for channel in 0..3 {
-                    let differs = one[channel].abs_diff(other[channel]);
+                    let (one, other) = (expected_at(x, y, channel), pixel(&painted, x, y)[channel]);
+                    let differs = one.abs_diff(other);
                     sum += u64::from(differs);
                     if differs > most {
                         (most, at) = (differs, (x, y));
                     }
+                    if is_outermost(x, y) {
+                        lighter.push(f32::from(other) - f32::from(one));
+                    }
                 }
             }
             let average = sum as f32 / (size.0 * size.1 * 3) as f32;
-            println!("{scale} {tint}: {average} on average, {most} at {at:?}");
+            let lighter = lighter.iter().sum::<f32>() / lighter.len() as f32;
+            println!("{scale} {tint}: {average} on average, {most} at {at:?}, edge {lighter}");
             assert!(average < 1.6 && most < 24, "{average} {most} at {at:?}");
+            assert!(lighter.abs() < 1.0, "{lighter} at the edge");
         }
     }
 
