@@ -24,7 +24,7 @@ use super::glass::{
 use super::html::Emphasis;
 use super::icons::{self, Icon};
 use super::live::{Rim, paint_veil};
-use super::optics::{THREADS, Upright};
+use super::optics::Upright;
 use super::recent::Recent;
 use super::record::{self, EVERYWHERE, Shape, Step};
 use super::theme::Theme;
@@ -389,8 +389,67 @@ pub struct Canvas {
     stance: (f32, f32),
 }
 
+/// What a canvas draws with that has nothing to do with its window. It takes most of the time to make.
+pub struct Tools {
+    device: IDXGIDevice,
+    factory: IDXGIFactory2,
+    context: ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    inks: Vec<ID2D1SolidColorBrush>,
+    pen: ID2D1StrokeStyle,
+    composition: IDCompositionDevice,
+    swap_chain: IDXGISwapChain1,
+    size: (u32, u32),
+}
+
+// They belong to no thread, but only one may use them at a time. All of them are handed over at once.
+unsafe impl Send for Tools {}
+
+impl Tools {
+    /// `size` is asked for the size of the window in device pixels when nothing else is left to do. It
+    /// may not be known before.
+    pub fn new(size: impl FnOnce() -> Option<(u32, u32)>) -> Result<Self> {
+        unsafe {
+            let device = Canvas::create_device()?;
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let context = d2d
+                .CreateDevice(&device)?
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            // Colored edges would show on a translucent background.
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = context.CreateSolidColorBrush(&Color::hex(0).d2d(1.0), None)?;
+            let inks = (0..INKS)
+                .map(|_| context.CreateSolidColorBrush(&Color::hex(0).d2d(1.0), None))
+                .collect::<windows::core::Result<_>>()?;
+            let stroke = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let pen = d2d
+                .cast::<ID2D1Factory>()?
+                .CreateStrokeStyle(&stroke, None)?;
+            let composition = DCompositionCreateDevice(&device)?;
+            let size = size().ok_or("没有窗口")?;
+            let swap_chain = create_swap_chain(&factory, &device, size)?;
+            Ok(Self {
+                device,
+                factory,
+                context,
+                brush,
+                inks,
+                pen,
+                composition,
+                swap_chain,
+                size,
+            })
+        }
+    }
+}
+
 impl Canvas {
-    /// The first step, which needs no window yet.
     pub fn create_device() -> Result<IDXGIDevice> {
         unsafe {
             // Software rendering, see docs/adr/0002.
@@ -432,32 +491,20 @@ impl Canvas {
     }
 
     /// Creates a surface that covers `window`; where nothing is drawn its backdrop shows.
-    pub fn new(device: IDXGIDevice, window: HWND, size: (u32, u32), scale: f32) -> Result<Self> {
+    pub fn new(tools: Tools, window: HWND, scale: f32) -> Result<Self> {
+        let Tools {
+            device,
+            factory,
+            context,
+            brush,
+            inks,
+            pen,
+            composition,
+            swap_chain,
+            size,
+        } = tools;
         unsafe {
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let swap_chain = create_swap_chain(&factory, &device, size)?;
-            let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let context = d2d
-                .CreateDevice(&device)?
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             context.SetDpi(96.0 * scale, 96.0 * scale);
-            // Colored edges would show on a translucent background.
-            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let brush = context.CreateSolidColorBrush(&Color::hex(0).d2d(1.0), None)?;
-            let inks = (0..INKS)
-                .map(|_| context.CreateSolidColorBrush(&Color::hex(0).d2d(1.0), None))
-                .collect::<windows::core::Result<_>>()?;
-            let stroke = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
-            };
-            let pen = d2d
-                .cast::<ID2D1Factory>()?
-                .CreateStrokeStyle(&stroke, None)?;
-
-            let composition: IDCompositionDevice = DCompositionCreateDevice(&device)?;
             let target = composition.CreateTargetForHwnd(window, true)?;
             let root = composition.CreateVisual()?;
             let visual = composition.CreateVisual()?;
@@ -614,6 +661,7 @@ impl Canvas {
         let names: HashSet<u64> = names.collect();
         if let Some(pipeline) = &mut self.glass {
             pipeline.retain_stills(&names);
+            pipeline.end_frame();
         }
         self.stills.retain(|name, _| names.contains(name));
         self.before = steps;
@@ -670,18 +718,13 @@ impl Canvas {
     unsafe fn draw_leaning(&mut self, steps: &[Step], index: usize) -> Result<()> {
         let all = whole(self.size);
         let (below, above) = (&steps[..index], &steps[index + 1..]);
-        let upright = self.upright.take().filter(|_| {
-            let before = self.before.get(..=index);
-            before.is_some_and(|before| {
-                before[..index] == *below && matches!(before[index].shape, Shape::Lean(..))
-            })
+        let mut upright = self.upright.take();
+        let before = self.before.get(..=index).filter(|_| upright.is_some());
+        let is_same = before.is_some_and(|before| {
+            before[..index] == *below && matches!(before[index].shape, Shape::Lean(..))
         });
-        // There is more to do than usual, for a moment.
-        if let Some(pipeline) = &mut self.glass {
-            pipeline.threads = THREADS;
-        }
         unsafe {
-            if upright.is_none() {
+            if !is_same {
                 self.context.Clear(None);
                 self.draw_all(below, all);
             }
@@ -689,22 +732,17 @@ impl Canvas {
             if let (Some(pipeline), Some(page), Shape::Lean(lean)) =
                 (&mut self.glass, &self.page, &steps[index].shape)
             {
-                let upright = match upright {
-                    Some(upright) => upright,
-                    None => {
-                        let pixels = pipeline.read(&page.texture, self.size, all)?;
-                        Upright::new(pixels, lean.surface)
-                    }
-                };
+                let upright = upright.get_or_insert_default();
+                if !is_same {
+                    pipeline.read(&page.texture, self.size, all, &mut upright.pixels)?;
+                    upright.set(lean.surface);
+                }
                 let pixels = upright.lean(lean, self.scale);
-                pipeline.write(&page.texture, &pixels, (0, 0), all);
-                self.upright = Some(upright);
+                pipeline.write(&page.texture, pixels, (0, 0), all);
             }
             self.draw_all(above, all);
         }
-        if let Some(pipeline) = &mut self.glass {
-            pipeline.threads = 1;
-        }
+        self.upright = upright;
         Ok(())
     }
 
@@ -1270,9 +1308,11 @@ impl Canvas {
                     if let (Some(pipeline), Some(page)) = (&mut self.glass, &self.page) {
                         self.context.Flush(None, None)?;
                         let all = whole(self.size);
-                        let pixels = pipeline.read(&page.texture, self.size, all)?;
-                        let pixels = Upright::new(pixels, lean.surface).lean(lean, self.scale);
-                        pipeline.write(&page.texture, &pixels, (0, 0), all);
+                        let mut upright = Upright::default();
+                        pipeline.read(&page.texture, self.size, all, &mut upright.pixels)?;
+                        upright.set(lean.surface);
+                        let pixels = upright.lean(lean, self.scale);
+                        pipeline.write(&page.texture, pixels, (0, 0), all);
                     }
                 }
             }
@@ -2616,8 +2656,8 @@ mod tests {
 
     fn canvas(scale: f32) -> Canvas {
         let area = whole(SIZE);
-        let device = Canvas::create_device().unwrap();
-        Canvas::new(device, create_window(area).unwrap(), SIZE, scale).unwrap()
+        let tools = Tools::new(|| Some(SIZE)).unwrap();
+        Canvas::new(tools, create_window(area).unwrap(), scale).unwrap()
     }
 
     /// A panel with a button of glass on it, as it is shown, without what is behind it.

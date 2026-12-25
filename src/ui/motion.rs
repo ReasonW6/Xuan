@@ -14,6 +14,11 @@ pub const FAST: f32 = 26.0;
 pub const SMOOTH: f32 = 17.0;
 pub const GENTLE: f32 = 12.0;
 
+/// Opacities change in steps that make half a shade of difference at most. The end of an animation takes
+/// long and changes little, so that several frames in a row are the same and nothing is drawn. What moves
+/// far is given in pixels.
+const STEPS: f32 = 256.0;
+
 /// A value on a damped spring: it starts and stops softly, and can swing past its target.
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
@@ -156,8 +161,15 @@ impl Motion {
             speed: 0.0,
             frame: 0,
         });
+        let shown = |current: f32| {
+            if current.abs() > 2.0 {
+                current
+            } else {
+                (current * STEPS).round() / STEPS
+            }
+        };
         if value.frame == self.frame {
-            return value.current;
+            return shown(value.current);
         }
         value.frame = self.frame;
         let remaining = target - value.current;
@@ -172,6 +184,7 @@ impl Motion {
         } else {
             value.current += remaining * (1.0 - (-speed * self.step).exp());
             self.moving = true;
+            return shown(value.current);
         }
         value.current
     }
@@ -259,6 +272,26 @@ mod tests {
         }
         assert_eq!(previous, 1.0);
         assert!(!motion.is_moving());
+    }
+
+    #[test]
+    fn only_opacities_change_in_steps() {
+        let mut motion = Motion::new();
+        motion.enabled = true;
+        for _ in 0..20 {
+            motion.begin();
+            let opacity = motion.approach("opacity", 0.0, 1.0, SMOOTH);
+            assert_eq!((opacity * STEPS).fract(), 0.0);
+            // Both times that it is asked for in a frame.
+            assert_eq!(motion.approach("opacity", 0.0, 1.0, SMOOTH), opacity);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Places are as exact as ever.
+        let mut motion = Motion::new();
+        motion.enabled = true;
+        motion.begin();
+        let place = motion.approach("place", 100.0, 101.0, SMOOTH);
+        assert_ne!((place * STEPS).fract(), 0.0);
     }
 
     #[test]

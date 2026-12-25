@@ -120,6 +120,9 @@ fn tidy(text: &str, count: usize) -> String {
 
 /// Where `terms`, given in lower case, are in `text`: ranges of UTF-16 units that do not touch.
 pub fn find_terms(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
     // Lower case can have more characters, so each one remembers where it comes from.
     let mut characters = Vec::new();
     let mut unit = 0;

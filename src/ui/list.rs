@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 
-use super::app::{Action, App, Filter, Focus, is_down};
+use super::app::{Action, App, Filter, Focus, View, is_down};
 use super::canvas::{Align, Bitmap, Canvas, Color, Edge, Rect, Style, rect};
 use super::canvas::{BOTTOM_FADE, MESSAGE_FADE, TOP_FADE};
 use super::edit::can_change;
@@ -176,6 +176,14 @@ pub struct ListPicture {
     bitmap: Option<Bitmap>,
     /// The ticket under which the loader makes a better one.
     awaits: Option<u64>,
+}
+
+/// A picture of the list in the size in which it is shown, before there is a bitmap of it.
+pub struct Scaled {
+    framing: Framing,
+    pixels: Pixels,
+    /// The thumbnail was too small for this size.
+    is_coarse: bool,
 }
 
 /// Where an entry is in the list.
@@ -570,6 +578,7 @@ impl App {
         }
         self.draw_scrollbar(canvas, area, scroll, height);
         self.pictures.end_frame();
+        self.prepared.clear();
         self.clip = clip;
     }
 
@@ -1072,24 +1081,64 @@ impl App {
         bitmap
     }
 
+    /// Scales the pictures that the first frame is going to show, while there is nothing to draw with.
+    pub fn prepare_pictures(&mut self) {
+        if self.view != View::List {
+            return;
+        }
+        let end = self.frame.list().height;
+        let mut top = 0.0;
+        for index in &self.shown {
+            if top >= end {
+                break;
+            }
+            let entry = &self.entries[*index];
+            // Every entry takes at least this much.
+            top += TILE + 7.0 + 2.0 * PADDING + GAP;
+            if entry.width == 0 || Look::of(entry) != Look::Image {
+                continue;
+            }
+            let framing = Framing::new(entry, self.picture_width(), self.scale);
+            if !framing.is_tile {
+                top += framing.height - TILE + INSET - PADDING + DETAILS;
+            }
+            if let Some(scaled) = self.scale_picture(entry, &framing) {
+                self.prepared.insert(entry.id, scaled);
+            }
+        }
+    }
+
+    fn scale_picture(&self, entry: &Entry, framing: &Framing) -> Option<Scaled> {
+        use crate::image::{resize, size_of};
+        use crate::store::Format;
+        let thumbnail = self.store.payload(entry.id, Format::Thumbnail).ok()??;
+        let mut pixels = resize(&thumbnail, framing.size, framing.area).ok()?;
+        if framing.ends_early(entry) {
+            fade_out(&mut pixels, PAGE_END * self.scale);
+        }
+        let width = size_of(&thumbnail).map_or(0, |(width, _)| width);
+        Some(Scaled {
+            framing: *framing,
+            pixels,
+            is_coarse: width < framing.size.0.min(entry.width) * 9 / 10,
+        })
+    }
+
     fn make_picture(
         &mut self,
         canvas: &Canvas,
         entry: &Entry,
         framing: &Framing,
     ) -> Option<ListPicture> {
-        use crate::image::{resize, size_of};
-        use crate::store::Format;
-        let thumbnail = self.store.payload(entry.id, Format::Thumbnail).ok()??;
-        let mut bitmap = resize(&thumbnail, framing.size, framing.area).ok()?;
-        if framing.ends_early(entry) {
-            fade_out(&mut bitmap, PAGE_END * self.scale);
-        }
-        let bitmap = canvas.create_bitmap(&bitmap).ok()?;
+        let prepared = self.prepared.remove(&entry.id);
+        let scaled = match prepared.filter(|scaled| scaled.framing == *framing) {
+            Some(scaled) => scaled,
+            None => self.scale_picture(entry, framing)?,
+        };
+        let bitmap = canvas.create_bitmap(&scaled.pixels).ok()?;
         let mut awaits = None;
         // Thumbnails of long pictures are too narrow, so the original replaces them soon.
-        let width = size_of(&thumbnail).map_or(0, |(width, _)| width);
-        if width < framing.size.0.min(entry.width) * 9 / 10 {
+        if scaled.is_coarse {
             let original = match entry.kind {
                 Kind::Files => Original::File(PathBuf::from(&entry.preview)),
                 _ => Original::Stored(entry.id),
@@ -1539,6 +1588,7 @@ pub fn describe_day(time: SYSTEMTIME, now: SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::picture_from_pixels;
     use crate::store::Kind;
     use crate::ui::app::tests::{add_text, hidden_canvas, plain_app};
     use crate::win::with_private_clipboard;
@@ -1666,6 +1716,36 @@ mod tests {
         };
         assert_eq!(day(&at(1, 1, 0)) - day(&last), 1);
         assert_eq!(day(&at(12, 31, 0)) - day(&last), 365);
+    }
+
+    #[test]
+    fn the_pictures_of_the_first_frame_are_made_before_it() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-prepared", window);
+            // The last ones come first: they lie below what is visible.
+            let sizes = [(700, 400), (640, 360), (500, 2000), (24, 24), (900, 300)];
+            for (time, (width, height)) in (2..).zip(sizes) {
+                let pixels = Pixels {
+                    width,
+                    height,
+                    data: vec![200; (width * height * 4) as usize],
+                };
+                let entry = picture_from_pixels(pixels, app.store.key()).unwrap();
+                let limit = app.settings.limit();
+                app.store.add(&entry, None, time, limit).unwrap().unwrap();
+                add_text(&mut app, &format!("text {time}"), time);
+            }
+            app.load().unwrap();
+            app.prepare_pictures();
+            let prepared: Vec<i64> = app.prepared.keys().copied().collect();
+            assert!((2..sizes.len()).contains(&prepared.len()), "{prepared:?}");
+            app.draw(&mut hidden_canvas()).unwrap();
+            assert!(app.prepared.is_empty());
+            for entry in &app.entries {
+                let is_shown = app.pictures.get(&entry.id).is_some();
+                assert_eq!(is_shown, prepared.contains(&entry.id), "{}", entry.id);
+            }
+        });
     }
 
     #[test]

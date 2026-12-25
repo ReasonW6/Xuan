@@ -18,7 +18,7 @@ use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
 use super::icons::Icon;
 use super::liquid::{TabRow, Touch};
-use super::list::{ListPicture, Row};
+use super::list::{ListPicture, Row, Scaled};
 use super::live::{Painter, Watch, Wish};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
 use super::look::{Look, has_files, is_picture};
@@ -250,6 +250,8 @@ pub struct App {
     /// With the ticket of the request for each.
     file_icons: HashMap<PathBuf, (u64, Option<Bitmap>)>,
     pub pictures: Recent<i64, ListPicture>,
+    /// Those that were made before the first frame, until that is drawn.
+    pub prepared: HashMap<i64, Scaled>,
     pub missing: HashMap<i64, bool>,
     /// Entries whose files are looked for or were, and the ticket of that request.
     requested: HashMap<i64, u64>,
@@ -379,6 +381,7 @@ impl App {
             site_interest: Interest::default(),
             file_icons: HashMap::new(),
             pictures: Recent::new(MOST_PICTURES),
+            prepared: HashMap::new(),
             missing: HashMap::new(),
             requested: HashMap::new(),
             examined: HashMap::new(),
@@ -2511,6 +2514,7 @@ pub mod tests {
     use super::*;
     use crate::clipboard::picture_from_pixels;
     use crate::settings::Material;
+    use crate::ui::canvas::Tools;
     use crate::ui::options::Page;
     use crate::ui::{create_window, html};
     use crate::win::{test_dir, with_private_clipboard};
@@ -2562,8 +2566,8 @@ pub mod tests {
             ..Default::default()
         };
         let window = create_window(area).unwrap();
-        let device = Canvas::create_device().unwrap();
-        Canvas::new(device, window, (380, 560), 1.0).unwrap()
+        let tools = Tools::new(|| Some((380, 560))).unwrap();
+        Canvas::new(tools, window, 1.0).unwrap()
     }
 
     pub fn add_text(app: &mut App, text: &str, time: i64) -> i64 {

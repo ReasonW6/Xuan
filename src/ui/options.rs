@@ -513,12 +513,13 @@ impl App {
         canvas.text(text, Style::Label, line, Align::Start, theme.secondary);
         self.draw_button(canvas, button, label, Button::Plain, action);
 
-        let used = used.clamp(0.0, 1.0);
-        let used = self.motion.approach(name, 0.0, used, SMOOTH);
         let bar = rect(area.x, area.y + 57.0, area.width, 4.0);
+        // In pixels, as a share of so many would change in steps that can be seen.
+        let used = bar.width * used.clamp(0.0, 1.0);
+        let used = self.motion.approach(name, 0.0, used, SMOOTH);
         canvas.fill(bar, 2.0, theme.text.alpha(0.1));
         if count > 0 {
-            let filled = rect(bar.x, bar.y, (bar.width * used).max(10.0), bar.height);
+            let filled = rect(bar.x, bar.y, used.max(10.0), bar.height);
             canvas.fill(filled, 2.0, theme.primary);
         }
     }

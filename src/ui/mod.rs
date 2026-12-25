@@ -38,6 +38,7 @@ mod widgets;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::mpsc;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -63,7 +64,7 @@ use crate::system::{OPEN_SETTINGS, PANEL_CLASS, READ_FORMATS, REFRESH, tell_daem
 use crate::win::{Lock, Result, initialize_com};
 use crate::{paste, recorder};
 use app::App;
-use canvas::{Canvas, rect};
+use canvas::{Canvas, Tools, rect};
 use desktop::Screen;
 use frame::MINIMUM;
 use live::Painter;
@@ -133,6 +134,8 @@ thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static CURSOR: Cell<PCWSTR> = const { Cell::new(IDC_ARROW) };
+    /// Where the input method was told that the caret is, in pixels. Telling it takes a while.
+    static CARET: Cell<Option<RECT>> = const { Cell::new(None) };
 }
 
 pub fn run(arguments: Arguments) -> Result<()> {
@@ -147,11 +150,9 @@ fn show_panel(arguments: Arguments) -> Result<()> {
     // The slow parts of the start do not depend on each other.
     std::thread::spawn(Canvas::load_fonts);
     std::thread::spawn(load_input_method);
-    let data = arguments.home().data();
-    let store = std::thread::spawn(move || open_store(&data));
-    let device = Canvas::create_device()?;
-    arguments.trace("device ready");
-    let store = store.join().map_err(|_| "无法打开历史")??;
+    let (tell_size, wanted_size) = mpsc::channel();
+    let tools = std::thread::spawn(|| Tools::new(move || wanted_size.recv().ok()));
+    let store = open_store(&arguments.home().data())?;
     let settings = Settings::load(&store)?;
     arguments.trace("history open");
 
@@ -173,6 +174,7 @@ fn show_panel(arguments: Arguments) -> Result<()> {
         (area.right - area.left) as u32,
         (area.bottom - area.top) as u32,
     );
+    let _ = tell_size.send(size);
     let look = theme::Theme::new(&settings);
     let rim = look.glass.then(|| {
         let lens = look.panel(whole, settings.glass_tint);
@@ -187,9 +189,13 @@ fn show_panel(arguments: Arguments) -> Result<()> {
     });
     let window = create_window(area)?;
     apply_material(window, &settings, look.dark);
-    let mut canvas = Canvas::new(device, window, size, scale)?;
-    arguments.trace("canvas ready");
+    arguments.trace("window ready");
     let mut app = App::new(arguments, window, size, scale, store, settings)?;
+    app.prepare_pictures();
+    app.arguments.trace("pictures ready");
+    let tools = tools.join().map_err(|_| "无法创建绘图设备")??;
+    let mut canvas = Canvas::new(tools, window, scale)?;
+    app.arguments.trace("canvas ready");
     // Without it, there is one soon after the panel has opened.
     let rim = rim.and_then(|rim| rim.join().ok()?);
     let rim = rim.map(|(painter, rim)| {
@@ -501,19 +507,23 @@ fn place_input_method(window: HWND, caret: Option<canvas::Rect>, scale: f32) {
         x: (x * scale) as i32,
         y: (y * scale) as i32,
     };
+    let top = point(caret.x, caret.y);
+    let bottom = point(caret.right(), caret.bottom());
+    let area = RECT {
+        left: top.x,
+        top: top.y,
+        right: bottom.x + 1,
+        bottom: bottom.y,
+    };
+    if CARET.get() == Some(area) {
+        return;
+    }
     unsafe {
         let context = ImmGetContext(window);
         if context.is_invalid() {
             return;
         }
-        let top = point(caret.x, caret.y);
-        let bottom = point(caret.right(), caret.bottom());
-        let area = RECT {
-            left: top.x,
-            top: top.y,
-            right: bottom.x + 1,
-            bottom: bottom.y,
-        };
+        CARET.set(Some(area));
         let candidates = CANDIDATEFORM {
             dwIndex: 0,
             dwStyle: CFS_EXCLUDE,
@@ -593,6 +603,15 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     let x = (lparam.0 & 0xffff) as i16 as f32 / SCALE.get();
     let y = (lparam.0 >> 16 & 0xffff) as i16 as f32 / SCALE.get();
+    // The input method is told again with the next frame, as it may have to look for the caret anew.
+    if let WM_MOVE
+    | WM_ACTIVATE
+    | WM_INPUTLANGCHANGE
+    | WM_IME_SETCONTEXT
+    | WM_IME_STARTCOMPOSITION = message
+    {
+        CARET.set(None);
+    }
     unsafe {
         match message {
             // Keep the native frame for shadow and corners, but let the content cover it.

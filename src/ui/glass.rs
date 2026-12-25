@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::core::Interface;
 
 use super::canvas::{Color, Rect, rect};
-use super::optics::{Below, Glass};
+use super::optics::{Below, Glass, Shape};
 use crate::image::Pixels;
 use crate::win::Result;
 
@@ -472,8 +472,11 @@ pub struct Pipeline {
     /// From which the processor can read what was drawn.
     copy: Option<(ID3D11Texture2D, (u32, u32))>,
     stills: HashMap<u64, Still>,
-    /// How many paint a piece of glass.
-    pub threads: usize,
+    /// Of the pieces of glass in the last frame, and whether each one is still used.
+    shapes: Vec<(Shape, bool)>,
+    /// Memory for what lies below the next one.
+    pixels: Pixels,
+    below: Below,
 }
 
 /// Glass that lies on nothing but the panel. It is kept as long as it looks the same, because most
@@ -491,7 +494,9 @@ impl Pipeline {
             device,
             copy: None,
             stills: HashMap::new(),
-            threads: 1,
+            shapes: Vec::new(),
+            pixels: Pixels::default(),
+            below: Below::default(),
         })
     }
 
@@ -546,7 +551,8 @@ impl Pipeline {
             height: needed.1,
             data: vec![0; needed.0 as usize * needed.1 as usize * 4],
         };
-        Glass::new(state, None).paint(&mut pixels, (0, 0), place.clip, self.threads);
+        let shape = Shape::new(state, false, place.clip);
+        Glass::new(state, &shape, (0, 0), None).paint(&mut pixels, (0, 0));
         self.write(&surface.texture, &pixels, (0, 0), place.clip);
         let picture = is_new.then(|| surface.texture.cast()).transpose()?;
         self.stills.insert(name, Still { surface, state });
@@ -604,21 +610,70 @@ impl Pipeline {
             top: around.top.div_euclid(COARSE) * COARSE,
             ..around
         };
-        let mut pixels = self.read(content, size, around)?;
+        // What lies below is still being drawn meanwhile.
+        self.ask(content, size, around)?;
+        let (shape, away) = self.shape(constants, seen.is_some(), area);
+        let mut pixels = std::mem::take(&mut self.pixels);
+        self.answer(around, &mut pixels)?;
         let corner = (around.left, around.top);
-        let below = seen.map(|_| Below::new(&pixels, corner, constants.surface));
-        Glass::new(constants, below.as_ref()).paint(&mut pixels, corner, area, self.threads);
+        let below = seen.is_some().then(|| {
+            self.below.set(&pixels, corner, constants.surface);
+            &self.below
+        });
+        let shape = &self.shapes[shape].0;
+        Glass::new(constants, shape, away, below).paint(&mut pixels, corner);
         self.write(content, &pixels, corner, area);
+        self.pixels = pixels;
         Ok(())
     }
 
-    /// The pixels in a part of a texture of this size.
+    /// Which of the shapes is that of this glass, and how far it is away from there.
+    fn shape(&mut self, constants: Constants, has_below: bool, area: RECT) -> (usize, (i32, i32)) {
+        for (index, (shape, is_used)) in self.shapes.iter_mut().enumerate() {
+            if let Some(away) = shape.distance(&constants, has_below, area) {
+                *is_used = true;
+                return (index, away);
+            }
+        }
+        let index = match self.shapes.iter().position(|(_, is_used)| !is_used) {
+            Some(index) => index,
+            None => {
+                self.shapes.push((Shape::default(), true));
+                self.shapes.len() - 1
+            }
+        };
+        let (shape, is_used) = &mut self.shapes[index];
+        shape.set(constants, has_below, area);
+        *is_used = true;
+        (index, (0, 0))
+    }
+
+    /// Forgets the shapes that were not needed since the last time.
+    pub fn end_frame(&mut self) {
+        self.shapes.retain(|(_, is_used)| *is_used);
+        if self.shapes.is_empty() {
+            (self.pixels, self.below) = Default::default();
+        }
+        for (_, is_used) in &mut self.shapes {
+            *is_used = false;
+        }
+    }
+
+    /// Reads the pixels in a part of a texture of this size.
     pub fn read(
         &mut self,
         texture: &ID3D11Texture2D,
         size: (u32, u32),
         area: RECT,
-    ) -> Result<Pixels> {
+        pixels: &mut Pixels,
+    ) -> Result<()> {
+        self.ask(texture, size, area)?;
+        self.answer(area, pixels)
+    }
+
+    /// Lets a part of a texture of this size be copied to where [`answer`](Self::answer) can read it.
+    /// That takes until everything on it has been drawn.
+    fn ask(&mut self, texture: &ID3D11Texture2D, size: (u32, u32), area: RECT) -> Result<()> {
         let copy = match self.copy.take().filter(|(_, length)| fits(*length, size)) {
             Some(copy) => copy,
             None => {
@@ -626,26 +681,33 @@ impl Pipeline {
                 (create_copy(&self.device, size)?, size)
             }
         };
-        let (width, height) = (area.right - area.left, area.bottom - area.top);
-        let mut data = Vec::with_capacity(width as usize * height as usize * 4);
         unsafe {
             copy_area(&self.context, &copy.0, texture, &area);
+            self.context.Flush();
+        }
+        self.copy = Some(copy);
+        Ok(())
+    }
+
+    fn answer(&self, area: RECT, pixels: &mut Pixels) -> Result<()> {
+        let (copy, _) = self.copy.as_ref().ok_or("无法读取图面")?;
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        (pixels.width, pixels.height) = (width as u32, height as u32);
+        let data = &mut pixels.data;
+        data.clear();
+        data.reserve(width as usize * height as usize * 4);
+        unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&copy.0, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                .Map(copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             for row in area.top..area.bottom {
                 let start = row as usize * mapped.RowPitch as usize + area.left as usize * 4;
                 let line = mapped.pData.cast::<u8>().add(start);
                 data.extend_from_slice(std::slice::from_raw_parts(line, width as usize * 4));
             }
-            self.context.Unmap(&copy.0, 0);
+            self.context.Unmap(copy, 0);
         }
-        self.copy = Some(copy);
-        Ok(Pixels {
-            width: width as u32,
-            height: height as u32,
-            data,
-        })
+        Ok(())
     }
 
     /// Puts `area` of `pixels`, which begin at `corner`, into a texture.
@@ -837,7 +899,11 @@ pub mod tests {
         let content = create_texture(&pipeline.device, size, 1).unwrap();
         fill(pipeline, &content, pixels);
         shades.draw(&content, size, lens, place).unwrap();
-        pipeline.read(&content, size, whole(size)).unwrap()
+        let mut pixels = Pixels::default();
+        pipeline
+            .read(&content, size, whole(size), &mut pixels)
+            .unwrap();
+        pixels
     }
 
     /// What `lens` looks like above these pixels.
@@ -1148,7 +1214,7 @@ pub mod tests {
         let mut shades = Shades::new(&device).unwrap();
         for (scale, size) in [(1.0, (380, 560)), (1.5, (570, 840))] {
             let pixels = colorful(size);
-            let upright = Upright::new(pixels.clone(), Color::hex(0x202020));
+            let mut upright = Upright::of(pixels.clone(), Color::hex(0x202020));
             for (pull, front, strength) in [(1.0, 0.0, 0.0), (0.3, 90.0, 0.9), (0.0, 170.0, 0.7)] {
                 let lean = Lean {
                     point: (190.0, 528.0),
@@ -1162,7 +1228,10 @@ pub mod tests {
                 let content = create_texture(&pipeline.device, size, 1).unwrap();
                 fill(&pipeline, &content, &pixels);
                 shades.lean(&content, size, &lean, scale).unwrap();
-                let expected = pipeline.read(&content, size, whole(size)).unwrap();
+                let mut expected = Pixels::default();
+                pipeline
+                    .read(&content, size, whole(size), &mut expected)
+                    .unwrap();
                 let painted = upright.lean(&lean, scale);
                 let bytes = expected.data.iter().zip(&painted.data).zip(&pixels.data);
                 let (mut sum, mut most, mut changed) = (0u64, 0, 0u64);
@@ -1231,7 +1300,7 @@ pub mod tests {
             height,
             data,
         };
-        let upright = Upright::new(gray, Color::hex(0x5a5a5a));
+        let mut upright = Upright::of(gray, Color::hex(0x5a5a5a));
         for (pull, front, strength) in [(1.0, 0.0, 0.0), (0.3, 90.0, 0.9), (0.0, 170.0, 0.7)] {
             let lean = Lean {
                 point: (190.0, 528.0),
@@ -1245,7 +1314,7 @@ pub mod tests {
             let shown = upright.lean(&lean, 1.0);
             for y in 40..height - 40 {
                 for x in [8, 12, 20, 30, width - 9, width - 13, width - 21, width - 31] {
-                    let [blue, ..] = pixel(&shown, x, y);
+                    let [blue, ..] = pixel(shown, x, y);
                     assert!(blue < 110, "{pull} {front} at {x} {y}: {blue}");
                 }
             }

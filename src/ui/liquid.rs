@@ -948,6 +948,7 @@ mod tests {
     use super::super::widgets::Tab;
     use super::*;
     use crate::settings::{Material, Settings, Theme as Choice};
+    use crate::ui::canvas::Tools;
     use crate::win::with_private_clipboard;
 
     #[test]
@@ -955,8 +956,8 @@ mod tests {
         with_private_clipboard(|window| {
             let mut app = glass_app("liquid-aim", window);
             let hidden = create_window(Default::default()).unwrap();
-            let device = Canvas::create_device().unwrap();
-            let canvas = Canvas::new(device, hidden, (380, 560), 1.0).unwrap();
+            let tools = Tools::new(|| Some((380, 560))).unwrap();
+            let canvas = Canvas::new(tools, hidden, 1.0).unwrap();
             // It is seen from 262 to 342.
             let place = (rect(12.0, 562.0, 356.0, 80.0), -300.0);
             for (mouse, side) in [(420.0, 1.0), (180.0, -1.0)] {
@@ -974,8 +975,8 @@ mod tests {
             let mut app = glass_app("liquid-tabs", window);
             app.motion = Motion::always();
             let hidden = create_window(Default::default()).unwrap();
-            let device = Canvas::create_device().unwrap();
-            let mut canvas = Canvas::new(device, hidden, (380, 560), 1.0).unwrap();
+            let tools = Tools::new(|| Some((380, 560))).unwrap();
+            let mut canvas = Canvas::new(tools, hidden, 1.0).unwrap();
             let tabs = || {
                 [(12.0, "外观"), (100.0, "系统")].map(|(x, label)| Tab {
                     area: rect(x, 64.0, 80.0, 28.0),
