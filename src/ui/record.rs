@@ -57,7 +57,8 @@ pub struct Step {
     pub clip: RECT,
     /// Everything that it can change.
     pub area: RECT,
-    /// What has to be right before it is drawn. Glass bends it.
+    /// What has to be right before it is drawn, because glass bends it. All of that is drawn anew
+    /// together with the step.
     pub needs: Option<RECT>,
     /// The same for the same step in another frame.
     key: u64,

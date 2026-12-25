@@ -165,6 +165,13 @@ pub struct View<'a> {
     pub page: &'a Pixels,
 }
 
+impl View<'_> {
+    fn has_size(&self, size: (u32, u32)) -> bool {
+        let fits = |pixels: &Pixels| (pixels.width, pixels.height) == size;
+        fits(self.screen) && fits(self.page) && self.before.is_none_or(fits)
+    }
+}
+
 fn constants(lens: &Lens, scale: f32, size: (u32, u32)) -> Constants {
     let mapping = Mapping {
         factor: scale,
@@ -299,6 +306,7 @@ impl Painter {
     /// or where `is_free` says that something else is above, it stays as it was if nothing has changed
     /// around that, and is guessed otherwise.
     pub fn look_through(&mut self, view: &View, is_free: impl Fn(RECT) -> bool) -> bool {
+        debug_assert!(view.has_size(self.size));
         let (columns, rows) = self.grid;
         if self.seen.len() != columns * rows || self.clearness < 0.02 {
             return false;
@@ -979,12 +987,13 @@ fn watch(shared: &Shared, begun: Option<(Painter, RECT)>) {
                 let is_known = last.as_ref().is_some_and(|(before, pixels)| {
                     *before == number && pixels.data == screen.data
                 });
-                if is_same && !is_known {
-                    let view = View {
-                        screen: &screen,
-                        before: last.as_ref().map(|(_, pixels)| pixels),
-                        page: &page.pixels,
-                    };
+                let view = View {
+                    screen: &screen,
+                    before: last.as_ref().map(|(_, pixels)| pixels),
+                    page: &page.pixels,
+                };
+                // The panel may have got another size since the wish was read. There is a new one then.
+                if is_same && !is_known && view.has_size(size) {
                     let above = Above::new(&wish);
                     is_new |= painter.look_through(&view, |area| above.lets_see(area));
                     last = Some((number, screen));
@@ -1296,6 +1305,22 @@ mod tests {
                 |_| false
             ));
         }
+    }
+
+    #[test]
+    fn a_panel_is_only_seen_through_with_a_page_of_its_size() {
+        let (screen, narrow, high) = (gray(0, SIZE), gray(0, (119, 90)), gray(0, (120, 91)));
+        let fits = |before, page| {
+            let view = View {
+                screen: &screen,
+                before,
+                page,
+            };
+            view.has_size(SIZE)
+        };
+        assert!(fits(None, &screen) && fits(Some(&screen), &screen));
+        assert!(!fits(None, &narrow) && !fits(None, &high));
+        assert!(!fits(Some(&narrow), &screen));
     }
 
     #[test]

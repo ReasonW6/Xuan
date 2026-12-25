@@ -195,6 +195,12 @@ impl Blur {
     /// Lies below everything else in `window`, which has to be transparent.
     pub fn new(window: HWND) -> Result<Self> {
         ensure_queue()?;
+        // Nothing else would report that, and there would be nothing behind the panel at all.
+        let effects = CompositionCapabilities::GetForCurrentView()
+            .and_then(|capabilities| capabilities.AreEffectsSupported());
+        if effects == Ok(false) {
+            return Err("无法显示玻璃效果".into());
+        }
         let compositor = Compositor::new()?;
         let desktop: ICompositorDesktopInterop = compositor.cast()?;
         let target = unsafe { desktop.CreateDesktopWindowTarget(window, false)? };
@@ -296,10 +302,41 @@ impl Drop for Blur {
 
 #[cfg(test)]
 mod tests {
-    use super::super::create_window;
     use super::super::glass::whole;
+    use super::super::{create_window, process_messages};
     use super::*;
     use crate::win::{initialize_com, with_private_clipboard};
+
+    /// The panel would appear without what is behind it if it did not do that before.
+    #[test]
+    fn nothing_is_shown_until_the_messages_are_processed() {
+        with_private_clipboard(|_| {
+            initialize_com();
+            let window = create_window(whole((200, 100))).unwrap();
+            let mut blur = Blur::new(window).unwrap();
+            let shape = Shape {
+                size: (200, 100),
+                radius: 20.0,
+                blur: 10.0,
+                saturation: 1.5,
+                tint: 0.5,
+                color: Color::hex(0x202020),
+            };
+            blur.set_shape(shape).unwrap();
+            let commit = blur.compositor.RequestCommitAsync().unwrap();
+            let is_done = || commit.Status().unwrap() == AsyncStatus::Completed;
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!is_done());
+            let start = Instant::now();
+            while !is_done() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(process_messages());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(blur);
+            end_queue();
+        });
+    }
 
     /// With one left, the process ends with an error, which nobody sees but Windows reports.
     #[test]

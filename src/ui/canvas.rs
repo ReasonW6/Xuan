@@ -598,7 +598,7 @@ impl Canvas {
                 self.layouts.clear();
                 self.shadows.clear();
                 self.fades.clear();
-                self.backdrop = None;
+                (self.backdrop, self.corners) = (None, None);
                 // They are as large as they were at the old scale.
                 self.stills.clear();
                 if let Some(pipeline) = &mut self.glass {
@@ -615,6 +615,8 @@ impl Canvas {
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
                 self.size = size;
+                // They are areas of the page that is gone, and the next one may be smaller.
+                (self.behind, self.unread) = (Vec::new(), Vec::new());
                 (self.page, self.is_stale) = (None, true);
             }
             Ok(())
@@ -641,6 +643,8 @@ impl Canvas {
         let steps = std::mem::take(self.steps.get_mut());
         let all = whole(self.size);
         let areas = if self.is_stale {
+            // The same steps can look different now, and the panel may have another size.
+            self.upright = None;
             vec![all]
         } else {
             record::changed(&self.before, &steps, all)
@@ -1053,6 +1057,8 @@ impl Canvas {
         if self.glass.is_some() && !self.is_apart {
             let place = self.mapping();
             let (area, needs) = Pipeline::reach(lens, &place, self.size);
+            // Nothing is seen in colored glass, but it is painted as a whole all the same.
+            let needs = needs.or(Some(area));
             self.add(Shape::Glass(*lens, place), area, needs);
         }
     }
@@ -2655,14 +2661,31 @@ mod tests {
     const SIZE: (u32, u32) = (300, 200);
 
     fn canvas(scale: f32) -> Canvas {
-        let area = whole(SIZE);
-        let tools = Tools::new(|| Some(SIZE)).unwrap();
-        Canvas::new(tools, create_window(area).unwrap(), scale).unwrap()
+        canvas_of(SIZE, scale)
+    }
+
+    fn canvas_of(size: (u32, u32), scale: f32) -> Canvas {
+        let tools = Tools::new(move || Some(size)).unwrap();
+        let window = create_window(whole(size)).unwrap();
+        Canvas::new(tools, window, scale).unwrap()
+    }
+
+    /// The last frame as it is kept for the next one. Much of it may not have been shown.
+    fn kept(canvas: &mut Canvas) -> Pixels {
+        let mut pixels = Pixels::default();
+        canvas.read_page(&mut pixels).unwrap();
+        pixels
+    }
+
+    fn most_between(one: &Pixels, other: &Pixels) -> u8 {
+        assert_eq!((one.width, one.height), (other.width, other.height));
+        let differs = one.data.iter().zip(&other.data);
+        differs.map(|(a, b)| a.abs_diff(*b)).max().unwrap()
     }
 
     /// A panel with a button of glass on it, as it is shown, without what is behind it.
     fn draw_button(canvas: &mut Canvas) -> Pixels {
-        let (width, height) = SIZE;
+        let (width, height) = canvas.size;
         let panel = Lens {
             area: rect(
                 0.0,
@@ -2716,10 +2739,18 @@ mod tests {
                 canvas.text("模糊", Style::Body, area, Align::Start, white);
             });
             canvas.still_glass(1, &button(rect(230.0, 150.0, 50.0, 30.0)));
+            // The shadow of the first one is below the second one, which is colored.
             canvas.glass(&Lens {
                 aim: (0.6, 0.2),
                 ..button(rect(120.0, 90.0 + shift * 0.5, 60.0, 30.0))
             });
+            let colored = rect(50.0, 85.0, 64.0, 30.0);
+            canvas.glass(&Lens {
+                is_clear: false,
+                color: blue,
+                ..button(colored)
+            });
+            canvas.text("彩色 text", Style::Label, colored, Align::Center, white);
         };
         canvas.frame(Backdrop::Glass(20.0), draw).unwrap();
     }
@@ -2744,11 +2775,121 @@ mod tests {
                     draw_button(&mut fresh);
                     fresh.forget_page();
                     draw_things(&mut fresh, shift, count);
-                    let (one, other) = (used.shown(), fresh.shown());
-                    let differs = one.data.iter().zip(&other.data);
-                    let most = differs.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-                    assert!(most == 0, "{scale} {shift} {count}: {most}");
+                    let shown = most_between(&used.shown(), &fresh.shown());
+                    let kept = most_between(&kept(&mut used), &kept(&mut fresh));
+                    assert!(
+                        (shown, kept) == (0, 0),
+                        "{scale} {shift} {count}: {shown} {kept}"
+                    );
                 }
+            }
+        });
+    }
+
+    /// Smaller each way, larger again, and as large as before.
+    const SIZES: [(u32, u32); 5] = [(260, 200), (210, 130), (320, 240), (210, 130), SIZE];
+
+    #[test]
+    fn a_panel_with_another_size_looks_like_a_new_one() {
+        with_private_clipboard(|_| {
+            for (scale, is_glass) in [(1.0, false), (1.0, true), (1.5, true)] {
+                let draw = |canvas: &mut Canvas, count: usize| {
+                    if is_glass {
+                        draw_things(canvas, 0.0, count);
+                    } else {
+                        draw_rows(canvas, count, None);
+                    }
+                };
+                let begin = |canvas: &mut Canvas| {
+                    if is_glass {
+                        draw_button(canvas);
+                    }
+                    draw(canvas, 1);
+                };
+                let mut used = canvas(scale);
+                begin(&mut used);
+                for size in SIZES {
+                    used.resize(size, scale).unwrap();
+                    let mut fresh = canvas_of(size, scale);
+                    begin(&mut used);
+                    begin(&mut fresh);
+                    // The surfaces take turns, and only some of each is drawn.
+                    for count in [2, 3] {
+                        draw(&mut used, count);
+                        draw(&mut fresh, count);
+                        let shown = most_between(&used.shown(), &fresh.shown());
+                        let kept = most_between(&kept(&mut used), &kept(&mut fresh));
+                        assert!(
+                            (shown, kept) == (0, 0),
+                            "{scale} {is_glass} {size:?} {count}: {shown} {kept}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn what_was_read_is_brought_up_to_date_after_another_size() {
+        with_private_clipboard(|_| {
+            let mut used = canvas(1.0);
+            let mut pixels = Pixels::default();
+            draw_rows(&mut used, 1, None);
+            used.read_page(&mut pixels).unwrap();
+            for between in [(340, 260), (220, 140)] {
+                used.resize(between, 1.0).unwrap();
+                draw_rows(&mut used, 2, None);
+                used.resize(SIZE, 1.0).unwrap();
+                draw_rows(&mut used, 3, None);
+                used.read_page(&mut pixels).unwrap();
+                let mut fresh = canvas(1.0);
+                draw_rows(&mut fresh, 3, None);
+                assert_eq!(most_between(&pixels, &kept(&mut fresh)), 0, "{between:?}");
+            }
+        });
+    }
+
+    /// Rows that are the same steps at every size, and how far a ripple has come.
+    fn draw_rows(canvas: &mut Canvas, count: usize, front: Option<f32>) {
+        let lean = |front| Lean {
+            point: (150.0, 100.0),
+            span: 420.0,
+            pull: 0.5,
+            haze: 12.0,
+            crest: (front, 28.0, 0.8),
+            corner: 8.0,
+            surface: Color::hex(0x202020),
+        };
+        let draw = |canvas: &mut Canvas| {
+            canvas.clip(rect(0.0, 0.0, 130.0, 80.0), |canvas| {
+                for index in 0..count {
+                    let row = rect(10.0, 10.0 + 24.0 * index as f32, 100.0, 20.0);
+                    canvas.fill(row, 6.0, Color::hex(0x3478f6));
+                }
+            });
+            if let Some(front) = front {
+                canvas.lean(&lean(front));
+            }
+        };
+        canvas
+            .frame(Backdrop::Color(Color::hex(0x202020)), draw)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_panel_leans_in_at_the_size_that_it_has_now() {
+        with_private_clipboard(|_| {
+            let mut used = canvas(1.0);
+            draw_button(&mut used);
+            for (step, size) in SIZES.into_iter().enumerate() {
+                used.resize(size, 1.0).unwrap();
+                let mut fresh = canvas_of(size, 1.0);
+                draw_button(&mut fresh);
+                for canvas in [&mut used, &mut fresh] {
+                    draw_rows(canvas, 3, Some(20.0 + step as f32));
+                }
+                let most = most_between(&used.shown(), &fresh.shown());
+                assert_eq!(most, 0, "{size:?}");
             }
         });
     }

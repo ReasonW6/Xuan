@@ -207,6 +207,11 @@ fn show_panel(arguments: Arguments) -> Result<()> {
         canvas.show_rim(rim)?;
     }
     app.arguments.trace("first frame drawn");
+    // The compositor holds back what is behind glass until the messages of this thread are processed.
+    // After the panel has appeared, that would have to wait for the focus and the input method.
+    if canvas.is_see_through() && !process_messages() {
+        return Ok(());
+    }
 
     unsafe {
         // Taking the focus loads the input method, so the panel appears before that.
@@ -227,14 +232,9 @@ fn show_panel(arguments: Arguments) -> Result<()> {
         // Some pages stay open meanwhile, and so does a pinned panel.
         let _follower = Follower::new();
 
-        let mut message = MSG::default();
         loop {
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                if message.message == WM_QUIT {
-                    return Ok(());
-                }
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
+            if !process_messages() {
+                return Ok(());
             }
             while let Some(event) = EVENTS.with_borrow_mut(VecDeque::pop_front) {
                 if app.needs_frame_for(&event) {
@@ -261,6 +261,22 @@ fn show_panel(arguments: Arguments) -> Result<()> {
             }
         }
     }
+}
+
+/// Lets Windows call back with everything that is waiting for this thread. Returns whether the panel
+/// goes on.
+fn process_messages() -> bool {
+    let mut message = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            if message.message == WM_QUIT {
+                return false;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    true
 }
 
 fn open_store(data: &Path) -> Result<Store> {
@@ -716,6 +732,7 @@ extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::with_private_clipboard;
 
     const WORK: RECT = RECT {
         left: 0,
@@ -731,6 +748,27 @@ mod tests {
             right: x,
             bottom,
         }
+    }
+
+    #[test]
+    fn events_keep_the_order_of_their_messages_until_the_panel_ends() {
+        with_private_clipboard(|_| {
+            let window = create_window(anchor(0, 0, 10)).unwrap();
+            let post = |messages: &[u32]| {
+                for message in messages {
+                    let posted =
+                        unsafe { PostMessageW(Some(window), *message, WPARAM(0), LPARAM(0)) };
+                    posted.unwrap();
+                }
+            };
+            post(&[LOADED, REFRESH]);
+            assert!(process_messages());
+            post(&[BELOW, OPEN_SETTINGS]);
+            unsafe { PostQuitMessage(0) };
+            assert!(!process_messages());
+            let events = EVENTS.with_borrow(|events| format!("{events:?}"));
+            assert_eq!(events, "[Loaded, Refresh, Below, OpenSettings]");
+        });
     }
 
     #[test]
