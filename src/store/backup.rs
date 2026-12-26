@@ -6,12 +6,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
-use super::{Entry, Format, Limit, Store, count_formats, write_payload};
+use super::{Entry, Format, Hue, Store, count_formats, write_payload};
 use crate::clipboard::Content;
 use crate::crypt::{self, Key};
-use crate::settings::Settings;
 use crate::win::{self, Result};
 
 /// The ending of its name.
@@ -24,9 +23,9 @@ const ROUNDS: u64 = if cfg!(test) { 1000 } else { 600_000 };
 const MOST_ROUNDS: u64 = 20_000_000;
 /// Later versions that write something else count on.
 const VERSION: i64 = 1;
-/// The settings that decide how much of the history stays. All others belong to the computer.
-const LIMITS: [&str; 2] = ["max_count", "max_bytes"];
 
+/// Takes the place of a name that cannot be read. What is in the group should still stay together.
+const NAMELESS: &str = "名称已损坏";
 const WRONG_FILE: &str = "这不是 Xuan 的备份文件";
 pub const WRONG_PASSWORD: &str = "密码不正确";
 
@@ -76,9 +75,10 @@ fn write_new(store: &Store, file: &Path, password: &str) -> Result<()> {
     // What is deleted here would still be in the file otherwise.
     database.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
     let transaction = database.transaction()?;
-    transaction.execute("DELETE FROM setting WHERE name NOT IN (?1, ?2)", LIMITS)?;
+    // Settings belong to the computer.
     transaction.execute_batch(
-        "DELETE FROM site;
+        "DELETE FROM setting;
+         DELETE FROM site;
          CREATE TABLE backup (
              version INTEGER NOT NULL, salt BLOB NOT NULL, rounds INTEGER NOT NULL, key BLOB NOT NULL
          );",
@@ -118,12 +118,6 @@ pub fn open(file: &Path, password: &str) -> Result<Store> {
     })
 }
 
-/// The limits of the history that a backup was made of.
-pub fn limit_of(backup: &Store) -> Result<Limit> {
-    // One that was never changed is not in there.
-    Ok(Settings::load(backup)?.limit())
-}
-
 /// Adds everything that is in a backup to the history, with its time, star, pin, groups and tags.
 /// What is there already stays and gets these as well, so doing it twice changes nothing. Other
 /// processes can use the history meanwhile. `progress` gets the part that is done.
@@ -137,36 +131,64 @@ pub fn restore(
     let is_same_key = backup.key.is_same(&store.key);
     let mut sources = HashMap::new();
     let icons = store.sources()?;
-    for (id, source) in backup.sources()? {
-        let new = store.source_id(&source.path, &source.name)?;
+    for (id, path, name, icon) in
+        read_all(backup, "SELECT id, path, name, icon FROM source", |row| {
+            let icon: Option<Vec<u8>> = row.get(3)?;
+            let id: i64 = row.get(0)?;
+            Ok((id, backup.text(row, 1), backup.text(row, 2), icon))
+        })?
+    {
+        // The entry is worth more than where it is from.
+        let (Ok(path), Ok(name)) = (path, name) else {
+            continue;
+        };
+        let new = store.source_id(Path::new(&path), &name)?;
         let has_icon = icons.get(&new).is_some_and(|known| known.icon.is_some());
-        if let Some(icon) = source.icon.filter(|_| !has_icon) {
+        if let Some(icon) = icon.filter(|_| !has_icon) {
             store.set_source_icon(new, &icon)?;
         }
         sources.insert(id, new);
     }
+    let named = |sql: &str| -> Result<Vec<(i64, String, i64)>> {
+        read_all(backup, sql, |row| {
+            let name = backup.text(row, 1).unwrap_or_else(|_| NAMELESS.to_owned());
+            Ok((row.get(0)?, name, row.get(2)?))
+        })
+    };
+    // Several groups can have the same name. Each of them has its own counterpart.
     let mut groups = HashMap::new();
-    for group in backup.groups()? {
-        let known = store.groups()?;
-        let known = known.iter().find(|known| known.name == group.name);
-        let new = known.map_or_else(|| store.add_group(&group.name), |known| Ok(known.id));
-        groups.insert(group.id, new?);
+    let mut known = store.groups()?;
+    for (id, name, _) in named("SELECT id, name, position FROM category ORDER BY position, id")? {
+        let new = match known.iter().position(|known| known.name == name) {
+            Some(place) => known.remove(place).id,
+            None => store.add_group(&name)?,
+        };
+        groups.insert(id, new);
     }
     let mut tags = HashMap::new();
-    for tag in backup.tags()? {
+    for (id, name, hue) in named("SELECT id, name, hue FROM tag ORDER BY id")? {
         let count = store.tags()?.len();
-        let new = store.add_tag(&tag.name)?;
-        if store.tags()?.len() > count {
-            store.set_hue(new, tag.hue)?;
+        let new = store.add_tag(&name)?;
+        if let Some(hue) = Hue::ALL.get(hue as usize)
+            && store.tags()?.len() > count
+        {
+            store.set_hue(new, *hue)?;
         }
-        tags.insert(tag.id, new);
+        tags.insert(id, new);
     }
     let map = |ids: &[i64], new: &HashMap<i64, i64>| -> Vec<i64> {
         ids.iter().filter_map(|id| new.get(id).copied()).collect()
     };
 
     let mut restored = Restored::default();
-    let entries = backup.entries()?;
+    let mut entries = Vec::new();
+    backup.visit_entries(|entry| {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(_) => restored.damaged += 1,
+        }
+        Ok(())
+    })?;
     for (index, entry) in entries.iter().enumerate() {
         progress(index as f32 / entries.len() as f32);
         let entry = Entry {
@@ -206,6 +228,20 @@ pub fn restore(
     }
     progress(1.0);
     Ok(restored)
+}
+
+fn read_all<T>(
+    store: &Store,
+    sql: &str,
+    mut read: impl FnMut(&Row) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut statement = store.database.prepare(sql)?;
+    let mut rows = statement.query([])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        all.push(read(row)?);
+    }
+    Ok(all)
 }
 
 fn pin_time(store: &Store, entry: i64) -> Result<Option<i64>> {
@@ -316,7 +352,7 @@ mod tests {
     use super::*;
     use crate::clipboard::picture_from_pixels;
     use crate::image::Pixels;
-    use crate::store::{Hue, NewEntry};
+    use crate::store::{Hue, Limit, NewEntry};
     use crate::win::test_dir;
 
     const LIMIT: Limit = Limit {
@@ -424,8 +460,9 @@ mod tests {
         let file = test_dir("backup-file").join("历史.xuan");
         write(&store, &file, PASSWORD).unwrap();
         let backup = open(&file, PASSWORD).unwrap();
-        assert_eq!(limit_of(&backup).unwrap().count, 800);
-        assert_eq!(backup.setting("excluded").unwrap(), None);
+        for name in ["max_count", "excluded"] {
+            assert_eq!(backup.setting(name).unwrap(), None);
+        }
 
         let mut other = history("backup-to");
         let mut parts = Vec::new();
@@ -545,5 +582,55 @@ mod tests {
         let mut other = history("backup-damaged-to");
         let restored = restore(&backup, &mut other, |_| ()).unwrap();
         assert_eq!((restored.added, restored.damaged), (3, 1));
+    }
+
+    #[test]
+    fn what_cannot_be_read_does_not_keep_the_rest_back() {
+        let store = full_history("backup-unread");
+        let file = test_dir("backup-unread-file").join("a.xuan");
+        write(&store, &file, PASSWORD).unwrap();
+        let database = Connection::open(&file).unwrap();
+        for sql in [
+            "UPDATE entry SET preview = zeroblob(100) WHERE id = 2",
+            "UPDATE source SET name = zeroblob(100)",
+            "UPDATE category SET name = zeroblob(100)",
+            "UPDATE tag SET name = zeroblob(100)",
+        ] {
+            assert_eq!(database.execute(sql, []).unwrap(), 1, "{sql}");
+        }
+        drop(database);
+        let backup = open(&file, PASSWORD).unwrap();
+        let mut other = history("backup-unread-to");
+        let restored = restore(&backup, &mut other, |_| ()).unwrap();
+        assert_eq!((restored.added, restored.damaged), (3, 1));
+        let groups = other.groups().unwrap();
+        assert_eq!((groups.len(), &*groups[0].name), (1, NAMELESS));
+        let entries = other.entries().unwrap();
+        assert_eq!(entries.iter().filter(|it| !it.groups.is_empty()).count(), 1);
+    }
+
+    #[test]
+    fn groups_with_the_same_name_stay_apart() {
+        let mut store = full_history("backup-groups");
+        let second = store.add_group("发票").unwrap();
+        let new = text(&store, "第二");
+        let new = store.add(&new, None, 6000, LIMIT).unwrap().unwrap();
+        store.set_member(second, new, true).unwrap();
+        let file = test_dir("backup-groups-file").join("a.xuan");
+        write(&store, &file, PASSWORD).unwrap();
+        let backup = open(&file, PASSWORD).unwrap();
+        let before = describe(&store);
+        restore(&backup, &mut store, |_| ()).unwrap();
+        assert_eq!(describe(&store), before);
+        assert_eq!(store.groups().unwrap().len(), 2);
+        let mut other = history("backup-groups-to");
+        for _ in 0..2 {
+            restore(&backup, &mut other, |_| ()).unwrap();
+            let entries = other.entries().unwrap();
+            let grouped = entries.iter().filter(|entry| !entry.groups.is_empty());
+            let groups: Vec<_> = grouped.map(|entry| entry.groups.clone()).collect();
+            assert!(groups.len() == 2 && groups[0] != groups[1], "{groups:?}");
+            assert_eq!(other.groups().unwrap().len(), 2);
+        }
     }
 }

@@ -7,9 +7,9 @@ use super::app::{Action, App, View};
 use super::canvas::{Align, Canvas, Style, rect};
 use super::icons::Icon;
 use super::list::local_time;
-use super::overlay::{Contents, MenuItem};
+use super::overlay::{Contents, LOST, MenuItem};
 use crate::clipboard::Content;
-use crate::store::{Entry, Kind};
+use crate::store::{Entry, Kind, Store};
 use crate::win::{self, Result};
 use crate::{lend, system};
 
@@ -20,6 +20,79 @@ const PICTURE: &str = "图片";
 
 fn is_text(entry: &Entry) -> bool {
     matches!(entry.kind, Kind::Text | Kind::Link)
+}
+
+/// Entries that are loaded together. It knows all that is needed for that, so another thread can do
+/// it.
+pub struct Bundle {
+    /// In this order, with the time when they were copied.
+    entries: Vec<(i64, i64)>,
+    form: Form,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    /// One text with its formatting.
+    Whole,
+    /// Texts as lines without formatting, and files as their paths.
+    Lines,
+    Files,
+}
+
+impl Bundle {
+    pub fn load(&self, store: &Store) -> Result<Content> {
+        let mut content = Content::default();
+        let mut lines = Vec::new();
+        for (id, time) in &self.entries {
+            if self.form == Form::Files {
+                for file in files_of(store, *id, *time)? {
+                    if !content.files.contains(&file) {
+                        content.files.push(file);
+                    }
+                }
+                continue;
+            }
+            let loaded = Content::load(store, *id, self.form == Form::Lines)?.ok_or(LOST)?;
+            if self.form == Form::Whole {
+                return Ok(loaded);
+            }
+            // What was copied as a whole line brings its end with it.
+            let text = loaded.text.ok_or(LOST)?;
+            lines.push(text.trim_end_matches(['\r', '\n']).to_owned());
+        }
+        if self.form == Form::Lines {
+            content.text = Some(lines.join("\r\n"));
+        }
+        Ok(content)
+    }
+}
+
+/// The files of an entry, or a new one for a picture that has none.
+fn files_of(store: &Store, id: i64, time: i64) -> Result<Vec<PathBuf>> {
+    let content = Content {
+        files: Content::load_files(store, id)?,
+        ..Default::default()
+    };
+    if content.has_missing_files() {
+        return Err("有原文件已移动或删除".into());
+    }
+    if !content.files.is_empty() {
+        return Ok(content.files);
+    }
+    let picture = store.picture(id)?.ok_or(LOST)?;
+    let time = local_time(time);
+    let name = format!(
+        "{PICTURE} {}-{:02}-{:02} {:02}.{:02}.{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+    );
+    Ok(vec![lend::write(&name, &picture)?])
+}
+
+/// Lets the background process look for files that were lent, if there can be some.
+pub fn tell_lent(content: &Content) {
+    if !content.files.is_empty() {
+        system::tell_daemon(system::LENT, 0, 0);
+    }
 }
 
 impl App {
@@ -144,107 +217,74 @@ impl App {
         })
     }
 
-    /// Puts several entries together in this order: texts as lines without formatting, and
-    /// everything else as files.
-    fn gather(&self, entries: &[i64], plain: bool) -> Result<Content> {
+    /// What is needed to load these together, or why that cannot be done.
+    pub fn bundle(&self, entries: &[i64], plain: bool) -> Result<Bundle> {
         if let Some(obstacle) = self.obstacle(entries, plain) {
             return Err(obstacle.into());
         }
-        let are_texts = self.entries_of(entries).into_iter().all(is_text);
-        if plain || are_texts {
-            let mut lines = Vec::new();
-            for id in entries {
-                let content = Content::load(&self.store, *id, true)?;
-                let text = content.and_then(|content| content.text);
-                let text = text.ok_or(super::overlay::LOST)?;
-                // What was copied as a whole line brings its end with it.
-                lines.push(text.trim_end_matches(['\r', '\n']).to_owned());
-            }
-            return Ok(Content {
-                text: Some(lines.join("\r\n")),
-                ..Default::default()
-            });
-        }
-        let mut files: Vec<PathBuf> = Vec::new();
-        for id in entries {
-            for file in self.files_of(*id)? {
-                if !files.contains(&file) {
-                    files.push(file);
-                }
-            }
-        }
-        Ok(Content {
-            files,
-            ..Default::default()
+        let entries = self.entries_of(entries);
+        let are_texts = entries.iter().all(|entry| is_text(entry));
+        Ok(Bundle {
+            form: if plain || are_texts {
+                Form::Lines
+            } else {
+                Form::Files
+            },
+            entries: entries.iter().map(|entry| (entry.id, entry.time)).collect(),
         })
-    }
-
-    /// The files of an entry, or a new one for a picture that has none.
-    fn files_of(&self, id: i64) -> Result<Vec<PathBuf>> {
-        let content = Content {
-            files: Content::load_files(&self.store, id)?,
-            ..Default::default()
-        };
-        if content.has_missing_files() {
-            return Err("有原文件已移动或删除".into());
-        }
-        if !content.files.is_empty() {
-            return Ok(content.files);
-        }
-        let picture = self.store.picture(id)?.ok_or(super::overlay::LOST)?;
-        let time = self.entry(id).map_or(0, |entry| entry.time);
-        let time = local_time(time);
-        let name = format!(
-            "{PICTURE} {}-{:02}-{:02} {:02}.{:02}.{:02}",
-            time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
-        );
-        let file = lend::write(&name, &picture)?;
-        system::tell_daemon(system::LENT, 0, 0);
-        Ok(vec![file])
     }
 
     /// What is dragged out of the panel together with this entry: all that are chosen, if it is one
     /// of them.
-    pub fn dragged(&self, id: i64) -> Result<Content> {
-        let several = self.mark_of(id).is_some() && self.marked.len() > 1;
-        if several {
-            return self.gather(&self.marked, false).map_err(|error| {
-                let is_mixed = self.obstacle(&self.marked, false).is_some();
-                if is_mixed {
-                    "文字和文件不能一起拖动".into()
-                } else {
-                    error
-                }
-            });
+    pub fn dragged(&self, id: i64) -> Result<Bundle> {
+        if self.mark_of(id).is_some() && self.marked.len() > 1 {
+            if self.obstacle(&self.marked, false).is_some() {
+                return Err("文字和文件不能一起拖动".into());
+            }
+            return self.bundle(&self.marked, false);
         }
-        if self.entry(id).is_some_and(is_text) {
-            let content = Content::load(&self.store, id, false)?;
-            return content.ok_or(super::overlay::LOST.into());
+        let mut bundle = self.bundle(&[id], false)?;
+        if bundle.form == Form::Lines {
+            bundle.form = Form::Whole;
         }
-        self.gather(&[id], false)
+        Ok(bundle)
     }
 
     pub fn paste_marked(&mut self, plain: bool) {
+        // They stay chosen if that fails, because their order is some work.
         if let [id] = self.marked[..] {
-            self.marked.clear();
-            return self.paste(id, plain);
+            if self.paste(id, plain) {
+                self.marked.clear();
+            }
+            return;
+        }
+        // The background process may have cleaned all of them up.
+        if self.marked.is_empty() {
+            return;
         }
         // Said before the panel is gone.
-        if let Some(obstacle) = self.obstacle(&self.marked, plain) {
-            return self.notify(obstacle);
-        }
+        let bundle = match self.bundle(&self.marked, plain) {
+            Ok(bundle) => bundle,
+            Err(error) => return self.notify(error.to_string()),
+        };
+        self.hide_to_paste();
         system::complete_last_copy();
-        match self.gather(&self.marked, plain) {
+        match bundle.load(&self.store) {
             Ok(content) => {
-                self.marked.clear();
-                self.paste_content(&content, None);
+                tell_lent(&content);
+                if self.paste_content(&content, None) {
+                    self.marked.clear();
+                }
             }
-            Err(error) => self.notify(error.to_string()),
+            Err(error) => self.stay(error.to_string()),
         }
     }
 
     pub fn delete_marked(&mut self) {
         let marked = std::mem::take(&mut self.marked);
+        if marked.is_empty() {
+            return;
+        }
         let count = marked.len();
         self.delete(&marked, format!("已删除 {count} 条"));
     }
@@ -255,6 +295,7 @@ impl App {
         is_done: impl Fn(&Entry) -> bool,
         change: impl Fn(&Self, i64, bool) -> Result<()>,
     ) {
+        let selected = self.selected_entry().map(|entry| entry.id);
         let done = !self.marked_entries().all(is_done);
         let result = self.store.together(|| {
             self.marked.iter().try_for_each(|id| {
@@ -267,6 +308,10 @@ impl App {
         });
         let result = result.and(self.load());
         self.report(result);
+        // It may be somewhere else in the list now.
+        if let Some(selected) = selected {
+            self.select_entry(selected);
+        }
         self.refresh_menu();
     }
 
@@ -305,6 +350,9 @@ impl App {
 
     pub fn marked_menu(&self) -> Vec<MenuItem> {
         let entries: Vec<&Entry> = self.marked_entries().collect();
+        if entries.is_empty() {
+            return vec![MenuItem::title("已选的条目已经不在了")];
+        }
         let all = |is_done: &dyn Fn(&Entry) -> bool| entries.iter().all(|entry| is_done(entry));
         let paste = MenuItem::new("一起粘贴", Action::PasteMarked(false));
         let plain = MenuItem::new("一起粘贴为纯文本", Action::PasteMarked(true));

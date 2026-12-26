@@ -1,7 +1,7 @@
 //! State of the panel and what happens on input.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -32,6 +32,7 @@ use super::recent::Recent;
 use super::sample::Samples;
 use super::scene::{Begun, Place, Scene};
 use super::search::{self, Hit, Searcher};
+use super::several::tell_lent;
 use super::sites::{self, Emblem, Interest};
 use super::tags::{clean_name, tag_terms};
 use super::theme::Theme;
@@ -333,6 +334,8 @@ pub struct App {
     /// Where it was before it left the panel, and where a button was pressed last.
     pub last_mouse: Option<(f32, f32)>,
     pub pressed_at: (f32, f32),
+    /// The entry that is dragged out as soon as it is loaded, if the button is still held then.
+    pulled: Option<i64>,
     /// What the pieces of glass are doing, by their names.
     pub touches: HashMap<u64, Touch>,
     /// How far the page scrolls when its scrollbar moves by one pixel, as it was drawn last.
@@ -468,6 +471,7 @@ impl App {
             mouse: None,
             last_mouse: None,
             pressed_at: (0.0, 0.0),
+            pulled: None,
             touches: HashMap::new(),
             scroll_ratio: 1.0,
             scroll_ratio_across: 1.0,
@@ -875,12 +879,19 @@ impl App {
                 }
                 let word = Some(&tag_terms[place]).filter(|_| can_be_spelled[place]);
                 let word = word.and_then(|term| {
-                    let found = pinyin::find(preview, term);
-                    found.or_else(|| names().find_map(|name| pinyin::find(name, term)))
+                    // The list shows the name of a file, so it should be found there before the
+                    // folders.
+                    let files = preview.lines().filter(|_| entry.kind == Kind::Files);
+                    let mut files = files.map(|file| super::list::file_name(Path::new(file)));
+                    let found = files.find_map(|name| pinyin::find(&name, term).map(str::to_owned));
+                    let found = found.or_else(|| pinyin::find(preview, term).map(str::to_owned));
+                    found.or_else(|| {
+                        names().find_map(|name| pinyin::find(name, term).map(str::to_owned))
+                    })
                 });
                 if let Some(word) = word {
                     kind = kind.max(Match::Spelled);
-                    words.push(word.to_owned());
+                    words.push(word);
                 } else if source.is_some_and(|has| has[place]) {
                     kind = Match::Source;
                     words.push(term.clone());
@@ -1408,6 +1419,7 @@ impl App {
             Event::MouseUp(x, y) => {
                 self.mouse = Some((x, y));
                 self.finish_drag();
+                self.pulled = None;
                 let pressed = self.pressed.take();
                 let dropped = self.dropped_tab(pressed.as_ref(), x);
                 self.tab_drag = false;
@@ -1425,7 +1437,7 @@ impl App {
             // After a click there is nothing left of it.
             Event::CaptureLost => {
                 self.finish_drag();
-                (self.pressed, self.tab_drag) = (None, false);
+                (self.pressed, self.tab_drag, self.pulled) = (None, false, None);
             }
             Event::Rescaled(scale, area) => self.rescale(scale, area),
             Event::RightClick(x, y) => self.right_click(x, y),
@@ -1594,7 +1606,7 @@ impl App {
     }
 
     /// Tells why something did not work, in a window that may be hidden already.
-    fn stay(&mut self, text: impl Into<String>) {
+    pub fn stay(&mut self, text: impl Into<String>) {
         unsafe {
             if !IsWindowVisible(self.window).as_bool() {
                 let _ = ShowWindow(self.window, SW_SHOW);
@@ -1697,18 +1709,42 @@ impl App {
         (is_far && self.view == View::List && self.menu.is_none()).then_some(id)
     }
 
-    /// Lets the user drop an entry on another program.
+    /// Loads an entry for another program. A large picture or a file on the network takes a while.
     fn drag_out(&mut self, id: i64) {
         self.pressed = None;
-        self.mouse = None;
-        // This may be the last copy, of which the history has only the text so far.
-        system::complete_last_copy();
-        let result = self
-            .dragged(id)
-            .and_then(|content| clipboard::drag(self.window, &content));
-        match result {
+        let bundle = match self.dragged(id) {
+            Ok(bundle) => bundle,
+            Err(error) => return self.notify(error.to_string()),
+        };
+        self.pulled = Some(id);
+        let archive = self.loader.archive.clone();
+        self.loader.request(Request::Task(Box::new(move || {
+            // This may be the last copy, of which the history has only the text so far. A test must
+            // not ask the Xuan of the user, which this thread would find.
+            if !cfg!(test) {
+                system::complete_last_copy();
+            }
+            Done::Gathered(id, archive.read(|store| bundle.load(store)))
+        })));
+    }
+
+    /// Lets the user drop what was loaded on another program.
+    fn drop_elsewhere(&mut self, id: i64, content: win::Result<Content>) {
+        if let Ok(content) = &content {
+            tell_lent(content);
+        }
+        if self.pulled != Some(id) {
+            return;
+        }
+        (self.pulled, self.mouse) = (None, None);
+        match content.and_then(|content| clipboard::drag(self.window, &content)) {
             Ok(true) if !self.is_pinned => self.close(),
-            Ok(true) => self.marked.clear(),
+            // Another one can be dragged while some are chosen.
+            Ok(true) => {
+                if self.mark_of(id).is_some() {
+                    self.marked.clear();
+                }
+            }
             // The panel stays for another try, also if a window was in front meanwhile.
             Ok(false) => unsafe {
                 let _ = SetForegroundWindow(self.window);
@@ -1774,7 +1810,7 @@ impl App {
         // The mouse pointer itself takes some room.
         let pointer = rect(x - 2.0, y - 4.0, 4.0, 8.0);
         match action {
-            Some(Action::Paste(id)) if self.mark_of(id).is_some() => {
+            Some(Action::Paste(id)) if self.view == View::List && self.mark_of(id).is_some() => {
                 self.open_contents(Contents::Marked, (pointer, pointer), Align::Start);
             }
             Some(
@@ -2271,8 +2307,12 @@ impl App {
             | Action::Edit(_)
             | Action::Scrollbar
             | Action::Across => {}
-            Action::Paste(id) => self.paste(id, false),
-            Action::PastePlain(id) => self.paste(id, true),
+            Action::Paste(id) => {
+                self.paste(id, false);
+            }
+            Action::PastePlain(id) => {
+                self.paste(id, true);
+            }
             Action::Copy(text) => {
                 let content = Content {
                     text: Some(text.clone()),
@@ -2488,26 +2528,24 @@ impl App {
         Ok(())
     }
 
-    pub fn paste(&mut self, id: i64, plain: bool) {
+    pub fn paste(&mut self, id: i64, plain: bool) -> bool {
         // Something large takes a while to read and to decode, and the target needs the focus
         // anyway. Only files are looked for before that, because they often are not there.
         let has_files = self.entry(id).is_some_and(|it| it.kind == Kind::Files);
         if !has_files {
-            if !self.is_pinned {
-                self.hide();
-            }
+            self.hide_to_paste();
             // This may be the last copy, of which the history has only the text so far.
             system::complete_last_copy();
         }
         let content = match Content::load(&self.store, id, plain) {
             Ok(Some(content)) => content,
-            Ok(None) => return self.stay(LOST),
-            Err(error) => return self.stay(error.to_string()),
+            Ok(None) => return self.cannot_paste(LOST),
+            Err(error) => return self.cannot_paste(error.to_string()),
         };
         if content.has_missing_files() {
             self.missing.insert(id, true);
             self.refresh_preview(id);
-            return self.stay("原文件已移动或删除，无法粘贴");
+            return self.cannot_paste("原文件已移动或删除，无法粘贴");
         }
         // Their paths can be pasted as text whether they are there or not.
         if !content.files.is_empty() && self.seems_missing(id) {
@@ -2516,9 +2554,7 @@ impl App {
             self.anchor_scroll();
             self.update_shown();
         }
-        if !self.is_pinned {
-            self.hide();
-        }
+        self.hide_to_paste();
         if has_files {
             system::complete_last_copy();
         }
@@ -2526,16 +2562,26 @@ impl App {
         let is_file = |it: &Entry| matches!(it.kind, Kind::Image | Kind::Files);
         let is_paths = content.text.is_some() && self.entry(id).is_some_and(is_file);
         let entry = (!is_paths).then_some(id);
-        self.paste_content(&content, entry);
+        self.paste_content(&content, entry)
     }
 
-    /// Puts this on the clipboard and pastes it. If it is all of an `entry`, that is known.
-    pub fn paste_content(&mut self, content: &Content, entry: Option<i64>) {
+    pub fn hide_to_paste(&mut self) {
         if !self.is_pinned {
             self.hide();
         }
+    }
+
+    fn cannot_paste(&mut self, text: impl Into<String>) -> bool {
+        self.stay(text);
+        false
+    }
+
+    /// Puts this on the clipboard and pastes it. If it is all of an `entry`, that is known.
+    /// Returns whether it is on the clipboard.
+    pub fn paste_content(&mut self, content: &Content, entry: Option<i64>) -> bool {
+        self.hide_to_paste();
         if let Err(error) = self.write(content, entry) {
-            return self.stay(format!("无法写入剪贴板：{error}"));
+            return self.cannot_paste(format!("无法写入剪贴板：{error}"));
         }
         self.finished = !self.is_pinned;
         let target = self.target(paste::is_shown);
@@ -2546,6 +2592,7 @@ impl App {
             let (wparam, lparam) = Hint::PasteManually.encode();
             system::tell_daemon(system::HINT, wparam, lparam);
         }
+        true
     }
 
     pub fn group_name(&self, id: i64) -> String {
@@ -2863,6 +2910,7 @@ impl App {
             Loaded::Task(Done::BackedUp(file, result)) => self.backed_up(&file, result),
             Loaded::Task(Done::BackupOpened(file, backup)) => self.backup_opened(file, backup),
             Loaded::Task(Done::Restored(result)) => self.restored(result),
+            Loaded::Task(Done::Gathered(id, content)) => self.drop_elsewhere(id, content),
         }
     }
 
@@ -4602,6 +4650,24 @@ pub mod tests {
             // Each word can be found in its own way.
             assert_eq!(find(&mut app, "xiazhou 计划"), [plan]);
             assert_eq!(app.terms_in(plan), ["下周", "计划"]);
+            // Of a file, the list shows only the name.
+            let files = ["D:\\公众\\a.txt", "D:\\公众\\工作计划.docx"].map(PathBuf::from);
+            let content = Content {
+                files: files.to_vec(),
+                ..Default::default()
+            };
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+            let file = app
+                .store
+                .add(&entry, None, 1, app.settings.limit())
+                .unwrap()
+                .unwrap();
+            app.load().unwrap();
+            assert!(find(&mut app, "gz").contains(&file));
+            assert_eq!(app.terms_in(file), ["工作"]);
+            assert_eq!(app.found_files[&file], files[1]);
+            app.store.delete(&[file]).unwrap();
+            app.load().unwrap();
             assert_eq!(find(&mut app, "#gongzuo"), [tagged]);
             assert!(find(&mut app, "gzjhx").is_empty());
             assert!(find(&mut app, "").len() == 5 && app.sections.is_empty());
@@ -4779,6 +4845,12 @@ pub mod tests {
             assert!(is_favorite(&app, first) && is_favorite(&app, second));
             app.handle(press(VK_D, true));
             assert!(!is_favorite(&app, first) && !is_favorite(&app, second));
+            // The keys stay where they were, wherever that is now.
+            app.select_entry(other);
+            for _ in 0..2 {
+                app.handle(press(VK_P, true));
+                assert_eq!(app.selected_entry().unwrap().id, other);
+            }
             app.draw(&mut canvas).unwrap();
             app.handle(press(VK_T, true));
             let tag = app.tags[0].id;
@@ -4797,12 +4869,38 @@ pub mod tests {
             };
             assert_eq!(members(&app), [second, first]);
 
+            // In the preview, only what is seen there gets something.
+            app.perform(Action::OpenPreview(first));
+            app.draw(&mut canvas).unwrap();
+            let paste = app.anchor_of(&Action::Paste(first));
+            app.handle(Event::RightClick(paste.x + 5.0, paste.y + 5.0));
+            let contents = |app: &App| app.menu.as_ref().and_then(|menu| menu.contents);
+            assert_eq!(contents(&app), Some(Contents::Entry(first)));
+            app.close_menu();
+            app.perform(Action::Back);
+
             app.handle(press(VK_DELETE, false));
             assert_eq!(shown(&app).len(), 2);
             assert_eq!(app.toast.as_ref().unwrap().text, "已删除 2 条");
             app.handle(press(VK_Z, true));
             assert_eq!(shown(&app).len(), 4);
             assert!(!app.is_marking());
+
+            // Those that are cleaned up while their menu is open are not pasted as nothing.
+            app.perform(Action::Mark(first));
+            app.perform(Action::Mark(second));
+            app.perform(Action::MarkedMenu);
+            app.store.delete(&[first, second]).unwrap();
+            app.load().unwrap();
+            assert!(
+                app.menu
+                    .as_ref()
+                    .unwrap()
+                    .only_tells("已选的条目已经不在了")
+            );
+            let before = clipboard::state();
+            app.perform(Action::PasteMarked(false));
+            assert_eq!(clipboard::state(), before);
         });
     }
 
@@ -4838,7 +4936,7 @@ pub mod tests {
 
             app.perform(Action::Mark(picture));
             app.perform(Action::Mark(files));
-            let dragged = app.dragged(files).unwrap().files;
+            let dragged = app.dragged(files).unwrap().load(&app.store).unwrap().files;
             app.handle(press(VK_RETURN, false));
             let pasted = clipboard::read().unwrap().files;
             assert_eq!(pasted, dragged);
@@ -4874,6 +4972,15 @@ pub mod tests {
             assert_eq!(app.pulled_out(x + 3.0, y), None);
             assert_eq!(app.pulled_out(x, y + 7.0), Some(id));
             app.handle(Event::MouseMove(x, y + 7.0));
+            assert_eq!(app.pulled, Some(id));
+            wait_until(&mut app, |app| app.pulled.is_none());
+            // It is not dragged when it is ready only after the button was released.
+            app.handle(Event::MouseDown(x, y));
+            app.handle(Event::MouseMove(x, y + 7.0));
+            app.handle(Event::MouseUp(x, y + 7.0));
+            assert_eq!(app.pulled, None);
+            app.handle(Event::MouseDown(x, y));
+            app.handle(Event::MouseMove(x, y + 7.0));
             // Releasing the button is not a click any more.
             assert_eq!(app.pressed, None);
             app.handle(Event::MouseUp(x, y + 7.0));
@@ -4884,7 +4991,10 @@ pub mod tests {
             let third = add_text(&mut app, "third", 4);
             app.perform(Action::Mark(third));
             app.perform(Action::Mark(id));
-            let text = |id: i64| app.dragged(id).unwrap().text.unwrap();
+            let text = |id: i64| {
+                let content = app.dragged(id).unwrap().load(&app.store).unwrap();
+                content.text.unwrap()
+            };
             assert_eq!(
                 (text(other), text(id)),
                 ("other".into(), "third\r\ntext".into())
@@ -4937,9 +5047,9 @@ pub mod tests {
             app.handle(press(VK_RETURN, false));
             wait_until(&mut app, |app| app.unfinished_work().is_none());
             assert_eq!(app.entries.len(), 7);
-            assert_eq!(app.settings.max_count, 500);
+            assert_eq!(app.settings.max_count, 100);
             let message = &app.toast.as_ref().unwrap().text;
-            assert_eq!(message, "已恢复 5 条");
+            assert_eq!(message, "已恢复 5 条，历史上限已相应调高");
             let first = app.entries.iter().find(|entry| entry.preview == "first");
             let first = first.unwrap().id;
             assert_eq!(tags_of(&app, first), ["工作"]);

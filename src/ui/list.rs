@@ -1541,17 +1541,19 @@ impl App {
     /// Tells which program an entry comes from. A click shows what else does.
     pub fn offer_source(&mut self, canvas: &Canvas, entry: &Entry, area: Rect) {
         let Some(id) = entry.source else { return };
+        let name = self.source_name(id);
+        // On the page where an entry is changed, a click would leave that.
+        if !matches!(self.view, View::List | View::Preview) {
+            return self.explain(canvas, area, name);
+        }
         let is_only = self.filter == Filter::Source(id);
         let tip = if is_only {
             "显示全部条目".to_owned()
         } else {
-            format!("只看 {}", self.source_name(id))
+            format!("只看 {name}")
         };
         self.explain(canvas, area, tip);
-        // On the page where an entry is changed, a click would leave that.
-        if matches!(self.view, View::List | View::Preview) {
-            self.on_click(canvas, area, Action::OnlySource(id));
-        }
+        self.on_click(canvas, area, Action::OnlySource(id));
     }
 
     pub fn source_name(&self, id: i64) -> String {

@@ -19,7 +19,7 @@ use crate::hint::Hint;
 use crate::paste;
 use crate::round::Round;
 use crate::settings::{Home, Settings};
-use crate::store::{Format, NewEntry, Store};
+use crate::store::{Format, Limit, NewEntry, Store};
 use crate::system::{HINT, refresh_panel};
 use crate::trail::{Marks, Place, Seen, Trail};
 use crate::win::{self, Lock, Result, now_ms};
@@ -474,6 +474,12 @@ struct Worker {
     records: Arc<AtomicBool>,
 }
 
+/// How much may stay in the history. New settings can wait behind something that takes long, and with
+/// the old ones a history that is being restored would be cleaned up at once.
+fn limit_of(store: &Store) -> Result<Limit> {
+    Ok(Settings::load(store)?.limit())
+}
+
 impl Worker {
     fn run(mut self, queue: &Receiver<Task>) {
         loop {
@@ -534,7 +540,7 @@ impl Worker {
     fn apply(&mut self, settings: Settings) -> Result<()> {
         self.settings = settings;
         let (_lock, mut store) = self.open()?;
-        store.enforce(self.settings.limit())
+        store.enforce(limit_of(&store)?)
     }
 
     fn record(&mut self, copy: Copied) -> Result<()> {
@@ -549,7 +555,7 @@ impl Worker {
     }
 
     fn record_copy(&mut self, copy: Copied) -> Result<()> {
-        let (now, limit) = (copy.time, self.settings.limit());
+        let now = copy.time;
         let place = copy.program.as_ref().map(|program| program.place);
         let app = copy.program.map(|it| it.app.unwrap_or(it.path));
         let mut seen = Seen {
@@ -598,6 +604,7 @@ impl Worker {
             };
             let source = first.as_ref().or(program.as_ref());
             let source = source.map(|(path, name)| (&**path, &**name));
+            let limit = limit_of(&store)?;
             store.add(entry, source, now, limit)
         };
         // A picture that the history has already does not have to be encoded once more.
@@ -675,7 +682,7 @@ impl Worker {
         });
         for (format, data) in formatting {
             if store.length(id, *format)?.is_none() {
-                let limit = self.settings.limit();
+                let limit = limit_of(&store)?;
                 store.attach((id, &entry.fingerprint), (*format, data), limit)?;
                 refresh_panel();
             }
@@ -690,8 +697,8 @@ impl Worker {
             return Ok(());
         };
         let (_lock, mut store) = self.open()?;
-        let limit = self.settings.limit();
         let entry = (awaits.entry, &awaits.fingerprint);
+        let limit = limit_of(&store)?;
         store.attach(entry, (format, data), limit)?;
         refresh_panel();
         Ok(())
@@ -879,6 +886,21 @@ mod tests {
 
     fn entry(text: &str, source: &str, time: i64) -> (String, String, i64) {
         (text.to_owned(), source.to_owned(), time)
+    }
+
+    #[test]
+    fn a_copy_is_recorded_by_the_newest_limits() {
+        with_private_clipboard(|window| {
+            let mut worker = worker("recorder-limits", window);
+            // The new settings still wait behind this copy.
+            worker.settings.max_count = 1;
+            let mut listener = listener();
+            for (text, time) in [("one", 1000), ("two", 2000)] {
+                copy(text);
+                note(&mut listener, &mut worker, nobody(), time);
+            }
+            assert_eq!(recorded(&worker).len(), 2);
+        });
     }
 
     #[test]

@@ -161,6 +161,8 @@ pub enum Done {
     /// What is in there can be restored now.
     BackupOpened(PathBuf, Result<Store>),
     Restored(Result<Restored>),
+    /// What is dragged with this entry is ready.
+    Gathered(i64, Result<Content>),
 }
 
 pub enum PictureFile {
@@ -301,7 +303,8 @@ impl Request {
         match self {
             _ if files.len() > MANY => Lane::Separate,
             _ if files.iter().any(|file| is_on_network(file)) => Lane::Separate,
-            Self::Save(..) => Lane::Separate,
+            // Others should not wait for a backup.
+            Self::Save(..) | Self::Task(_) => Lane::Separate,
             Self::FileIcon(..) => Lane::Icons,
             Self::SiteIcon { .. } => Lane::Sites,
             Self::Text(..) | Self::View { .. } | Self::Open(..) | Self::Picture { .. } => {

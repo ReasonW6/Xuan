@@ -46,49 +46,68 @@ pub fn find<'a>(text: &'a str, term: &str) -> Option<&'a str> {
         return None;
     }
     let term = term.as_bytes();
-    let mut starts = text
-        .char_indices()
-        .filter(|(_, character)| begins_with(*character, term[0]));
-    starts.find_map(|(start, _)| {
-        let rest = &text[start..];
-        match_from(rest, term, false).map(|left| &rest[..rest.len() - left])
-    })
-}
-
-/// How much of `text` is left behind the term if it begins with that. `is_read` tells whether there
-/// was a Chinese character before it.
-fn match_from(text: &str, term: &[u8], is_read: bool) -> Option<usize> {
-    if term.is_empty() {
-        return is_read.then_some(text.len());
-    }
-    let character = text.chars().next()?;
-    if !begins_with(character, term[0]) {
-        return None;
-    }
-    let rest = &text[character.len_utf8()..];
-    if character.is_ascii() {
-        return match_from(rest, &term[1..], is_read);
-    }
-    // How many letters can stand for the character, one bit for each number. Several readings often
-    // begin with the same letters, and trying them again for every character would take forever.
-    let mut lengths = 0u8;
-    for reading in readings(character).map(str::as_bytes) {
-        if reading[0] != term[0] {
+    // The places in the term where the next character can go on, one bit for each, and where in the
+    // text the first match begins that has come so far. Following all of them at once takes no
+    // longer when there are many ways to read a text.
+    let mut places = 0u64;
+    let mut starts = [0; *LENGTHS.end() + 2];
+    let mut last_read = None;
+    for (index, character) in text.char_indices() {
+        if places == 0 && !begins_with(character, term[0]) {
             continue;
         }
-        if reading.starts_with(term) {
-            return Some(rest.len());
+        let end = index + character.len_utf8();
+        if !character.is_ascii() {
+            last_read = Some(index);
         }
-        lengths |= 1 << 1;
-        if term.starts_with(reading) {
-            lengths |= 1 << reading.len();
+        places |= 1;
+        starts[0] = index;
+        let mut next = 0u64;
+        // From the last one, because what goes on is noted at a later place.
+        while places != 0 {
+            let place = places.ilog2() as usize;
+            places &= !(1 << place);
+            let (rest, start) = (&term[place..], starts[place]);
+            if !begins_with(character, rest[0]) {
+                continue;
+            }
+            let mut go_on = |length: usize| {
+                let place = place + length;
+                let is_new = next & 1 << place == 0;
+                starts[place] = if is_new {
+                    start
+                } else {
+                    start.min(starts[place])
+                };
+                next |= 1 << place;
+            };
+            if character.is_ascii() {
+                if rest.len() > 1 {
+                    go_on(1);
+                } else if last_read.is_some_and(|read| read >= start) {
+                    return Some(&text[start..end]);
+                }
+                continue;
+            }
+            for reading in readings(character).map(str::as_bytes) {
+                if reading[0] != rest[0] {
+                    continue;
+                }
+                if reading.starts_with(rest) {
+                    return Some(&text[start..end]);
+                }
+                go_on(1);
+                if rest.starts_with(reading) {
+                    go_on(reading.len());
+                }
+                if matches!(reading, [b'z' | b'c' | b's', b'h', ..]) && rest[1] == b'h' {
+                    go_on(2);
+                }
+            }
         }
-        if matches!(reading, [b'z' | b'c' | b's', b'h', ..]) && term[1] == b'h' {
-            lengths |= 1 << 2;
-        }
+        places = next;
     }
-    let mut lengths = (1..8).rev().filter(|length| lengths & (1 << length) != 0);
-    lengths.find_map(|length| match_from(rest, &term[length..], true))
+    None
 }
 
 #[cfg(test)]
@@ -129,6 +148,7 @@ mod tests {
             ("战略", "zhanlve"),
             ("女生", "nvsheng"),
             ("西安", "xian"),
+            ("嗯嗯", "enen"),
         ] {
             assert_eq!(find(text, term), Some(text), "{term}");
         }
@@ -137,6 +157,8 @@ mod tests {
     #[test]
     fn letters_beside_the_characters_stand_for_themselves() {
         assert_eq!(find("去B站看看", "bzhan"), Some("B站"));
+        assert_eq!(find("bB站", "bzhan"), Some("B站"));
+        assert_eq!(find("站ab", "ab"), None);
         assert_eq!(find("#工作", "#gongzuo"), Some("#工作"));
         assert_eq!(find("Win11 设置", "11sz"), None);
         assert_eq!(find("plain text", "plain"), None);
@@ -158,6 +180,9 @@ mod tests {
         let start = std::time::Instant::now();
         let text = "啊".repeat(2000);
         assert_eq!(find(&text, &format!("{}x", "a".repeat(40))), None);
+        // This one is read "he", "ha" and "a", so there are many ways to go on.
+        let text = "呵".repeat(2000);
+        assert_eq!(find(&text, &format!("{}x", "ha".repeat(23))), None);
         assert!(start.elapsed().as_millis() < 500);
     }
 }

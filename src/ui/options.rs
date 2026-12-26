@@ -1215,7 +1215,10 @@ impl App {
                     }
                 }
             };
-            let result = archive.change(|store| backup::restore(&backup, store, progress));
+            // What the background process writes now may still go by the old limits.
+            let waited = Lock::acquire(recorder::STORE_LOCK).map(drop);
+            let result = waited
+                .and_then(|()| archive.change(|store| backup::restore(&backup, store, progress)));
             Done::Restored(result)
         })));
     }
@@ -1223,15 +1226,8 @@ impl App {
     /// Nothing may be cleaned up while there are more entries than the history had before, neither
     /// here nor in the background process.
     fn make_room_for(&mut self, backup: &Store) -> Result<()> {
-        let (limit, here, there) = (
-            backup::limit_of(backup)?,
-            self.store.usage()?,
-            backup.usage()?,
-        );
-        self.options.limit = Some(Limit {
-            count: limit.count.max(self.settings.max_count),
-            bytes: limit.bytes.max(self.settings.max_bytes),
-        });
+        let (here, there) = (self.store.usage()?, backup.usage()?);
+        self.options.limit = Some(self.settings.limit());
         let settings = &mut self.settings;
         settings.max_count = settings.max_count.max(here.count + there.count);
         settings.max_bytes = settings.max_bytes.max(here.bytes + there.bytes);
@@ -1264,6 +1260,7 @@ impl App {
             Err(error) => return self.notify(format!("没有全部恢复：{error}")),
         };
         let mut message = match (restored.added, restored.known) {
+            (0, 0) if restored.damaged > 0 => "没有可以恢复的条目".to_owned(),
             (0, 0) => "备份里没有条目".to_owned(),
             (0, _) => "备份里的条目都已经在历史中".to_owned(),
             (added, _) => format!("已恢复 {added} 条"),

@@ -71,6 +71,10 @@ fn readings() -> String {
                 }
             }
         }
+        // The table has only "n" and "ng" for it, but this is how it is typed.
+        if character == '嗯' {
+            readings.insert(0, "en".to_owned());
+        }
         readings.truncate(MOST);
         readings
     };

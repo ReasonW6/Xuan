@@ -571,6 +571,16 @@ impl Store {
 
     /// All entries, newest first, below those that are pinned. Of these the one pinned last is first.
     pub fn entries(&self) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        self.visit_entries(|entry| {
+            entries.push(entry?);
+            Ok(())
+        })?;
+        Ok(entries)
+    }
+
+    /// Passes the entries on in this order, also those that are damaged.
+    fn visit_entries(&self, mut visit: impl FnMut(Result<Entry>) -> Result<()>) -> Result<()> {
         let mut groups = self.by_entry("SELECT entry, category FROM member")?;
         let mut tags = self.by_entry("SELECT entry, tag FROM tagged ORDER BY tag")?;
         let mut statement = self.database.prepare(
@@ -580,10 +590,16 @@ impl Store {
              ORDER BY pin.time DESC NULLS LAST, entry.time DESC",
         )?;
         let mut rows = statement.query([])?;
-        let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
-            entries.push(Entry {
+            let preview = match self.text(row, 9) {
+                Ok(preview) => preview,
+                Err(error) => {
+                    visit(Err(error))?;
+                    continue;
+                }
+            };
+            let entry = Entry {
                 id,
                 kind: match row.get(1)? {
                     1 => Kind::Image,
@@ -599,12 +615,13 @@ impl Store {
                 width: row.get(6)?,
                 height: row.get(7)?,
                 rich: row.get(8)?,
-                preview: self.text(row, 9)?,
+                preview,
                 groups: groups.remove(&id).unwrap_or_default(),
                 tags: tags.remove(&id).unwrap_or_default(),
-            });
+            };
+            visit(Ok(entry))?;
         }
-        Ok(entries)
+        Ok(())
     }
 
     /// What a query finds for each entry, which has to be in its first column.

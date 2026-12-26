@@ -10,7 +10,11 @@ use crate::win::Result;
 pub const TIME: Duration = Duration::from_secs(60 * 60);
 
 fn folder() -> PathBuf {
-    std::env::temp_dir().join("Xuan")
+    let folder = std::env::temp_dir();
+    if cfg!(test) {
+        return folder.join("xuan-test").join("lent");
+    }
+    folder.join("Xuan")
 }
 
 /// Writes a picture into a file with this name, or a similar one if there is another picture.
@@ -26,11 +30,16 @@ fn write_in(folder: &Path, name: &str, picture: &[u8]) -> Result<PathBuf> {
             1 => format!("{name}.{ending}"),
             _ => format!("{name} ({number}).{ending}"),
         });
+        let is_there = file.exists();
+        if is_there && std::fs::read(&file).is_ok_and(|there| there != picture) {
+            continue;
+        }
         // The same picture is often used again. It is written once more, so that it stays as long as
-        // a new one.
-        if !file.exists() || std::fs::read(&file).is_ok_and(|there| there == picture) {
-            std::fs::write(&file, picture)?;
-            return Ok(file);
+        // a new one. That is not possible while a program reads it.
+        match std::fs::write(&file, picture) {
+            Ok(()) => return Ok(file),
+            Err(_) if is_there => {}
+            Err(error) => return Err(error.into()),
         }
     }
     unreachable!()
@@ -56,6 +65,23 @@ fn ending_of(picture: &[u8]) -> &'static str {
             b'P',
             ..,
         ] => "webp",
+        [
+            _,
+            _,
+            _,
+            _,
+            b'f',
+            b't',
+            b'y',
+            b'p',
+            b'a',
+            b'v',
+            b'i',
+            b'f' | b's',
+            ..,
+        ] => "avif",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "heic",
+        [0, 0, 1, 0, ..] => "ico",
         [b'I', b'I', b'*', 0, ..] | [b'M', b'M', 0, b'*', ..] => "tif",
         _ => "png",
     }
@@ -85,6 +111,7 @@ fn clean_in(folder: &Path, time: Duration) -> bool {
 mod tests {
     use super::*;
     use crate::win::test_dir;
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn pictures_get_their_own_files_which_do_not_stay() {
@@ -95,6 +122,16 @@ mod tests {
         assert_eq!(other, folder.join("图片 (2).png"));
         assert_eq!(write(b"\x89PNG other"), other);
         assert_eq!(write(b"GIF89a"), folder.join("图片.gif"));
+        assert_eq!(write(b"\0\0\0\x18ftypheic"), folder.join("图片.heic"));
+        assert_eq!(write(b"\0\0\0\x18ftypavif"), folder.join("图片.avif"));
+        assert_eq!(write(b"\0\0\x01\0\x01"), folder.join("图片.ico"));
+        // A program that still reads one keeps it from being written.
+        {
+            const READ: u32 = 1;
+            let mut options = std::fs::OpenOptions::new();
+            let _reader = options.read(true).share_mode(READ).open(&one).unwrap();
+            assert_eq!(write(b"\x89PNG one"), folder.join("图片 (3).png"));
+        }
         assert!(clean_in(&folder, TIME));
         assert_eq!(std::fs::read(&one).unwrap(), b"\x89PNG one");
         assert!(!clean_in(&folder, Duration::ZERO));

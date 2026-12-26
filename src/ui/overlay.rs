@@ -643,6 +643,9 @@ impl App {
         {
             self.refresh_menu();
         }
+        if contents == Some(Contents::Marked) {
+            self.refresh_menu();
+        }
     }
 
     /// The items are not the same as before.

@@ -252,7 +252,7 @@ fn bench_search() {
     });
 }
 
-/// The first frame of a list with pictures.
+/// The keys of a search by Pinyin in many long texts.
 #[test]
 #[ignore]
 fn bench_pinyin() {
@@ -297,6 +297,7 @@ fn bench_pinyin() {
     });
 }
 
+/// The first frame of a list with pictures.
 #[test]
 #[ignore]
 fn bench_list() {
