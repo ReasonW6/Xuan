@@ -8,11 +8,12 @@ use super::Event;
 use super::app::tests::{glass_app, hidden_canvas, plain_app};
 use super::app::{Action, App};
 use super::canvas::Canvas;
+use super::field::Key;
 use super::frame::Frame;
 use super::live::Painter;
 use crate::bench::{Meter, long_text, processor_time, put, screenshot, wide};
 use crate::clipboard::{Content, picture_from_pixels};
-use crate::crypt::Key;
+use crate::crypt;
 use crate::image::{self, Pixels, encode_png};
 use crate::recorder::{Job, Recorder, Source};
 use crate::settings::{Home, Settings};
@@ -202,7 +203,7 @@ fn bench_preview_html() {
 fn bench_preview_picture() {
     preview("picture 8K", || {
         initialize_com();
-        let entry = picture_from_pixels(screenshot(7680, 4320), &Key::for_tests()).unwrap();
+        let entry = picture_from_pixels(screenshot(7680, 4320), &crypt::Key::for_tests()).unwrap();
         let (_, png) = entry.payloads.into_iter().next().unwrap();
         Content {
             png: Some(png),
@@ -536,5 +537,75 @@ fn live_glass((width, height): (u32, u32), scale: f32) {
                 processor / steps.count,
             );
         }
+    });
+}
+
+/// A long history in which every entry has some of many tags.
+#[test]
+#[ignore]
+fn bench_tags() {
+    with_private_clipboard(|window: HWND| {
+        let mut app = plain_app("bench-tags", window);
+        let tags: Vec<i64> = (0..30)
+            .map(|index| app.store.add_tag(&format!("标签 {index}")).unwrap())
+            .collect();
+        let mut last = 0;
+        for index in 0..1000 {
+            let entry = text(format!("第 {index} 个条目 and more"));
+            let entry = entry.into_entry(app.store.key()).unwrap().unwrap();
+            let limit = Limit {
+                count: 2000,
+                ..LIMIT
+            };
+            last = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+        }
+        let mut canvas = hidden_canvas();
+        let mut measure = |app: &mut App, name: &str, change: &mut dyn FnMut(&mut App, u32)| {
+            let settling = Duration::from_millis(200);
+            settle(app, &mut canvas, &mut Steps::default(), settling);
+            let mut steps = Steps::default();
+            for step in 0..40 {
+                steps.step(|| {
+                    change(app, step);
+                    draw(app, &mut canvas);
+                });
+            }
+            println!(
+                "BENCH tags {name:<16} {:>8.1?} (at most {:.1?})",
+                steps.average(),
+                steps.longest
+            );
+        };
+        let letter = |app: &mut App, step: u32| {
+            let digit = char::from(b'0' + (step % 10) as u8);
+            if step.is_multiple_of(2) {
+                app.handle(Event::Committed(format!("#标签 {digit}")));
+            } else {
+                app.edit(|field| {
+                    field.key(Key::SelectAll, false, false);
+                    field.key(Key::Backspace, false, false)
+                });
+            }
+        };
+        let wheel = |app: &mut App, _: u32| app.handle(Event::Wheel(-3.0));
+        let top = |app: &mut App| app.handle(Event::Wheel(100_000.0));
+
+        app.load().unwrap();
+        measure(&mut app, "scroll without", &mut { wheel });
+        top(&mut app);
+        for (index, entry) in app.entries.iter().enumerate() {
+            for step in 0..3 {
+                let tag = tags[(index + 7 * step) % tags.len()];
+                app.store.set_tagged(tag, entry.id, true).unwrap();
+            }
+        }
+        app.load().unwrap();
+        measure(&mut app, "scroll", &mut { wheel });
+        top(&mut app);
+        measure(&mut app, "search", &mut { letter });
+        app.perform(Action::TagsMenu(last));
+        measure(&mut app, "type in the menu", &mut { letter });
+        let mut give = |app: &mut App, _: u32| app.perform(Action::ToggleTag(tags[0], last));
+        measure(&mut app, "give and take", &mut give);
     });
 }
