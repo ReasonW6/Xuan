@@ -129,6 +129,15 @@ impl Motion {
         }
     }
 
+    /// No animations, for tests of where things are.
+    #[cfg(test)]
+    pub fn never() -> Self {
+        Self {
+            enabled: false,
+            ..Self::new()
+        }
+    }
+
     /// Advances time by one frame.
     pub fn begin(&mut self) {
         let now = Instant::now();

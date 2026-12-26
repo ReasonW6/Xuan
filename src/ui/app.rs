@@ -25,7 +25,7 @@ use super::loader::{Done, Loaded, Loader, PictureFile, Request};
 use super::look::{Look, has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH, Spring};
 use super::options::{Choice, Options};
-use super::overlay::{Contents, Dialog, DialogKind, Menu, MenuItem};
+use super::overlay::{Contents, Dialog, DialogKind, LOST, Menu, MenuItem};
 use super::preview::Preview;
 use super::recent::Recent;
 use super::sample::Samples;
@@ -206,7 +206,7 @@ pub struct App {
     pub tag_search: Field,
     /// Whether the input method is working on something.
     composes: bool,
-    /// A menu has used the space key, whose character still follows.
+    /// A menu has used the space key, whose characters still follow.
     drops_space: bool,
     /// The words in it, in lower case.
     pub terms: Vec<String>,
@@ -477,7 +477,7 @@ impl App {
             .retain(|id| self.entries.iter().any(|entry| entry.id == *id));
         self.update_shown();
         self.select_again(selected);
-        self.close_lost_menu();
+        self.tell_lost_entry();
         Ok(())
     }
 
@@ -1287,8 +1287,7 @@ impl App {
             Event::Key(press) => self.key(press),
             Event::KeyUp => {}
             Event::Character(unit) => {
-                let drops_space = std::mem::take(&mut self.drops_space);
-                if !(drops_space && unit == u16::from(b' ')) {
+                if !(self.drops_space && unit == u16::from(b' ')) {
                     self.edit(|field| field.unit(unit));
                 }
             }
@@ -1713,9 +1712,10 @@ impl App {
         if !std::mem::take(&mut self.composes) {
             return;
         }
-        if let Some(field) = self.focus.and_then(|focus| self.field(focus)) {
+        self.edit(|field| {
             field.composition.clear();
-        }
+            Edit::Moved
+        });
         super::cancel_composition(self.window);
     }
 
@@ -1747,21 +1747,24 @@ impl App {
 
     fn key(&mut self, press: KeyPress) {
         let KeyPress { key, .. } = press;
+        // Whatever has opened since then, the key is still the same one while it is held.
+        self.drops_space &= press.repeated && key == VK_SPACE;
         if press.alt && key == VK_F4 {
             return self.close_or_ask();
         }
         if self.options.recording.is_some() {
             return self.record_shortcut(press);
         }
-        self.drops_space = false;
         if let Some(menu) = &self.menu {
             // It would be typed into what the menu opens.
-            self.drops_space = key == VK_SPACE && !menu.has_field();
+            self.drops_space |= key == VK_SPACE && !menu.has_field();
             return self.menu_press(press);
         }
         if self.dialog.is_some() {
             match key {
                 VK_ESCAPE => return self.perform(Action::Cancel),
+                // Held since it was pressed in a menu, the key would confirm at once.
+                VK_RETURN if press.repeated => return,
                 VK_RETURN if !press.control && self.needs_control() => return,
                 VK_RETURN => return self.perform(Action::Confirm),
                 _ => {}
@@ -2244,7 +2247,7 @@ impl App {
         }
         let content = match Content::load(&self.store, id, plain) {
             Ok(Some(content)) => content,
-            Ok(None) => return self.stay("这个条目已经不在了"),
+            Ok(None) => return self.stay(LOST),
             Err(error) => return self.stay(error.to_string()),
         };
         if content.has_missing_files() {
@@ -2345,7 +2348,7 @@ impl App {
 
     pub fn entry_menu(&self, id: i64) -> Vec<MenuItem> {
         let Some(entry) = self.entry(id) else {
-            return Vec::new();
+            return vec![MenuItem::title(LOST)];
         };
         // What has a button of its own is not in the menu.
         let paste = MenuItem::new("粘贴", Action::Paste(id));
@@ -4397,6 +4400,7 @@ pub mod tests {
     fn the_mouse_takes_nothing_from_the_keys_in_the_menu_of_tags() {
         with_private_clipboard(|window| {
             let mut app = plain_app("app-tag-mouse", window);
+            app.motion = Motion::never();
             let mut canvas = hidden_canvas();
             let id = add_text(&mut app, "cargo clippy", 2);
             app.draw(&mut canvas).unwrap();
@@ -4410,32 +4414,64 @@ pub mod tests {
             }
             app.handle(press(VK_RETURN, false));
             assert_eq!(tags_of(&app, id), ["work"]);
+
+            // Nor does it if it is only touched while it lies on another one.
+            app.handle(Event::Committed("w".to_owned()));
+            app.draw(&mut canvas).unwrap();
+            let new = app.anchor_of(&Action::ToggleTag(app.tags[0].id, id));
+            let chosen = |app: &App| app.menu.as_ref().unwrap().chosen();
+            let first = chosen(&app);
+            app.handle(Event::MouseMove(new.x + 30.0, new.y + 9.0));
+            app.draw(&mut canvas).unwrap();
+            assert_ne!(chosen(&app), first);
+            app.handle(Event::Committed("o".to_owned()));
+            for (x, is_first) in [(31.0, true), (33.0, true), (40.0, false)] {
+                app.handle(Event::MouseMove(new.x + x, new.y + 9.0));
+                app.draw(&mut canvas).unwrap();
+                assert_eq!(chosen(&app) == first, is_first);
+            }
         });
     }
 
     #[test]
-    fn a_menu_closes_when_its_entry_is_cleaned_up() {
+    fn a_menu_tells_that_its_entry_was_cleaned_up() {
         with_private_clipboard(|window| {
             let mut app = plain_app("app-tag-lost", window);
-            let other = add_text(&mut app, "other", 1);
-            for is_told in [true, false] {
+            add_text(&mut app, "other", 1);
+            let tells = |app: &App| app.menu.as_ref().unwrap().only_tells(LOST);
+            for (has_field, is_told) in [(true, true), (true, false), (false, true)] {
                 let id = add_text(&mut app, "cargo clippy", 2);
-                app.perform(Action::TagsMenu(id));
-                app.handle(Event::Committed("work".to_owned()));
-                app.store.delete(&[id]).unwrap();
-                app.handle(if is_told {
-                    Event::Refresh
+                app.perform(if has_field {
+                    Action::TagsMenu(id)
                 } else {
-                    press(VK_RETURN, false)
+                    Action::EntryMenu(id)
                 });
-                assert!(app.menu.is_none() && app.focus == Some(Focus::Search));
-                assert_eq!(app.toast.is_none(), is_told);
-                assert!(app.store.tags().unwrap().is_empty());
+                app.handle(Event::Committed("work".to_owned()));
+                assert!(!tells(&app));
+                app.store.delete(&[id]).unwrap();
+                if is_told {
+                    app.handle(Event::Refresh);
+                    assert!(tells(&app));
+                }
+                // The keys are not suddenly for another entry, and no tag is left behind.
+                app.handle(press(VK_RETURN, false));
+                assert!(!app.closing && app.store.tags().unwrap().is_empty());
+                assert!(tells(&app) && (app.focus == Some(Focus::Tag)) == has_field);
+                app.close_menu();
             }
-            // Others stay open.
-            app.perform(Action::EntryMenu(other));
+
+            // The page behind the menu goes back to the list, without its keys.
+            let mut canvas = hidden_canvas();
+            let id = add_text(&mut app, "cargo clippy", 2);
+            app.perform(Action::OpenPreview(id));
+            app.perform(Action::TagsMenu(id));
+            app.store.delete(&[id]).unwrap();
             app.handle(Event::Refresh);
-            assert!(app.menu.is_some());
+            app.draw(&mut canvas).unwrap();
+            assert!(tells(&app) && app.view == View::List);
+            assert_eq!(app.focus, Some(Focus::Tag));
+            app.handle(press(VK_ESCAPE, false));
+            assert_eq!(app.focus, Some(Focus::Search));
         });
     }
 
@@ -4463,6 +4499,13 @@ pub mod tests {
             app.handle(held(VK_RETURN));
             assert_eq!(app.focus, Some(Focus::Tag));
             assert_eq!(tags_of(&app, id), ["work"]);
+
+            // It does not confirm what the menu asks either.
+            app.perform(Action::DeleteTag(app.tags[0].id));
+            app.handle(held(VK_RETURN));
+            assert_eq!((app.dialog.is_some(), app.tags.len()), (true, 1));
+            app.handle(press(VK_RETURN, false));
+            assert_eq!((app.dialog.is_some(), app.tags.len()), (false, 0));
         });
     }
 
@@ -4478,12 +4521,18 @@ pub mod tests {
             app.handle(press(VK_APPS, false));
             app.handle(press(VK_DOWN, false));
             space(&mut app);
+            for _ in 0..2 {
+                app.handle(held(VK_SPACE));
+                app.handle(Event::Character(u16::from(b' ')));
+            }
             assert_eq!(app.focus, Some(Focus::Tag));
             assert!(app.tag_search.is_empty());
             // In the field it is one.
             app.handle(Event::Committed("a".to_owned()));
             space(&mut app);
-            assert_eq!(app.tag_search.text(), "a ");
+            app.handle(held(VK_SPACE));
+            app.handle(Event::Character(u16::from(b' ')));
+            assert_eq!(app.tag_search.text(), "a  ");
         });
     }
 
@@ -4517,6 +4566,22 @@ pub mod tests {
             app.perform(Action::CloseMenu);
             assert!(!app.composes && app.tag_search.composition.is_empty());
             assert!(app.search.composition.is_empty());
+
+            // A menu that opens meanwhile leaves nothing behind in the field of the page.
+            app.handle(Event::Composition("gong".to_owned()));
+            app.perform(Action::EntryMenu(id));
+            assert!(!app.composes && app.search.composition.is_empty());
+
+            // The editor measures its lines again without it.
+            let mut canvas = hidden_canvas();
+            app.close_menu();
+            app.perform(Action::Change(id));
+            app.handle(Event::Composition("gong".to_owned()));
+            app.draw(&mut canvas).unwrap();
+            let lacks_lines = |app: &App| app.editor.as_ref().unwrap().lacks_lines();
+            assert!(app.composes && !lacks_lines(&app));
+            app.set_focus(None);
+            assert!(!app.composes && lacks_lines(&app));
         });
     }
 
@@ -4524,6 +4589,7 @@ pub mod tests {
     fn the_field_is_seen_again_with_the_first_of_many_tags() {
         with_private_clipboard(|window| {
             let mut app = plain_app("app-tag-many", window);
+            app.motion = Motion::never();
             let mut canvas = hidden_canvas();
             let id = add_text(&mut app, "cargo clippy", 2);
             for number in 0..25 {
@@ -4562,6 +4628,7 @@ pub mod tests {
     fn the_menu_of_tags_stays_in_place_while_less_is_found() {
         with_private_clipboard(|window| {
             let mut app = plain_app("app-tag-place", window);
+            app.motion = Motion::never();
             let mut canvas = hidden_canvas();
             let id = add_text(&mut app, "cargo clippy", 2);
             for name in ["一", "二", "三", "四"] {

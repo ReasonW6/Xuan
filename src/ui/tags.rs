@@ -4,7 +4,7 @@ use super::app::{Action, App, Filter, Focus};
 use super::canvas::Align;
 use super::field::Field;
 use super::icons::Icon;
-use super::overlay::{Contents, MenuItem};
+use super::overlay::{Contents, LOST, MenuItem};
 use crate::store::{Hue, Tag};
 
 pub fn name_of(hue: Hue) -> &'static str {
@@ -62,7 +62,7 @@ impl App {
     /// only if that has exactly this name.
     pub fn tags_menu(&self, id: i64) -> Vec<MenuItem> {
         let Some(entry) = self.entry(id) else {
-            return Vec::new();
+            return vec![MenuItem::field(), MenuItem::title(LOST)];
         };
         let name = clean_name(&self.tag_search.text());
         let wanted = name.to_lowercase();
@@ -153,10 +153,12 @@ impl App {
                 self.store.set_tagged(tag, entry, true)?;
             }
             self.load()?;
-            tag.ok_or_else(|| "这个条目已经不在了".into())
+            Ok(tag)
         });
         match tag {
-            Ok(tag) => {
+            // The menu tells it.
+            Ok(None) => {}
+            Ok(Some(tag)) => {
                 self.select_entry(entry);
                 self.go_on_after(tag);
             }

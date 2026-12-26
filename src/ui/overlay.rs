@@ -165,6 +165,11 @@ impl MenuItem {
     }
 }
 
+/// Stands in the menu of an entry that was cleaned up meanwhile.
+pub const LOST: &str = "这个条目已经不在了";
+/// The mouse can move this far while something is typed in a menu.
+const TOUCHED: f32 = 4.0;
+
 /// What is in a menu that changes while it is open.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Contents {
@@ -188,7 +193,7 @@ pub struct Menu {
     selected: Option<usize>,
     /// The item that the highlight is on or was on last, and how often it appeared.
     lit: (usize, u32),
-    /// Where the mouse was. It only selects something when it moves.
+    /// Where the mouse was when it last chose something. It only does when it moves.
     mouse: Option<(f32, f32)>,
     pub scroll: f32,
     /// Height of what can be seen of it.
@@ -210,6 +215,18 @@ impl Menu {
     /// Whether names can be typed in it.
     pub fn has_field(&self) -> bool {
         matches!(self.contents, Some(Contents::Tags(_)))
+    }
+
+    /// Whether nothing can be done in it but to read this.
+    #[cfg(test)]
+    pub fn only_tells(&self, text: &str) -> bool {
+        let mut items = self.items.iter();
+        items.all(|item| item.action.is_none()) && self.items.last().unwrap().label == text
+    }
+
+    #[cfg(test)]
+    pub fn chosen(&self) -> Option<usize> {
+        self.selected
     }
 
     fn content_height(&self) -> f32 {
@@ -507,6 +524,7 @@ impl App {
         items: Vec<MenuItem>,
     ) {
         self.close_menu();
+        self.stop_composing();
         self.menus += 1;
         self.menu = Some(Menu {
             anchor,
@@ -578,17 +596,23 @@ impl App {
             None => return,
         };
         if let Some(menu) = &mut self.menu {
-            let count = items.len();
+            let can_choose = |index: &usize| {
+                let item: Option<&MenuItem> = items.get(*index);
+                item.is_some_and(|item| item.action.is_some())
+            };
+            menu.selected = menu.selected.filter(can_choose);
             menu.items = items;
-            menu.selected = menu.selected.filter(|index| *index < count);
         }
     }
 
-    /// The entry whose menu is open can be cleaned up meanwhile.
-    pub fn close_lost_menu(&mut self) {
-        let owner = self.menu.as_ref().and_then(|menu| menu.owner);
-        if owner.is_some_and(|id| self.entry(id).is_none()) {
-            self.close_menu();
+    /// The entry whose menu is open can be cleaned up meanwhile. The menu stays, because the next
+    /// key would be for another entry without it.
+    pub fn tell_lost_entry(&mut self) {
+        let contents = self.menu.as_ref().and_then(|menu| menu.contents);
+        if let Some(Contents::Entry(id) | Contents::Tags(id)) = contents
+            && self.entry(id).is_none()
+        {
+            self.refresh_menu();
         }
     }
 
@@ -599,6 +623,7 @@ impl App {
             menu.selected = items.position(|item| item.action.is_some());
             menu.scroll = 0.0;
             menu.turns += 1;
+            menu.mouse = self.mouse;
         }
     }
 
@@ -875,7 +900,14 @@ impl App {
             rows.push(rect(area.x + MENU_PADDING, y, width, item.height()));
             y += item.height();
         }
-        if self.interactive && self.mouse != menu.mouse {
+        let has_moved = match (menu.mouse, self.mouse) {
+            // Whoever types can touch the mouse.
+            (Some(from), Some(to)) if menu.has_field() && !self.tag_search.is_empty() => {
+                (to.0 - from.0).hypot(to.1 - from.1) > TOUCHED
+            }
+            (from, to) => from != to,
+        };
+        if self.interactive && has_moved {
             menu.mouse = self.mouse;
             let under = (0..rows.len()).find(|index| {
                 // Each color has its own light.
