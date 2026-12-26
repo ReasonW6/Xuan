@@ -43,6 +43,8 @@ const MARGIN: i32 = 160;
 const STEP: i32 = 64;
 /// How long it may fail to take one before the compositor has to do, and how long to wait after each time.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How often it has to fail at least, because the computer may also have slept for longer than that.
+const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(250);
 
 /// Where the panel is, and how it is made.
@@ -363,7 +365,16 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
         let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
         lock(shared).thread = GetCurrentThreadId();
     }
-    let session = Session::new()?;
+    let session = loop {
+        match Session::new() {
+            Ok(session) => break session,
+            Err(error) if is_desktop_shown() => return Err(error),
+            Err(_) => wait(Some(PAUSE)),
+        }
+        if lock(shared).ends {
+            return Ok(());
+        }
+    };
     // For a panel that rests, and with more of the desktop around it for one that moves. The first one
     // has much less to do.
     let (mut near, mut wide): (Option<Magnifier>, Option<Magnifier>) = (None, None);
@@ -372,8 +383,8 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
     let mut done: Option<(Place, u64)> = None;
     let mut source = RECT::default();
     let mut changed = Instant::now();
-    // Since when no picture could be taken.
-    let mut failed: Option<Instant> = None;
+    // Since when no picture could be taken, and how often.
+    let mut failed: Option<(Instant, u32)> = None;
     let begun = Instant::now();
     let mut prepared: Option<Instant> = None;
     loop {
@@ -404,7 +415,7 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
         // While Windows asks for permission or the screen is locked, a failure says nothing, and trying
         // again and again would load a graphics driver each time.
         if failed.is_some() && !is_desktop_shown() {
-            failed = Some(start);
+            failed = Some((start, 0));
             wait(Some(PAUSE));
             continue;
         }
@@ -427,7 +438,9 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
         let picture = match look(&session, used, source, &hidden_for(&place, source)) {
             Ok(picture) => picture,
             Err(error) => {
-                if failed.get_or_insert(start).elapsed() > PATIENCE {
+                let (since, tries) = failed.get_or_insert((start, 0));
+                *tries += 1;
+                if *tries >= TRIES && since.elapsed() > PATIENCE {
                     return Err(error);
                 }
                 wait(Some(PAUSE));

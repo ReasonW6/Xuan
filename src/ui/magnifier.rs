@@ -119,8 +119,7 @@ impl Magnifier<'_> {
     }
 
     /// Takes a picture of an area without the windows in `hidden`, of which there are at most
-    /// [`MOST_HIDDEN`]. Returns nothing if it is the same as
-    /// the last one.
+    /// [`MOST_HIDDEN`]. Returns nothing if it is the same as the last one.
     pub fn look(&mut self, area: RECT, hidden: &[HWND]) -> Result<Option<Arc<Screen>>> {
         let is_same = self.area == area && self.hidden == hidden;
         unsafe {

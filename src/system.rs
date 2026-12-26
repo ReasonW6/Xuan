@@ -149,6 +149,9 @@ pub fn stop() {
             unsafe { WaitForSingleObject(process.0, time) };
         }
     }
+    // A panel that was closed just before has no window any more to find it by, but its threads take
+    // up to 0.3 s to end.
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 fn without_v(keys: &str) -> String {
