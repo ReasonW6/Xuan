@@ -155,8 +155,8 @@ impl MenuItem {
     }
 
     #[cfg(test)]
-    pub fn locates(&self) -> bool {
-        matches!(self.action, Some(Action::Locate(_)))
+    pub fn does(&self, action: &Action) -> bool {
+        self.action.as_ref() == Some(action)
     }
 
     fn height(&self) -> f32 {

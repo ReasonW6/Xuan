@@ -51,6 +51,10 @@ impl App {
 
     /// Chooses one more entry, or this one not any more.
     pub fn mark(&mut self, id: i64) {
+        // The others are in the list.
+        if self.view == View::Preview {
+            self.perform(Action::Back);
+        }
         match self.mark_of(id) {
             Some(place) => {
                 self.marked.remove(place);
@@ -336,10 +340,16 @@ impl App {
         let row = self.frame.tabs();
         let opacity = canvas.opacity;
         canvas.opacity *= appear;
-        canvas.fill(row, row.height / 2.0, theme.tinted);
+        // What lies below glass can be dark or bright, so the bar covers it like the slip of a tab.
+        let (fill, color) = if theme.glass {
+            theme.chosen_tab()
+        } else {
+            (theme.tinted, theme.accent)
+        };
+        canvas.fill(row, row.height / 2.0, fill);
         let text = format!("已选 {} 项", self.marked.len());
         let line = rect(row.x + 14.0, row.y, 160.0, row.height);
-        canvas.text(&text, Style::LabelMedium, line, Align::Start, theme.accent);
+        canvas.text(&text, Style::LabelMedium, line, Align::Start, color);
         let are_favorites = self.marked_entries().all(|entry| entry.favorite);
         let favorite = if are_favorites {
             "取消收藏\tCtrl+D"

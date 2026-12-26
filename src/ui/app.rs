@@ -2632,6 +2632,9 @@ impl App {
             let show = MenuItem::new("打开所在位置", Action::ShowInFolder(id));
             items.push(show.icon(Icon::Folder));
         }
+        // Only the menu of one that is not chosen has this.
+        let mark = MenuItem::new("多选", Action::Mark(id));
+        items.push(mark.icon(Icon::Check).hint("Ctrl+单击"));
         if self.is_narrowed() {
             let locate = MenuItem::new("查看前后的条目", Action::Locate(id));
             items.push(locate.icon(Icon::Search).hint("Ctrl+G"));
@@ -4653,7 +4656,8 @@ pub mod tests {
             }
             let has_item = |app: &App| {
                 let items = app.entry_menu(ids[7]);
-                items.len() > app.entry_menu(-1).len() && items.iter().any(MenuItem::locates)
+                items.len() > app.entry_menu(-1).len()
+                    && items.iter().any(|item| item.does(&Action::Locate(ids[7])))
             };
             assert!(!has_item(&app));
             assert_eq!(find(&mut app, "number-7"), [ids[7]]);
@@ -4698,6 +4702,11 @@ pub mod tests {
             assert!(!app.is_marking());
             app.perform(Action::OpenPreview(id));
             assert_eq!(app.meaning_of(paste(), true, false), paste());
+            // Its menu leads back to the list, where the others are.
+            let menu = app.entry_menu(id);
+            assert!(menu.iter().any(|item| item.does(&Action::Mark(id))));
+            app.perform(Action::Mark(id));
+            assert!(app.view == View::List && app.marked == [id]);
         });
     }
 
@@ -5058,9 +5067,9 @@ pub mod tests {
             app.handle(press(VK_T, true));
             assert!(app.menu.is_none() && app.focus == Some(Focus::Search));
 
-            app.handle(press(VK_APPS, false));
-            app.handle(press(VK_DOWN, false));
-            app.handle(press(VK_RETURN, false));
+            for key in [VK_APPS, VK_DOWN, VK_DOWN, VK_RETURN] {
+                app.handle(press(key, false));
+            }
             assert!(is_open(&app));
             app.close_menu();
             app.perform(Action::OpenPreview(id));
@@ -5204,7 +5213,7 @@ pub mod tests {
             app.handle(press(VK_RIGHT, false));
             assert_eq!(app.tags[0].hue, hue.neighbor(1));
             app.close_menu();
-            for key in [VK_APPS, VK_DOWN, VK_RETURN] {
+            for key in [VK_APPS, VK_DOWN, VK_DOWN, VK_RETURN] {
                 app.handle(press(key, false));
             }
             app.handle(held(VK_RETURN));
@@ -5229,8 +5238,9 @@ pub mod tests {
                 app.handle(press(VK_SPACE, false));
                 app.handle(Event::Character(u16::from(b' ')));
             };
-            app.handle(press(VK_APPS, false));
-            app.handle(press(VK_DOWN, false));
+            for key in [VK_APPS, VK_DOWN, VK_DOWN] {
+                app.handle(press(key, false));
+            }
             space(&mut app);
             for _ in 0..2 {
                 app.handle(held(VK_SPACE));
