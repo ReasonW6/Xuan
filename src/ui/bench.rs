@@ -481,7 +481,17 @@ fn live_glass((width, height): (u32, u32), scale: f32) {
 
         let whole = app.frame.full();
         let lens = app.theme.panel(whole, app.settings.glass_tint);
-        let mut painter = Painter::new(&lens, scale, (width, height));
+        // While the size of the panel changes, this happens for every frame.
+        let mut making = Steps::default();
+        let make = || Painter::of_all(&lens, scale, (width, height));
+        for _ in 0..10 {
+            making.step(|| drop(make()));
+        }
+        println!(
+            "BENCH glass of another size at {scale} is prepared in {:.2?}",
+            making.average()
+        );
+        let mut painter = make();
         let mut painting = Steps::default();
         let mut rims = Vec::new();
         for index in 0..20 {
@@ -494,7 +504,7 @@ fn live_glass((width, height): (u32, u32), scale: f32) {
             });
         }
         println!(
-            "BENCH a rim at {scale} is painted in {:.2?}",
+            "BENCH glass at {scale} is painted in {:.2?}",
             painting.average()
         );
 

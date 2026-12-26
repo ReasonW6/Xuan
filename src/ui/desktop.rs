@@ -67,9 +67,31 @@ fn fill_gaps(pixels: &mut Pixels, area: RECT, screens: &[RECT]) {
 }
 
 impl Screen {
-    #[cfg(test)]
     pub fn new(area: RECT, pixels: Pixels) -> Self {
         Self { area, pixels }
+    }
+
+    /// Whether it shows this in this area.
+    pub fn has(&self, area: RECT, data: &[u8]) -> bool {
+        self.area == area && self.pixels.data == data
+    }
+
+    /// The pixels from the first one of an area on, and how many bytes each row has, if all of that is
+    /// in the picture.
+    pub fn from(&self, area: RECT) -> Option<(&[u8], usize)> {
+        let stride = self.pixels.width as usize * 4;
+        let is_inside = !is_empty(area) && overlap(area, self.area) == area;
+        // A plain one consists of a single pixel.
+        let is_picture = self.pixels.width as i32 == self.area.right - self.area.left;
+        (is_inside && is_picture).then(|| {
+            let (left, top) = (area.left - self.area.left, area.top - self.area.top);
+            let start = top as usize * stride + left as usize * 4;
+            (&self.pixels.data[start..], stride)
+        })
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.pixels.data
     }
 
     /// Only what is needed for a panel at `panel`, which takes much less time than all of `screen`.

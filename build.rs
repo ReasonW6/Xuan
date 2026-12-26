@@ -33,6 +33,7 @@ fn main() {
     // panel should start fast.
     for library in [
         "coremessaging.dll",
+        "magnification.dll",
         "normaliz.dll",
         "winhttp.dll",
         "ws2_32.dll",

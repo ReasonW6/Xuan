@@ -965,12 +965,15 @@ pub mod tests {
         let device = Canvas::create_device().unwrap();
         let mut pipeline = Pipeline::new(&device).unwrap();
         let mut shades = Shades::new(&device).unwrap();
-        for (scale, theme, tint) in [
+        let looks = [
             (1.0, Choice::Light, 0.6),
             (1.0, Choice::Dark, 0.0),
             (1.5, Choice::Light, 0.0),
             (2.0, Choice::Dark, 0.3),
-        ] {
+        ];
+        let both = [false, true];
+        let all = both.map(|is_whole| looks.map(|look| (look, is_whole)));
+        for ((scale, theme, tint), is_whole) in all.into_iter().flatten() {
             let settings = Settings {
                 material: Material::Glass,
                 theme,
@@ -994,11 +997,20 @@ pub mod tests {
                 ..lens
             };
             let below = shade_over(&mut shades, &mut pipeline, &desktop, &flat, &place);
-            let mut painter = Painter::new(&lens, scale, size);
+            let mut painter = if is_whole {
+                Painter::of_all(&lens, scale, size)
+            } else {
+                Painter::new(&lens, scale, size)
+            };
             assert!(painter.look(&desktop));
             let rim = painter.paint();
             assert!(!painter.look(&desktop));
-            let mut painted = below.data;
+            // Nothing blurs what is behind all of it.
+            let mut painted = if is_whole {
+                desktop.data.clone()
+            } else {
+                below.data
+            };
             let mut cover = |over: &[u8], at: usize| {
                 let left = 255 - u32::from(over[3]);
                 for channel in 0..3 {
@@ -1008,7 +1020,7 @@ pub mod tests {
                 }
             };
             for (area, pixels) in &rim.sides {
-                let row = (area.right - area.left) as usize;
+                let row = (area.right - area.left).max(1) as usize;
                 for (index, pixel) in pixels.chunks_exact(4).enumerate() {
                     let x = area.left as usize + index % row;
                     let y = area.top as usize + index / row;
@@ -1058,7 +1070,9 @@ pub mod tests {
             }
             let average = sum as f32 / (size.0 * size.1 * 3) as f32;
             let lighter = lighter.iter().sum::<f32>() / lighter.len() as f32;
-            println!("{scale} {tint}: {average} on average, {most} at {at:?}, edge {lighter}");
+            println!(
+                "{scale} {tint} {is_whole}: {average} on average, {most} at {at:?}, edge {lighter}"
+            );
             assert!(average < 1.6 && most < 24, "{average} {most} at {at:?}");
             assert!(lighter.abs() < 1.0, "{lighter} at the edge");
         }

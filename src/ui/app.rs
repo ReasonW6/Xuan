@@ -16,6 +16,7 @@ use super::desktop::{SMALLEST, Shadow};
 use super::edit::{Command, Editor, Opening};
 use super::field::{Edit, Field, Key};
 use super::frame::{Frame, WindowDrag};
+use super::glass::Lens;
 use super::icons::Icon;
 use super::liquid::{TabRow, Touch};
 use super::list::{ListPicture, Row, Scaled};
@@ -28,6 +29,7 @@ use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
 use super::preview::Preview;
 use super::recent::Recent;
 use super::sample::Samples;
+use super::scene::{Begun, Place, Scene};
 use super::search::{self, Hit, Searcher};
 use super::sites::{self, Emblem, Interest};
 use super::theme::Theme;
@@ -164,6 +166,10 @@ pub struct App {
     watched: Option<Watched>,
     /// What has painted the first rim, and where that was.
     painter: Option<(Painter, RECT)>,
+    /// Paints all of the glass instead of that, if this is possible.
+    scene: Option<Scene>,
+    pub paints_glass: bool,
+    cannot_paint: bool,
     pub shadow: Option<Shadow>,
     pub motion: Motion,
     pub loader: Loader,
@@ -329,6 +335,9 @@ impl App {
             watch: None,
             watched: None,
             painter: None,
+            scene: None,
+            paints_glass: Scene::is_possible(),
+            cannot_paint: false,
             shadow: None,
             motion: Motion::new(),
             loader: Loader::start(window, &store),
@@ -909,14 +918,22 @@ impl App {
                 // Its end waits for what Windows is doing for it.
                 std::thread::spawn(move || drop(watch));
             }
-            if self.shadow.take().is_some() || self.watched.take().is_some() {
-                canvas.set_panel(None)?;
+            let scene = self.scene.take();
+            if self.shadow.take().is_some() || self.watched.take().is_some() || scene.is_some() {
+                canvas.set_panel(None, false)?;
             }
+            std::thread::spawn(move || drop(scene));
             return Ok(());
         }
         let tint = self.settings.glass_tint;
         let lens = self.theme.panel(self.frame.full(), tint);
-        canvas.set_panel(Some(&lens))?;
+        canvas.set_panel(Some(&lens), self.paints_glass)?;
+        if self.paints_glass {
+            return self.paint_glass(canvas, lens);
+        }
+        if let Some(scene) = self.scene.take() {
+            std::thread::spawn(move || drop(scene));
+        }
         // Coming up is enough work, unless it is moved at once. A panel that goes away keeps its rim.
         let is_there = self.openness() == 1.0 || matches!(self.drag, Some(Drag::Window(_)));
         let is_shown = is_there && unsafe { IsWindowVisible(self.window) }.as_bool();
@@ -944,12 +961,51 @@ impl App {
         Ok(())
     }
 
+    /// The same without the compositor: all of the glass is painted.
+    fn paint_glass(&mut self, canvas: &mut Canvas, lens: Lens) -> win::Result<()> {
+        if let Some(watch) = self.watch.take() {
+            self.watched = None;
+            std::thread::spawn(move || drop(watch));
+        }
+        let place = self.glass_place(lens);
+        let is_there = !self.closing && unsafe { IsWindowVisible(self.window) }.as_bool();
+        let scene = self.scene.get_or_insert_with(Scene::new);
+        if let Some(glass) = scene.follow(place, is_there) {
+            scene.reuse(canvas.show_rim(glass)?);
+        }
+        Ok(())
+    }
+
+    fn glass_place(&self, lens: Lens) -> Place {
+        Place {
+            panel: self.window,
+            shadow: self.shadow.as_ref().map(|shadow| shadow.window),
+            area: self.window_area(),
+            lens,
+            scale: self.scale,
+        }
+    }
+
+    /// Takes over what was painted before there was a panel.
+    pub fn begin_scene(&mut self, begun: Begun) {
+        let lens = self
+            .theme
+            .panel(self.frame.full(), self.settings.glass_tint);
+        let place = self.glass_place(lens);
+        self.scene
+            .get_or_insert_with(Scene::new)
+            .go_on(begun, place);
+    }
+
     /// The panel keeps the rim that it has, until it is watched again.
     fn stop_watching(&mut self) {
         if self.watched.take().is_some()
             && let Some(watch) = &self.watch
         {
             watch.stop();
+        }
+        if let Some(scene) = &mut self.scene {
+            scene.stop();
         }
     }
 
@@ -962,8 +1018,18 @@ impl App {
 
     /// Shows the rim that was painted meanwhile. Nothing else has to be drawn for that.
     pub fn show_rim(&mut self, canvas: &mut Canvas) -> win::Result<()> {
+        if let Some(scene) = &mut self.scene {
+            if scene.has_failed() {
+                // The compositor has to do.
+                (self.paints_glass, self.cannot_paint, self.dirty) = (false, true, true);
+            }
+            if let Some(glass) = scene.next() {
+                scene.reuse(canvas.show_rim(glass)?);
+            }
+            return Ok(());
+        }
         match self.watch.as_ref().and_then(Watch::next) {
-            Some(rim) => canvas.show_rim(rim),
+            Some(rim) => canvas.show_rim(rim).map(|_| ()),
             None => Ok(()),
         }
     }
@@ -1194,6 +1260,9 @@ impl App {
                 if let Some(watch) = &self.watch {
                     watch.hurry();
                 }
+                if let Some(scene) = &self.scene {
+                    scene.hurry();
+                }
                 if paste::is_target(window) {
                     self.went_to.retain(|other| *other != window);
                     self.went_to.push(window);
@@ -1201,6 +1270,8 @@ impl App {
             }
             Event::Activated => {
                 self.dirty = was_dirty || self.theme.glass;
+                // There may be another number of screens.
+                self.paints_glass = Scene::is_possible() && !self.cannot_paint;
                 self.keep_time(true);
                 if let Some(shadow) = &mut self.shadow {
                     shadow.follow();
@@ -2975,6 +3046,7 @@ pub mod tests {
             };
             let window = create_window(area).unwrap();
             let mut app = glass_app("app-forget-page", window);
+            app.paints_glass = false;
             unsafe {
                 SetWindowLongPtrW(window, GWLP_WNDPROC, asking_proc as *const () as isize);
             }

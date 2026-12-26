@@ -18,6 +18,7 @@ mod list;
 mod live;
 mod loader;
 mod look;
+mod magnifier;
 mod motion;
 mod optics;
 mod options;
@@ -26,6 +27,7 @@ mod preview;
 mod recent;
 mod record;
 mod sample;
+mod scene;
 mod search;
 #[cfg(test)]
 mod shades;
@@ -68,6 +70,7 @@ use canvas::{Canvas, Tools, rect};
 use desktop::Screen;
 use frame::MINIMUM;
 use live::Painter;
+use scene::Scene;
 
 /// Posted by the loader when something it was asked for is ready.
 pub const LOADED: u32 = WM_APP + 2;
@@ -177,7 +180,12 @@ fn show_panel(arguments: Arguments) -> Result<()> {
     );
     let _ = tell_size.send(size);
     let look = theme::Theme::new(&settings);
-    let rim = look.glass.then(|| {
+    let begun = (look.glass && Scene::is_possible()).then(|| {
+        let lens = look.panel(whole, settings.glass_tint);
+        // Before the panel covers it.
+        std::thread::spawn(move || Scene::begin(&lens, area, scale).ok())
+    });
+    let rim = (look.glass && begun.is_none()).then(|| {
         let lens = look.panel(whole, settings.glass_tint);
         std::thread::spawn(move || {
             // Before the panel covers it.
@@ -203,6 +211,9 @@ fn show_panel(arguments: Arguments) -> Result<()> {
         app.begin_on(painter);
         rim
     });
+    if let Some(begun) = begun.and_then(|begun| begun.join().ok()?) {
+        app.begin_scene(begun);
+    }
     app.draw(&mut canvas)?;
     if let Some(rim) = rim {
         canvas.show_rim(rim)?;

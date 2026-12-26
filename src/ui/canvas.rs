@@ -304,11 +304,19 @@ pub enum Backdrop {
 /// The panel as a piece of glass. What is behind it comes from the compositor of Windows, the bent rim
 /// from `live`, and the lines around it are drawn with everything that lies on it.
 struct Sheet {
-    look: (Lens, (u32, u32), f32),
+    look: (Lens, (u32, u32), f32, bool),
     /// Without it, the glass is as opaque as anything else.
     blur: Option<Blur>,
+    /// All of the glass is painted and shown like the rim, so nothing else is behind it.
+    is_painted: bool,
     rim: Option<Border>,
     lines: Bitmap,
+}
+
+impl Sheet {
+    fn is_see_through(&self) -> bool {
+        self.blur.is_some() || self.is_painted
+    }
 }
 
 /// Where the rim of a panel of glass is shown, below everything that is drawn.
@@ -851,7 +859,7 @@ impl Canvas {
             let shape = Shape::Under(sheet.lines.clone());
             self.add_within(shape, self.transform, clip, clip, None);
         };
-        if sheet.blur.is_none() {
+        if !sheet.is_see_through() {
             return add(all);
         }
         // Most of the panel is further inside.
@@ -914,8 +922,9 @@ impl Canvas {
         Ok(())
     }
 
-    /// Makes the panel a piece of glass that lies on the desktop, or stops that.
-    pub fn set_panel(&mut self, lens: Option<&Lens>) -> Result<()> {
+    /// Makes the panel a piece of glass that lies on the desktop, or stops that. If it `is_painted`, all
+    /// of it is given to [`show_rim`](Self::show_rim) right after this, and only its rim otherwise.
+    pub fn set_panel(&mut self, lens: Option<&Lens>, is_painted: bool) -> Result<()> {
         let Some(lens) = lens else {
             if let Some(Border { visual, .. }) = self.sheet.take().and_then(|sheet| sheet.rim) {
                 unsafe {
@@ -927,7 +936,7 @@ impl Canvas {
             self.stills.clear();
             return Ok(());
         };
-        let look = (*lens, self.size, self.scale);
+        let look = (*lens, self.size, self.scale, is_painted);
         let before = self.sheet.take();
         if before.as_ref().is_some_and(|sheet| sheet.look == look) {
             self.sheet = before;
@@ -936,10 +945,13 @@ impl Canvas {
         if self.glass.is_none() {
             self.glass = Some(Pipeline::new(&self.device)?);
         }
-        let (blur, rim) = before.map_or_else(
-            || (Blur::new(self.window).ok(), None),
-            |sheet| (sheet.blur, sheet.rim),
-        );
+        let (blur, rim) = before.map_or((None, None), |sheet| (sheet.blur, sheet.rim));
+        // Nobody would see it, but it would cost time all the same.
+        let blur = if is_painted {
+            None
+        } else {
+            blur.or_else(|| Blur::new(self.window).ok())
+        };
         let shape = blur::Shape {
             size: self.size,
             radius: lens.radius * self.scale,
@@ -956,11 +968,16 @@ impl Canvas {
         };
         let blur = blur.and_then(set);
         // Without the compositor there is nothing to see through it.
-        let opacity = if blur.is_some() { 0.0 } else { 1.0 };
+        let opacity = if blur.is_some() || is_painted {
+            0.0
+        } else {
+            1.0
+        };
         let color = paint_veil(lens, opacity, self.scale, self.size);
         self.sheet = Some(Sheet {
             look,
             blur,
+            is_painted,
             rim: None,
             lines: self.create_bitmap(&color)?,
         });
@@ -970,38 +987,39 @@ impl Canvas {
             if let Some(sheet) = &mut self.sheet {
                 sheet.rim = Some(border);
             }
-            self.show_rim(fitted)?;
+            if !is_painted {
+                self.show_rim(fitted)?;
+            }
         }
         Ok(())
     }
 
-    /// Shows the rim of the panel of glass, whatever is drawn on it.
-    pub fn show_rim(&mut self, rim: Rim) -> Result<()> {
+    /// Shows the rim of the panel of glass, whatever is drawn on it. Returns the one before.
+    pub fn show_rim(&mut self, rim: Rim) -> Result<Option<Rim>> {
         let size = self.size;
         // It was painted before the size has changed.
         if rim.size != size {
-            return Ok(());
+            return Ok(None);
         }
-        let Some(sheet) = self.sheet.as_mut().filter(|sheet| sheet.blur.is_some()) else {
-            return Ok(());
+        let Some(sheet) = self.sheet.as_mut().filter(|sheet| sheet.is_see_through()) else {
+            return Ok(None);
         };
         unsafe {
             let is_new = sheet
                 .rim
                 .as_ref()
                 .is_none_or(|border| border.shown.size != size);
+            let mut before = None;
             let border = match sheet.rim.take() {
-                Some(border) => {
+                Some(mut border) => {
                     if is_new {
                         let (format, flags) = (DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
                         border
                             .swap_chain
                             .ResizeBuffers(0, size.0, size.1, format, flags)?;
                     }
-                    Border {
-                        shown: rim,
-                        ..border
-                    }
+                    before = Some(std::mem::replace(&mut border.shown, rim));
+                    border
                 }
                 None => {
                     let swap_chain = create_swap_chain(&self.factory, &self.device, size)?;
@@ -1035,22 +1053,21 @@ impl Canvas {
             let areas: Vec<RECT> = if is_new {
                 vec![whole(size)]
             } else {
-                border.shown.sides.iter().map(|(area, _)| *area).collect()
+                let sides = border.shown.sides.iter().map(|(area, _)| *area);
+                sides.filter(|area| !is_empty(*area)).collect()
             };
             present(&border.swap_chain, &areas, size)?;
             if is_new {
                 self.composition.Commit()?;
             }
             sheet.rim = Some(border);
-            Ok(())
+            Ok(before)
         }
     }
 
     /// Whether what is behind the panel can be seen in it.
     pub fn is_see_through(&self) -> bool {
-        self.sheet
-            .as_ref()
-            .is_some_and(|sheet| sheet.blur.is_some())
+        self.sheet.as_ref().is_some_and(Sheet::is_see_through)
     }
 
     /// How glass would be drawn now.
@@ -2708,7 +2725,7 @@ mod tests {
             color: Color::hex(0x285ac8),
             ..Lens::CLEAR
         };
-        canvas.set_panel(Some(&panel)).unwrap();
+        canvas.set_panel(Some(&panel), false).unwrap();
         let button = Lens {
             area: rect(50.0, 40.0, 60.0, 30.0),
             radius: 15.0,
