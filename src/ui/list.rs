@@ -20,6 +20,7 @@ use super::look::{
 };
 use super::motion::{FAST, GENTLE, SMOOTH};
 use super::table::LIST_ROW;
+use super::tags::tag_terms;
 use super::widgets::{GROOVE, MARGIN, OPENS, Tab, draw_dot, keys_width};
 use crate::image::Pixels;
 use crate::store::{Entry, Hue, Kind};
@@ -58,8 +59,6 @@ const LEAST_NAME: f32 = 90.0;
 const MOST_TAG: f32 = 110.0;
 const LEAST_TAG: f32 = 40.0;
 const BETWEEN_TAGS: f32 = 4.0;
-/// Space for the number of tags that are not shown.
-const MORE_TAGS: f32 = 18.0;
 
 /// What stands below the content of an entry, in this order.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -201,6 +200,11 @@ struct Label {
     is_found: bool,
 }
 
+/// Space for the number of tags that are not shown.
+fn more_width(hidden: usize) -> f32 {
+    11.0 + 7.0 * hidden.to_string().len() as f32
+}
+
 /// How wide tags with these widths are side by side.
 fn whole_width(widths: &[f32]) -> f32 {
     widths.iter().sum::<f32>() + BETWEEN_TAGS * widths.len().saturating_sub(1) as f32
@@ -210,7 +214,7 @@ fn whole_width(widths: &[f32]) -> f32 {
 fn least_width(widths: &[f32]) -> f32 {
     let first = widths.first().map_or(0.0, |width| width.min(LEAST_TAG));
     let others = if widths.len() > 1 {
-        BETWEEN_TAGS + MORE_TAGS
+        BETWEEN_TAGS + more_width(widths.len() - 1)
     } else {
         0.0
     };
@@ -221,7 +225,7 @@ fn least_width(widths: &[f32]) -> f32 {
 fn fit_tags(widths: &[f32], space: f32) -> Vec<f32> {
     for count in (1..=widths.len()).rev() {
         let others = if count < widths.len() {
-            BETWEEN_TAGS + MORE_TAGS
+            BETWEEN_TAGS + more_width(widths.len() - count)
         } else {
             0.0
         };
@@ -1497,6 +1501,7 @@ impl App {
     /// The tags of an entry. Those that were searched for are first, where they are always seen.
     fn labels(&self, canvas: &mut Canvas, entry: &Entry) -> Vec<Label> {
         let mut labels = Vec::new();
+        let terms = tag_terms(&self.terms);
         for tag in self.tags.iter().filter(|tag| entry.tags.contains(&tag.id)) {
             let text = format!("#{}", tag.name);
             // A long name ends with a whole letter, which leaves less than there is space for.
@@ -1506,7 +1511,7 @@ impl App {
                 tag: tag.id,
                 width,
                 hue: tag.hue,
-                is_found: !find_terms(&text, &self.terms).is_empty(),
+                is_found: !find_terms(&text, &terms).is_empty(),
                 text,
             });
         }
@@ -1559,7 +1564,7 @@ impl App {
         }
         let hidden = labels.len() - widths.len();
         if hidden > 0 {
-            let area = rect(x, line.y, MORE_TAGS, line.height);
+            let area = rect(x, line.y, more_width(hidden), line.height);
             let names: Vec<&str> = labels[widths.len()..]
                 .iter()
                 .map(|label| label.text.as_str())
@@ -1925,6 +1930,10 @@ mod tests {
         assert_eq!(fit_tags(&widths, least_width(&widths)), [LEAST_TAG]);
         assert_eq!(fit_tags(&widths[..1], 45.0), [45.0]);
         assert_eq!(least_width(&[30.0]), 30.0);
+        // Two digits need more space than one.
+        let many = [50.0; 12];
+        assert_eq!(fit_tags(&many, 72.0), [43.0]);
+        assert_eq!(fit_tags(&many, least_width(&many)), [LEAST_TAG]);
         assert!(fit_tags(&[], 100.0).is_empty() && least_width(&[]) == 0.0);
     }
 

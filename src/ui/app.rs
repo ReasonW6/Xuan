@@ -32,7 +32,7 @@ use super::sample::Samples;
 use super::scene::{Begun, Place, Scene};
 use super::search::{self, Hit, Searcher};
 use super::sites::{self, Emblem, Interest};
-use super::tags::clean_name;
+use super::tags::{clean_name, tag_terms};
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
 use super::{CARET_BLINK, Event, KeyPress, TIMER_CARET, TIMER_TIP, apply_material};
@@ -204,6 +204,10 @@ pub struct App {
     pub search: Field,
     /// What was typed in the menu of tags.
     pub tag_search: Field,
+    /// Whether the input method is working on something.
+    composes: bool,
+    /// A menu has used the space key, whose character still follows.
+    drops_space: bool,
     /// The words in it, in lower case.
     pub terms: Vec<String>,
     /// The first of `shown` that was only found because of the program it comes from.
@@ -371,6 +375,8 @@ impl App {
             filter: Filter::All,
             search: Field::default(),
             tag_search: Field::default(),
+            composes: false,
+            drops_space: false,
             terms: Vec::new(),
             from_sources: None,
             shown: Vec::new(),
@@ -471,6 +477,7 @@ impl App {
             .retain(|id| self.entries.iter().any(|entry| entry.id == *id));
         self.update_shown();
         self.select_again(selected);
+        self.close_lost_menu();
         Ok(())
     }
 
@@ -771,6 +778,7 @@ impl App {
         let tags: HashMap<i64, String> = tags
             .map(|tag| (tag.id, format!("#{}", tag.name.to_lowercase())))
             .collect();
+        let tag_terms = tag_terms(&self.terms);
         let (mut shown, mut others) = (Vec::new(), Vec::new());
         for (index, entry) in self.entries.iter().enumerate() {
             if !is_visible(entry) {
@@ -786,7 +794,7 @@ impl App {
                 let mut names = entry.tags.iter().filter_map(|tag| tags.get(tag));
                 preview.contains(term)
                     || hit.is_some_and(|hit| hit.words[place])
-                    || names.any(|name| name.contains(term))
+                    || names.any(|name| name.contains(&tag_terms[place]))
             };
             let source = entry.source.and_then(|id| self.sources.get(&id));
             let source = source.map_or_else(String::new, |source| source.name.to_lowercase());
@@ -1278,15 +1286,26 @@ impl App {
             Event::WheelAcross(notches) => self.move_across(notches * 96.0),
             Event::Key(press) => self.key(press),
             Event::KeyUp => {}
-            Event::Character(unit) => self.edit(|field| field.unit(unit)),
-            Event::Committed(text) => self.edit(|field| {
-                field.composition.clear();
-                field.insert(&text)
-            }),
-            Event::Composition(text) => self.edit(|field| {
-                field.composition = text;
-                Edit::Moved
-            }),
+            Event::Character(unit) => {
+                let drops_space = std::mem::take(&mut self.drops_space);
+                if !(drops_space && unit == u16::from(b' ')) {
+                    self.edit(|field| field.unit(unit));
+                }
+            }
+            Event::Committed(text) => {
+                self.composes = false;
+                self.edit(|field| {
+                    field.composition.clear();
+                    field.insert(&text)
+                });
+            }
+            Event::Composition(text) => {
+                self.composes = !text.is_empty();
+                self.edit(|field| {
+                    field.composition = text;
+                    Edit::Moved
+                });
+            }
             Event::Deactivated => {
                 if self.is_left() && matches!(self.view, View::List | View::Preview) {
                     self.close();
@@ -1684,8 +1703,20 @@ impl App {
         if self.focus.is_some_and(|focus| limits.contains(&focus)) {
             self.apply_limits();
         }
+        // Its text would go to what has the focus now.
+        self.stop_composing();
         self.focus = focus;
         self.caret_visible = true;
+    }
+
+    pub fn stop_composing(&mut self) {
+        if !std::mem::take(&mut self.composes) {
+            return;
+        }
+        if let Some(field) = self.focus.and_then(|focus| self.field(focus)) {
+            field.composition.clear();
+        }
+        super::cancel_composition(self.window);
     }
 
     pub fn edit(&mut self, change: impl FnOnce(&mut Field) -> Edit) {
@@ -1722,7 +1753,10 @@ impl App {
         if self.options.recording.is_some() {
             return self.record_shortcut(press);
         }
-        if self.menu.is_some() {
+        self.drops_space = false;
+        if let Some(menu) = &self.menu {
+            // It would be typed into what the menu opens.
+            self.drops_space = key == VK_SPACE && !menu.has_field();
             return self.menu_press(press);
         }
         if self.dialog.is_some() {
@@ -2115,6 +2149,8 @@ impl App {
                     .set_member(group, id, !member)
                     .and_then(|()| self.load());
                 self.report(result);
+                // It can be back in a list that shows only this group.
+                self.select_entry(id);
                 self.refresh_menu();
             }
             Action::TagsMenu(id) => self.open_tags_menu(id),
@@ -4170,6 +4206,16 @@ pub mod tests {
         })
     }
 
+    fn held(key: VIRTUAL_KEY) -> Event {
+        let Event::Key(press) = press(key, false) else {
+            unreachable!()
+        };
+        Event::Key(KeyPress {
+            repeated: true,
+            ..press
+        })
+    }
+
     /// Types into the field that has the focus, and confirms it.
     fn name_it(app: &mut App, name: &str) {
         app.handle(Event::Committed(name.to_owned()));
@@ -4205,6 +4251,7 @@ pub mod tests {
             };
             assert_eq!(find("命令"), [written, tagged]);
             assert_eq!(find("#命"), [tagged]);
+            assert_eq!(find("＃命"), [tagged]);
             // Every word can be found somewhere else.
             assert_eq!(find("#命令 CLIPPY"), [tagged]);
             assert!(find("#clippy").is_empty());
@@ -4343,6 +4390,171 @@ pub mod tests {
             assert_eq!(tags_of(&app, id), ["工作日"]);
             app.close_menu();
             assert_eq!((app.view, app.focus), (View::Preview, None));
+        });
+    }
+
+    #[test]
+    fn the_mouse_takes_nothing_from_the_keys_in_the_menu_of_tags() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-mouse", window);
+            let mut canvas = hidden_canvas();
+            let id = add_text(&mut app, "cargo clippy", 2);
+            app.draw(&mut canvas).unwrap();
+            app.handle(press(VK_T, true));
+            app.handle(Event::Committed("work".to_owned()));
+            app.draw(&mut canvas).unwrap();
+            let field = app.anchor_of(&Action::Edit(Focus::Tag));
+            for place in [(5.0, 5.0), (field.x + 9.0, field.y + 9.0)] {
+                app.handle(Event::MouseMove(place.0, place.1));
+                app.draw(&mut canvas).unwrap();
+            }
+            app.handle(press(VK_RETURN, false));
+            assert_eq!(tags_of(&app, id), ["work"]);
+        });
+    }
+
+    #[test]
+    fn a_menu_closes_when_its_entry_is_cleaned_up() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-lost", window);
+            let other = add_text(&mut app, "other", 1);
+            for is_told in [true, false] {
+                let id = add_text(&mut app, "cargo clippy", 2);
+                app.perform(Action::TagsMenu(id));
+                app.handle(Event::Committed("work".to_owned()));
+                app.store.delete(&[id]).unwrap();
+                app.handle(if is_told {
+                    Event::Refresh
+                } else {
+                    press(VK_RETURN, false)
+                });
+                assert!(app.menu.is_none() && app.focus == Some(Focus::Search));
+                assert_eq!(app.toast.is_none(), is_told);
+                assert!(app.store.tags().unwrap().is_empty());
+            }
+            // Others stay open.
+            app.perform(Action::EntryMenu(other));
+            app.handle(Event::Refresh);
+            assert!(app.menu.is_some());
+        });
+    }
+
+    #[test]
+    fn a_key_that_is_held_acts_once_in_a_menu() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-held", window);
+            let id = add_text(&mut app, "cargo clippy", 2);
+            app.perform(Action::TagsMenu(id));
+            name_it(&mut app, "work");
+            app.handle(held(VK_RETURN));
+            assert_eq!(tags_of(&app, id), ["work"]);
+
+            // The next menu does not take it for its own either.
+            let hue = app.tags[0].hue;
+            app.handle(press(VK_RIGHT, false));
+            app.handle(held(VK_RIGHT));
+            assert_eq!(app.tags[0].hue, hue);
+            app.handle(press(VK_RIGHT, false));
+            assert_eq!(app.tags[0].hue, hue.neighbor(1));
+            app.close_menu();
+            for key in [VK_APPS, VK_DOWN, VK_RETURN] {
+                app.handle(press(key, false));
+            }
+            app.handle(held(VK_RETURN));
+            assert_eq!(app.focus, Some(Focus::Tag));
+            assert_eq!(tags_of(&app, id), ["work"]);
+        });
+    }
+
+    #[test]
+    fn a_space_that_chooses_an_item_is_not_typed() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-space", window);
+            add_text(&mut app, "cargo clippy", 2);
+            let space = |app: &mut App| {
+                app.handle(press(VK_SPACE, false));
+                app.handle(Event::Character(u16::from(b' ')));
+            };
+            app.handle(press(VK_APPS, false));
+            app.handle(press(VK_DOWN, false));
+            space(&mut app);
+            assert_eq!(app.focus, Some(Focus::Tag));
+            assert!(app.tag_search.is_empty());
+            // In the field it is one.
+            app.handle(Event::Committed("a".to_owned()));
+            space(&mut app);
+            assert_eq!(app.tag_search.text(), "a ");
+        });
+    }
+
+    #[test]
+    fn an_entry_stays_chosen_when_its_tag_is_back() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-chosen", window);
+            let ids = ["a", "b", "c", "d"].map(|text| add_text(&mut app, text, 2));
+            for id in ids {
+                give_tag(&mut app, id, "work");
+            }
+            app.perform(Action::OnlyTag(app.tags[0].id));
+            app.select_entry(ids[1]);
+            assert!(app.selected > 0);
+            app.handle(press(VK_T, true));
+            app.handle(press(VK_RETURN, false));
+            assert_eq!(app.shown.len(), 3);
+            app.handle(press(VK_RETURN, false));
+            assert_eq!(app.selected_entry().unwrap().id, ids[1]);
+        });
+    }
+
+    #[test]
+    fn what_is_being_composed_does_not_go_to_another_field() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-composing", window);
+            let id = add_text(&mut app, "cargo clippy", 2);
+            app.perform(Action::TagsMenu(id));
+            app.handle(Event::Composition("gong".to_owned()));
+            assert!(app.composes && app.tag_search.composition == "gong");
+            app.perform(Action::CloseMenu);
+            assert!(!app.composes && app.tag_search.composition.is_empty());
+            assert!(app.search.composition.is_empty());
+        });
+    }
+
+    #[test]
+    fn the_field_is_seen_again_with_the_first_of_many_tags() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-many", window);
+            let mut canvas = hidden_canvas();
+            let id = add_text(&mut app, "cargo clippy", 2);
+            for number in 0..25 {
+                app.store.add_tag(&format!("tag {number}")).unwrap();
+            }
+            app.load().unwrap();
+            app.perform(Action::TagsMenu(id));
+            app.draw(&mut canvas).unwrap();
+            app.handle(press(VK_UP, false));
+            assert!(app.menu.as_ref().unwrap().scroll > 0.0);
+            app.handle(press(VK_DOWN, false));
+            assert_eq!(app.menu.as_ref().unwrap().scroll, 0.0);
+        });
+    }
+
+    #[test]
+    fn a_tag_that_was_typed_can_be_changed_with_the_keys() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-typed", window);
+            let id = add_text(&mut app, "cargo clippy", 2);
+            app.store.add_tag("work").unwrap();
+            app.load().unwrap();
+            app.perform(Action::TagsMenu(id));
+            app.handle(Event::Committed("wor".to_owned()));
+            // Within the text, the key moves the caret.
+            app.handle(press(VK_LEFT, false));
+            app.handle(press(VK_RIGHT, false));
+            assert_eq!(app.focus, Some(Focus::Tag));
+            app.handle(press(VK_RIGHT, false));
+            assert_eq!(app.focus, Some(Focus::Search));
+            assert!(app.menu.is_some());
         });
     }
 

@@ -26,6 +26,15 @@ pub fn clean_name(text: &str) -> String {
     text.trim_start_matches(is_before).trim_end().to_owned()
 }
 
+/// What is searched for in the names of tags. The sign can be typed in full width as well.
+pub fn tag_terms(terms: &[String]) -> Vec<String> {
+    let clean = |term: &String| match term.strip_prefix('＃') {
+        Some(name) => format!("#{name}"),
+        None => term.clone(),
+    };
+    terms.iter().map(clean).collect()
+}
+
 impl App {
     pub fn tag(&self, id: i64) -> Option<&Tag> {
         self.tags.iter().find(|tag| tag.id == id)
@@ -137,14 +146,20 @@ impl App {
         if name.is_empty() {
             return;
         }
-        let tag = self.store.add_tag(&name);
-        let tag = tag.and_then(|tag| {
-            self.store.set_tagged(tag, entry, true)?;
+        let tag = self.store.has_entry(entry).and_then(|is_there| {
+            // Without the entry there would be a tag that nothing has.
+            let tag = is_there.then(|| self.store.add_tag(&name)).transpose()?;
+            if let Some(tag) = tag {
+                self.store.set_tagged(tag, entry, true)?;
+            }
             self.load()?;
-            Ok(tag)
+            tag.ok_or_else(|| "这个条目已经不在了".into())
         });
         match tag {
-            Ok(tag) => self.go_on_after(tag),
+            Ok(tag) => {
+                self.select_entry(entry);
+                self.go_on_after(tag);
+            }
             Err(error) => self.report(Err(error)),
         }
     }
@@ -155,6 +170,8 @@ impl App {
         let result = self.store.set_tagged(tag, entry, !tagged);
         let result = result.and_then(|()| self.load());
         self.report(result);
+        // It can be back in a list that shows only what has this tag.
+        self.select_entry(entry);
         self.go_on_after(tag);
     }
 
@@ -163,6 +180,7 @@ impl App {
     fn go_on_after(&mut self, tag: i64) {
         let is_open = self.focus == Some(Focus::Tag);
         if is_open && !self.tag_search.is_empty() {
+            self.stop_composing();
             self.tag_search = Field::default();
             self.refresh_menu();
             self.choose_first_item();

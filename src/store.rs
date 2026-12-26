@@ -973,6 +973,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn has_entry(&self, id: i64) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM entry WHERE id = ?1)";
+        Ok(self.database.query_row(sql, [id], |row| row.get(0))?)
+    }
+
     pub fn set_tagged(&self, tag: i64, entry: i64, tagged: bool) -> Result<()> {
         let sql = if tagged {
             // The entry may have been cleaned up meanwhile.

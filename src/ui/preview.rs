@@ -516,6 +516,12 @@ fn list_files(files: Vec<ListedFile>) -> Body {
     Body::Files(files, folder)
 }
 
+/// Whether a time leaves out its hours for the tags beside it, given both widths of it. It does not
+/// if there is no space for them even then.
+fn takes_day((time, day): (f32, f32), tags: f32, space: f32) -> bool {
+    time > space || (time + tags > space && day + tags <= space)
+}
+
 pub fn format_size(bytes: i64) -> String {
     let bytes = bytes as f64;
     match bytes {
@@ -766,8 +772,9 @@ impl App {
         let mut time = describe_time(copied, now);
         let day = describe_day(copied, now);
         let tags = self.space_for_tags(canvas, entry);
-        let width = canvas.layout(&time, Style::Caption, 1000.0, 1).width;
-        if width + tags > line.width && !day.is_empty() {
+        let mut width = |text: &str| canvas.layout(text, Style::Caption, 1000.0, 1).width;
+        let widths = (width(&time), width(&day));
+        if !day.is_empty() && takes_day(widths, tags, line.width) {
             time = day;
         }
         let width = canvas.text(&time, Style::Caption, line, Align::Start, theme.tertiary);
@@ -1152,6 +1159,14 @@ fn notations(color: Color) -> [(&'static str, String); 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_gets_shorter_only_if_that_helps() {
+        let takes_day = |tags, space| takes_day((127.0, 92.0), tags, space);
+        assert!(!takes_day(47.0, 174.0) && takes_day(47.0, 173.0));
+        assert!(takes_day(47.0, 139.0) && !takes_day(47.0, 138.0));
+        assert!(!takes_day(0.0, 127.0) && takes_day(0.0, 126.0));
+    }
     use crate::clipboard::Content;
     use crate::win::test_dir;
 

@@ -581,6 +581,17 @@ fn place_input_method(window: HWND, caret: Option<canvas::Rect>, scale: f32) {
     }
 }
 
+/// Ends what the input method is working on, without taking its text.
+fn cancel_composition(window: HWND) {
+    unsafe {
+        let context = ImmGetContext(window);
+        if !context.is_invalid() {
+            let _ = ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            let _ = ImmReleaseContext(window, context);
+        }
+    }
+}
+
 fn composition_text(window: HWND, kind: IME_COMPOSITION_STRING) -> String {
     unsafe {
         let context = ImmGetContext(window);

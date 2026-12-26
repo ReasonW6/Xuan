@@ -219,10 +219,13 @@ impl Menu {
     /// Scrolls to the chosen item.
     fn reveal(&mut self) {
         if let Some(selected) = self.selected {
-            let top: f32 = self.items[..selected].iter().map(MenuItem::height).sum();
+            let before = &self.items[..selected];
+            let top: f32 = before.iter().map(MenuItem::height).sum();
+            // What is above the first item, such as the field, is seen with it.
+            let is_first = before.iter().all(|item| item.action.is_none());
             self.scroll = self
                 .scroll
-                .min(top)
+                .min(if is_first { 0.0 } else { top })
                 .max(top + ITEM + 2.0 * MENU_PADDING - self.visible);
         }
     }
@@ -581,6 +584,14 @@ impl App {
         }
     }
 
+    /// The entry whose menu is open can be cleaned up meanwhile.
+    pub fn close_lost_menu(&mut self) {
+        let owner = self.menu.as_ref().and_then(|menu| menu.owner);
+        if owner.is_some_and(|id| self.entry(id).is_none()) {
+            self.close_menu();
+        }
+    }
+
     /// The items are not the same as before.
     pub fn choose_first_item(&mut self) {
         if let Some(menu) = &mut self.menu {
@@ -866,12 +877,14 @@ impl App {
         }
         if self.interactive && self.mouse != menu.mouse {
             menu.mouse = self.mouse;
-            menu.selected = (0..rows.len()).find(|index| {
+            let under = (0..rows.len()).find(|index| {
                 // Each color has its own light.
                 let item = &menu.items[*index];
                 let is_item = item.action.is_some() && item.hues.is_none();
                 is_item && self.is_over(canvas, rows[*index])
             });
+            // What is typed is for the chosen item, wherever the mouse is.
+            menu.selected = under.or(menu.selected.filter(|_| menu.has_field()));
         }
 
         // One highlight for all items, which glides from one to the next.
@@ -1015,10 +1028,11 @@ impl App {
         let item = menu.selected.and_then(|index| menu.items.get(index));
         let more = item.and_then(|item| item.more.clone());
         let hues = item.and_then(|item| item.hues);
-        let (has_field, is_typing) = (menu.has_field(), !self.tag_search.is_empty());
+        let has_field = menu.has_field();
         if has_field && !self.tag_search.composition.is_empty() {
             return;
         }
+        let is_at_end = !self.tag_search.can_delete_forward();
         match (press.key, hues, more) {
             // The key that has opened it.
             (VK_T, ..) if has_field && press.control => {
@@ -1026,15 +1040,20 @@ impl App {
                     self.close_menu();
                 }
             }
+            // A key that is held would undo what it has just done, or go on in the next menu.
+            (VK_RETURN, ..) | (VK_LEFT | VK_RIGHT, Some(_), _) if press.repeated => {}
+            (VK_SPACE, ..) if press.repeated && !has_field => {}
             (VK_LEFT, Some((tag, hue)), _) => {
                 self.perform(Action::PaintTag(tag, hue.neighbor(-1)));
             }
             (VK_RIGHT, Some((tag, hue)), _) => {
                 self.perform(Action::PaintTag(tag, hue.neighbor(1)));
             }
-            (VK_RIGHT, _, Some(more)) if !is_typing => {
-                self.perform(more);
-                self.choose_first_item();
+            (VK_RIGHT, _, Some(more)) if is_at_end => {
+                if !press.repeated {
+                    self.perform(more);
+                    self.choose_first_item();
+                }
             }
             (VK_UP | VK_DOWN | VK_RETURN | VK_ESCAPE, ..) => self.menu_key(press.key),
             _ if has_field => self.edit_key(press),
