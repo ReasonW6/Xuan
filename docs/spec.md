@@ -85,7 +85,7 @@ Windows 剪贴板历史工具。术语见 [GLOSSARY.md](../GLOSSARY.md)，技术
 - 材质：云母（标准、Alt）、亚克力和液态玻璃，默认云母。可调着色浓度，可选浅色、深色或跟随系统，修改后立即生效。主题和材质的选项都带预览图，材质的预览图随主题和着色浓度变化。
 - 界面自行设计，不照搬 Windows 控件，也不使用系统的主题色。以中性灰为底，只用一种淡雅的蓝色，用于选中项、主要按钮、链接和鼠标所在的图标；其他图标为灰色，统一用圆头的细线条。除液态玻璃外全部平涂，不用渐变和光晕。黄色只用于收藏，红色只用于删除和出错。
 - 动效由开发者设计，要求精致、克制、流畅；跟随系统的"动画效果"开关。
-- 液态玻璃的外观和动效与 [Liquid Glass UI](https://liquidglass.onemorethink.dev/docs) 一致，做法见 [ADR 0004](adr/0004-liquid-glass-on-a-desktop-picture.md) 、[ADR 0007](adr/0007-only-draw-what-changes.md) 和 [ADR 0008](adr/0008-glass-painted-as-a-whole.md)：
+- 液态玻璃的外观和动效与 [Liquid Glass UI](https://liquidglass.onemorethink.dev/docs) 一致，做法见 [ADR 0004](adr/0004-liquid-glass-on-a-desktop-picture.md)、[ADR 0007](adr/0007-only-draw-what-changes.md) 和 [ADR 0008](adr/0008-glass-painted-as-a-whole.md)：
   - 整个面板是一块玻璃，模糊并折射下面的桌面，边缘有高光；按钮、输入框、菜单、对话框和提示消息是面板上的玻璃，折射下面的内容。圆角更大，控件两端为半圆，蓝色更鲜明。
   - 着色浓度决定桌面透过来多少，单独记住，默认 60%。深色时最低也保留一部分着色，让白字在明亮的桌面上仍能看清。
   - 鼠标靠近时高光转向鼠标；按下时玻璃鼓起并从按下处发光，按住拖动会像橡皮筋一样被拉长。

@@ -10,14 +10,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
+use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::desktop::Screen;
 use super::glass::{Lens, is_empty, overlap};
 use super::live::{Painter, Rim};
-use super::magnifier::{Magnifier, Session};
+use super::magnifier::{MOST_HIDDEN, Magnifier, Session};
 use super::{BELOW, screen_around};
+use crate::paste::is_shown;
 use crate::win::Result;
 
 /// From one picture to the next while something below the panel changes or the panel moves, while
@@ -39,9 +41,8 @@ const REST: Duration = Duration::from_millis(100);
 const MARGIN: i32 = 160;
 /// Pictures get larger in such steps, as another size takes long.
 const STEP: i32 = 64;
-/// How often in a row it may fail to take one, and how long to wait after that. While Windows asks for
-/// permission on a screen of its own, for example, none can be taken.
-const TRIES: u32 = 20;
+/// How long it may fail to take one before the compositor has to do, and how long to wait after each time.
+const PATIENCE: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(250);
 
 /// Where the panel is, and how it is made.
@@ -371,7 +372,7 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
     let mut done: Option<(Place, u64)> = None;
     let mut source = RECT::default();
     let mut changed = Instant::now();
-    let mut failures = 0;
+    let mut failed: Option<Instant> = None;
     loop {
         let start = Instant::now();
         let (place, is_moving) = {
@@ -414,14 +415,18 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
         };
         let picture = match look(&session, used, source, &hidden_for(&place, source)) {
             Ok(picture) => picture,
-            Err(error) if failures == TRIES => return Err(error),
-            Err(_) => {
-                failures += 1;
+            Err(error) => {
+                // While Windows asks for permission or the screen is locked, that says nothing.
+                let since = failed.filter(|_| is_desktop_shown()).unwrap_or(start);
+                if since.elapsed() > PATIENCE {
+                    return Err(error);
+                }
+                failed = Some(since);
                 wait(Some(PAUSE));
                 continue;
             }
         };
-        failures = 0;
+        failed = None;
         let is_new = picture.is_some();
         let mut old = None;
         let (number, screen) = {
@@ -444,6 +449,8 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
         }
         if is_moving {
             changed = start;
+            // The panel is painted elsewhere meanwhile, so it shows something else by now.
+            done = None;
             if is_new {
                 tell(place.panel);
             }
@@ -507,7 +514,31 @@ fn look<'a>(
     let Some(magnifier) = used else {
         unreachable!("made above");
     };
-    magnifier.look(area, hidden)
+    let result = magnifier.look(area, hidden);
+    if result.is_err() {
+        // Nobody knows what it would show the next time.
+        *used = None;
+    }
+    result
+}
+
+/// Whether the screen shows the desktop of the user, and not one that belongs to Windows.
+fn is_desktop_shown() -> bool {
+    let name = |desktop: HDESK| unsafe {
+        let mut name = [0u16; 64];
+        let (to, size) = (Some(name.as_mut_ptr().cast()), size_of_val(&name) as u32);
+        GetUserObjectInformationW(HANDLE(desktop.0), UOI_NAME, to, size, None).ok()?;
+        Some(name)
+    };
+    unsafe {
+        let shown = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS);
+        shown.is_ok_and(|shown| {
+            let own = GetThreadDesktop(GetCurrentThreadId()).ok().and_then(name);
+            let is_own = own.is_some() && name(shown) == own;
+            let _ = CloseDesktop(shown);
+            is_own
+        })
+    }
 }
 
 /// The same as [`paint`], but nothing if the glass still looks as it did, unless it is in another place.
@@ -534,7 +565,10 @@ fn hidden_for(place: &Place, area: RECT) -> Vec<HWND> {
     unsafe {
         while let Ok(above) = GetWindow(window, GW_HWNDPREV) {
             let mut covered = RECT::default();
-            let is_seen = IsWindowVisible(above).as_bool()
+            if windows.len() == MOST_HIDDEN {
+                break;
+            }
+            let is_seen = is_shown(above)
                 && GetWindowRect(above, &mut covered).is_ok()
                 && !is_empty(overlap(covered, area));
             if is_seen && !windows.contains(&above) {

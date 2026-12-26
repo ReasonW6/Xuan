@@ -22,6 +22,9 @@ thread_local! {
     static TAKEN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Windows refuses to leave out more windows than this.
+pub const MOST_HIDDEN: usize = 24;
+
 /// What a thread needs before it can have a [`Magnifier`], once and until it ends.
 pub struct Session(());
 
@@ -115,21 +118,23 @@ impl Magnifier<'_> {
         }
     }
 
-    /// Takes a picture of an area without the windows in `hidden`. Returns nothing if it is the same as
+    /// Takes a picture of an area without the windows in `hidden`, of which there are at most
+    /// [`MOST_HIDDEN`]. Returns nothing if it is the same as
     /// the last one.
     pub fn look(&mut self, area: RECT, hidden: &[HWND]) -> Result<Option<Arc<Screen>>> {
         let is_same = self.area == area && self.hidden == hidden;
         unsafe {
             if self.hidden != hidden {
-                self.hidden = hidden.to_vec();
-                let (count, windows) = (self.hidden.len() as i32, self.hidden.as_mut_ptr());
-                MagSetWindowFilterList(self.window, MW_FILTERMODE_EXCLUDE, count, windows).ok()?;
+                let mut windows = hidden.to_vec();
+                let (count, list) = (windows.len() as i32, windows.as_mut_ptr());
+                MagSetWindowFilterList(self.window, MW_FILTERMODE_EXCLUDE, count, list).ok()?;
+                self.hidden = windows;
             }
             if !is_same {
-                self.area = area;
                 // The first picture may still show what was there before.
                 MagSetWindowSource(self.window, area).ok()?;
                 let _ = DwmFlush();
+                self.area = area;
             }
             TAKEN.with_borrow_mut(Vec::clear);
             MagSetWindowSource(self.window, area).ok()?;

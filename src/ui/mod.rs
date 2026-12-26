@@ -258,6 +258,10 @@ fn show_panel(arguments: Arguments) -> Result<()> {
             app.show_rim(&mut canvas)?;
             if app.is_finished() {
                 app.finish();
+                // The threads of the panel may take a moment to end. Until its window is gone, the
+                // background process takes this one for the panel, and does not open another one.
+                drop(canvas);
+                let _ = DestroyWindow(window);
                 return Ok(());
             }
             if CURSOR.replace(app.cursor()) != CURSOR.get() && app.mouse.is_some() {

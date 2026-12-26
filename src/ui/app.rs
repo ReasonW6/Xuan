@@ -922,7 +922,9 @@ impl App {
             if self.shadow.take().is_some() || self.watched.take().is_some() || scene.is_some() {
                 canvas.set_panel(None, false)?;
             }
-            std::thread::spawn(move || drop(scene));
+            if let Some(scene) = scene {
+                std::thread::spawn(move || drop(scene));
+            }
             return Ok(());
         }
         let tint = self.settings.glass_tint;

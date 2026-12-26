@@ -301,11 +301,12 @@ pub enum Backdrop {
     Glass(f32),
 }
 
-/// The panel as a piece of glass. What is behind it comes from the compositor of Windows, the bent rim
-/// from `live`, and the lines around it are drawn with everything that lies on it.
+/// The panel as a piece of glass. All of it comes from `scene`, or what is behind it from the compositor
+/// of Windows and only the bent rim from `live`. The lines around it are drawn with everything that lies
+/// on it.
 struct Sheet {
     look: (Lens, (u32, u32), f32, bool),
-    /// Without it, the glass is as opaque as anything else.
+    /// Without it, glass that is not painted as a whole is as opaque as anything else.
     blur: Option<Blur>,
     /// All of the glass is painted and shown like the rim, so nothing else is behind it.
     is_painted: bool,
@@ -926,11 +927,8 @@ impl Canvas {
     /// of it is given to [`show_rim`](Self::show_rim) right after this, and only its rim otherwise.
     pub fn set_panel(&mut self, lens: Option<&Lens>, is_painted: bool) -> Result<()> {
         let Some(lens) = lens else {
-            if let Some(Border { visual, .. }) = self.sheet.take().and_then(|sheet| sheet.rim) {
-                unsafe {
-                    self.root.RemoveVisual(&visual)?;
-                    self.composition.Commit()?;
-                }
+            if let Some(border) = self.sheet.take().and_then(|sheet| sheet.rim) {
+                self.remove(border)?;
             }
             self.glass = None;
             self.stills.clear();
@@ -945,7 +943,14 @@ impl Canvas {
         if self.glass.is_none() {
             self.glass = Some(Pipeline::new(&self.device)?);
         }
-        let (blur, rim) = before.map_or((None, None), |sheet| (sheet.blur, sheet.rim));
+        let had_all = before.as_ref().map(|sheet| sheet.is_painted);
+        let (blur, mut rim) = before.map_or((None, None), |sheet| (sheet.blur, sheet.rim));
+        // A rim does not cover the middle that was painted before, and nothing behind that is seen.
+        if had_all.is_some_and(|had_all| had_all != is_painted)
+            && let Some(border) = rim.take()
+        {
+            self.remove(border)?;
+        }
         // Nobody would see it, but it would cost time all the same.
         let blur = if is_painted {
             None
@@ -983,15 +988,33 @@ impl Canvas {
         });
         // Until there is a new one, the one before has to do.
         if let Some(border) = rim {
-            let fitted = border.shown.fitted(self.size);
+            let fitted = (!is_painted).then(|| border.shown.fitted(self.size));
             if let Some(sheet) = &mut self.sheet {
                 sheet.rim = Some(border);
             }
-            if !is_painted {
+            if let Some(fitted) = fitted {
                 self.show_rim(fitted)?;
             }
         }
         Ok(())
+    }
+
+    fn remove(&self, border: Border) -> Result<()> {
+        unsafe {
+            self.root.RemoveVisual(&border.visual)?;
+            self.composition.Commit()?;
+        }
+        Ok(())
+    }
+
+    /// What the last rim, or all of the glass, looks like where it is shown.
+    #[cfg(test)]
+    pub fn shown_rim(&self) -> Pixels {
+        let border = self.sheet.as_ref().and_then(|sheet| sheet.rim.as_ref());
+        unsafe {
+            let shown = border.unwrap().swap_chain.GetBuffer(1).unwrap();
+            super::glass::tests::read(&self.device.cast().unwrap(), &shown).unwrap()
+        }
     }
 
     /// Shows the rim of the panel of glass, whatever is drawn on it. Returns the one before.
@@ -2710,6 +2733,49 @@ mod tests {
         assert_eq!((one.width, one.height), (other.width, other.height));
         let differs = one.data.iter().zip(&other.data);
         differs.map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    }
+
+    /// The compositor could not be seen behind it.
+    #[test]
+    fn nothing_stays_of_glass_that_was_painted_as_a_whole() {
+        use super::super::live::Painter;
+        with_private_clipboard(|_| {
+            crate::win::initialize_com();
+            let mut canvas = super::super::app::tests::hidden_canvas();
+            let (width, height) = canvas.size;
+            let settings = crate::settings::Settings {
+                material: crate::settings::Material::Glass,
+                ..Default::default()
+            };
+            let area = rect(0.0, 0.0, width as f32, height as f32);
+            let lens = super::super::theme::Theme::new(&settings).panel(area, 0.6);
+            let desktop = Pixels {
+                width,
+                height,
+                data: vec![90; (width * height * 4) as usize],
+            };
+            let middle = |canvas: &Canvas| {
+                let shown = canvas.shown_rim();
+                let at = ((height / 2 * width + width / 2) * 4) as usize;
+                shown.data[at..at + 4].to_vec()
+            };
+            let mut show = |mut painter: Painter, is_painted: bool| {
+                canvas.set_panel(Some(&lens), is_painted).unwrap();
+                // Both surfaces.
+                for _ in 0..2 {
+                    painter.look(&desktop);
+                    canvas.show_rim(painter.paint()).unwrap();
+                }
+                middle(&canvas)
+            };
+            let all = || Painter::of_all(&lens, 1.0, (width, height));
+            assert_eq!(show(all(), true)[3], 255);
+            let rim = Painter::new(&lens, 1.0, (width, height));
+            assert_eq!(show(rim, false), [0; 4]);
+            assert_eq!(show(all(), true)[3], 255);
+            drop(canvas);
+            blur::end_queue();
+        });
     }
 
     /// A panel with a button of glass on it, as it is shown, without what is behind it.
