@@ -30,6 +30,7 @@ use crate::clipboard::{
 };
 use crate::crypt::Key;
 use crate::image::{self, Pixels};
+use crate::store::backup::Restored;
 use crate::store::{Entry, Kind, Limit, NewEntry, Store};
 use crate::win::{Result, initialize_com};
 
@@ -57,6 +58,12 @@ impl Archive {
         let directory = self.directory.read();
         let directory = directory.unwrap_or_else(|error| error.into_inner());
         work(&Store::open(&directory)?)
+    }
+
+    pub fn change<T>(&self, work: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        let directory = self.directory.read();
+        let directory = directory.unwrap_or_else(|error| error.into_inner());
+        work(&mut Store::open(&directory)?)
     }
 
     /// Waits until nobody reads the history, and keeps it like that while it moves.
@@ -150,6 +157,10 @@ pub enum Request {
 pub enum Done {
     ExplorerRestarted(Result<()>),
     AdminMode(bool, Result<()>),
+    BackedUp(PathBuf, Result<()>),
+    /// What is in there can be restored now.
+    BackupOpened(PathBuf, Result<Store>),
+    Restored(Result<Restored>),
 }
 
 pub enum PictureFile {

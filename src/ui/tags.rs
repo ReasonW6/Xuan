@@ -124,16 +124,6 @@ impl App {
         items
     }
 
-    /// Shows what has a tag, or everything again.
-    pub fn show_only(&mut self, tag: i64) {
-        let filter = if self.filter == Filter::Tag(tag) {
-            Filter::All
-        } else {
-            Filter::Tag(tag)
-        };
-        self.perform(Action::Show(filter));
-    }
-
     /// Another name was typed in the menu of tags.
     pub fn find_tags(&mut self) {
         self.refresh_menu();

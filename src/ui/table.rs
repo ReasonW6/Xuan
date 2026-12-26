@@ -637,7 +637,13 @@ impl App {
     }
 
     /// Whether what is searched for can be seen in the part of a table that an entry shows.
-    pub fn table_shows(&self, canvas: &mut Canvas, table: &Table, width: f32) -> bool {
+    pub fn table_shows(
+        &self,
+        canvas: &mut Canvas,
+        table: &Table,
+        terms: &[String],
+        width: f32,
+    ) -> bool {
         let count = self.table_rows(table);
         let widths = table.widths(canvas, &LIST, width, count);
         table.rows[..count].iter().enumerate().any(|(row, cells)| {
@@ -648,7 +654,7 @@ impl App {
                     return false;
                 };
                 let text = one_line(&cell.text);
-                let found = find_terms(&text, &self.terms);
+                let found = find_terms(&text, terms);
                 found.first().is_some_and(|(_, end)| {
                     let style = table.style(&LIST, row, cell);
                     let layout = canvas.layout(&text, style, column - 2.0 * LIST.beside, 1);
@@ -659,7 +665,7 @@ impl App {
     }
 
     /// The first rows of a table in an entry of the list.
-    pub fn draw_table(&mut self, canvas: &mut Canvas, table: &Table, area: Rect) {
+    pub fn draw_table(&mut self, canvas: &mut Canvas, table: &Table, terms: &[String], area: Rect) {
         let theme = self.theme;
         let count = self.table_rows(table);
         let widths = table.widths(canvas, &LIST, area.width, count);
@@ -686,7 +692,7 @@ impl App {
                         LIST_ROW,
                     );
                     let text = one_line(&cell.text);
-                    let found = find_terms(&text, &self.terms);
+                    let found = find_terms(&text, terms);
                     let style = table.style(&LIST, row, cell);
                     let layout = canvas.layout_with(&text, style, inner.width, 1, &found);
                     let x = match table.numbers[column] {

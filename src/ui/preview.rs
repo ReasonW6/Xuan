@@ -765,9 +765,7 @@ impl App {
                 Some(icon) => canvas.bitmap(&icon, canvas.snap(area), 0.0),
                 None => canvas.icon(Icon::File, SOURCE_ICON, area, theme.icon),
             }
-            if let Some(name) = self.sources.get(&id).map(|source| source.name.clone()) {
-                self.explain(canvas, area.inset(-4.0), name);
-            }
+            self.offer_source(canvas, entry, area.inset(-4.0));
             line.x += SOURCE_ICON + BESIDE_ICON;
             line.width -= SOURCE_ICON + BESIDE_ICON;
         }

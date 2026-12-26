@@ -23,12 +23,14 @@ mod motion;
 mod optics;
 mod options;
 mod overlay;
+mod pinyin;
 mod preview;
 mod recent;
 mod record;
 mod sample;
 mod scene;
 mod search;
+mod several;
 #[cfg(test)]
 mod shades;
 mod sites;

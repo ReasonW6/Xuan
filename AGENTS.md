@@ -52,6 +52,7 @@ cargo fmt
 - 复制内容、来源、分组名等都用 `crypt.rs` 加密后存入，密钥由 DPAPI 保护，所以不能用 SQL 搜索内容；搜索在面板的内存中进行。
 - 是否合并由内容的带密钥指纹决定（`Key::fingerprint`，存在 `entry.hash`，唯一）。算法不能改变，否则旧历史不再合并。历史中已有的图片不重新编码（`clipboard::Draft`），已有的文本不重写。
 - 超过 1 MB 的数据在 `part` 表中分段加密，读取用 `Store::payload`，或用 `Store::read_parts` 逐段处理，见 [ADR 0005](docs/adr/0005-large-content-in-parts.md)。处理大内容时不要多留一份拷贝：内存占用以剪贴板中数据的 2 倍为限，用 `src/bench.rs` 中的基准测试检查。
+- 备份（`store/backup.rs`）就是一份历史，只多一张 `backup` 表，里面是用密码加密的历史密钥，见 [ADR 0009](docs/adr/0009-backup-with-a-password.md)。新增的表或 `Format` 要考虑是否随备份写出和恢复；写进 `entry` 的指纹由 `Content::stored_fingerprint` 按新的密钥重新计算，要和 `into_entry` 一致。
 - 数据库没有迁移机制，表结构只有 `CREATE TABLE IF NOT EXISTS`。
 
 - 来源在收到剪贴板通知时由 `daemon.rs` 的 `source_program` 判断，因为写入剪贴板的辅助程序可能随即退出。很多工具借用剪贴板粘贴后会放回原来的内容，这不是复制。判断规则都在 `trail.rs` 中：`Trail` 记住剪贴板上最近出现过的内容的指纹，包括没有读到的、不记录的（`Seen::is_left_out`）、启动时已有的（`Job::Found`）和 Xuan 自己写的（面板用 `WRITTEN` 告诉后台）。`recorder.rs` 的监听线程只如实上报每次变化，不在那里判断。后台应用（`Place::Behind`）也不会成为已有条目的来源。
@@ -66,6 +67,8 @@ cargo fmt
 - 界面线程处理一次输入不超过 16 毫秒，用 `src/ui/bench.rs` 中的基准测试检查。读取磁盘、网络路径、系统图标和很大的内容等慢操作交给 `loader.rs` 的线程，结果以 `Loaded` 返回。这些线程用 `Archive` 自己打开历史，搬动数据文件夹时要先等它们读完。返回时条目可能已被修改、删除或合并，使用前要检查；图片、文件图标和“已失效”的请求和结果带同一个编号（`App::ticket`），编号不再有人等待的结果直接丢弃。大图和长文本逐个读取，文件图标、访问网络驱动器和保存图片各用单独的线程，都不会让其他请求等待。
 - 预览中的长文本由 `flow.rs` 分块排版，只排到需要的地方，只画看得见的块。各种文字样式的行高固定，所以分块和整份排版逐像素相同；新增样式也要保持这一点。
 - 搜索分两步：预览文字在 `App::choose_shown` 中当场匹配；比预览长的文本由 `search.rs` 的线程查找，每帧最多等它 8 毫秒，没查完时先沿用上一次搜索的结果（`Hit::is_guess`）。
+- 拼音搜索在 `pinyin.rs`，字的读音由 `build.rs` 从 `pinyin` 库压成几张表，运行时不依赖它。用拼音找到的条目，在 `App::terms_in` 中换成内容里真正的文字，所以标记和定位的代码不用知道拼音。
+- 多选在 `several.rs`：`App::marked` 是已选的条目，单击的含义由 `App::meaning_of` 决定。拖出时 `clipboard::drag` 会一直等到松开鼠标，期间的消息照常进队列。没有原文件的图片由 `lend.rs` 写成临时文件，写了之后用 `LENT` 告诉后台到时删除。
 - 为绘制准备的排版和图片放在 `Recent` 中，太多时只丢掉当前这一帧没有用到的。
 - `live.rs` 的 `Painter` 和 `optics.rs` 的 `Glass` 都在处理器上画玻璃，要和 `glass.hlsl` 的 `lens` 和 `lean` 一致；改动着色器或玻璃的参数后运行 `without_shaders`（三个测试）。发布构建为体积优化，不会自动向量化，所以这里手写 SSE2；小函数和闭包也不会内联，所以 `optics.rs` 最里层的计算用宏。玻璃的形状（`optics::Shape`）不能依赖下面的内容，因为它在读回画布之前算好，并留给下一帧用。
 - 面板下面的画面从自己的面板读回（`Painter::look_through`）：屏幕上看到的减去画上去的。因此提交新内容或移动面板之前要用 `Watch::forget_page` 告诉它，之后再用 `show_page`；面板隐藏或缩小之前要用 `Watch::stop`，否则没有面板的画面会被当成面板透出来的。这个线程的优先级较低，界面线程不能等它：像素在它看的时候借给它（`live::Page`），锁里不做费时的事。

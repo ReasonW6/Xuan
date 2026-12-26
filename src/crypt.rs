@@ -16,6 +16,9 @@ const TAG_LENGTH: usize = 16;
 /// How much longer encrypted data is.
 pub const OVERHEAD: usize = NONCE_LENGTH + TAG_LENGTH;
 
+/// What a key is encrypted as.
+const WRAPPED: &[u8] = b"history key";
+
 /// Tells whether two copies are the same without revealing what they are.
 pub type Fingerprint = [u8; 32];
 
@@ -63,6 +66,39 @@ impl Key {
         random(&mut secret)?;
         std::fs::write(path, protect(&secret)?)?;
         Self::new(secret)
+    }
+
+    /// A key that only this password leads to. Making it takes a moment, so that nobody can try
+    /// many passwords.
+    pub fn from_password(password: &str, salt: &[u8], rounds: u64) -> Result<Self> {
+        let mut secret = [0; KEY_LENGTH];
+        unsafe {
+            BCryptDeriveKeyPBKDF2(
+                BCRYPT_HMAC_SHA256_ALG_HANDLE,
+                Some(password.as_bytes()),
+                Some(salt),
+                rounds,
+                &mut secret,
+                0,
+            )
+            .ok()?
+        };
+        Self::new(secret)
+    }
+
+    /// Encrypts this key with another one.
+    pub fn wrap(&self, with: &Self) -> Result<Vec<u8>> {
+        with.encrypt_as(WRAPPED, &self.secret)
+    }
+
+    /// The key that [`Self::wrap`] was called for, if this is the right other one.
+    pub fn unwrap(wrapped: &[u8], with: &Self) -> Result<Self> {
+        let secret = with.decrypt_as(WRAPPED, wrapped)?;
+        Self::new(secret.try_into().map_err(|_| "密钥长度不正确")?)
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.secret == other.secret
     }
 
     /// Output layout: nonce, tag, ciphertext.
@@ -173,7 +209,7 @@ fn cipher_info(
     }
 }
 
-fn random(buffer: &mut [u8]) -> Result<()> {
+pub fn random(buffer: &mut [u8]) -> Result<()> {
     unsafe { BCryptGenRandom(None, buffer, BCRYPT_USE_SYSTEM_PREFERRED_RNG).ok()? };
     Ok(())
 }
@@ -254,6 +290,21 @@ mod tests {
         let sealed = key.encrypt_as(b"one", b"hello").unwrap();
         assert_eq!(key.decrypt_as(b"one", &sealed).unwrap(), b"hello");
         assert!(key.decrypt_as(b"two", &sealed).is_err() && key.decrypt(&sealed).is_err());
+    }
+
+    #[test]
+    fn a_key_can_be_kept_with_a_password() {
+        // The first test vector for PBKDF2 with HMAC-SHA-256 in RFC 7914.
+        let known = Key::from_password("passwd", b"salt", 1).unwrap();
+        assert_eq!(
+            known.secret[..8],
+            [0x55, 0xac, 0x04, 0x6e, 0x56, 0xe3, 0x08, 0x9f]
+        );
+        let key = Key::for_tests();
+        let wrapped = key.wrap(&known).unwrap();
+        assert!(Key::unwrap(&wrapped, &known).unwrap().is_same(&key));
+        let wrong = Key::from_password("Passwd", b"salt", 1).unwrap();
+        assert!(Key::unwrap(&wrapped, &wrong).is_err());
     }
 
     #[test]

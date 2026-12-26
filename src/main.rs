@@ -8,6 +8,7 @@ mod crypt;
 mod daemon;
 mod hint;
 mod image;
+mod lend;
 mod paste;
 mod recorder;
 mod round;

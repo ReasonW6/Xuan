@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+pub mod backup;
+
 use crate::crypt::{Fingerprint, Key, OVERHEAD};
 use crate::win::{Result, now_ms};
 
@@ -105,6 +107,19 @@ pub enum Format {
     Original = 6,
     /// Tells whether the file of a [`Png`](Self::Png) was changed since it was copied.
     Stamp = 7,
+}
+
+impl Format {
+    pub const ALL: [Self; 8] = [
+        Self::Text,
+        Self::Html,
+        Self::Rtf,
+        Self::Png,
+        Self::Files,
+        Self::Thumbnail,
+        Self::Original,
+        Self::Stamp,
+    ];
 }
 
 /// Something that was copied, ready to be recorded.
@@ -971,6 +986,15 @@ impl Store {
         self.database
             .execute("DELETE FROM tag WHERE id = ?1", [tag])?;
         Ok(())
+    }
+
+    /// Makes many changes at once, which takes much less time than one after another, or none of them
+    /// if one fails.
+    pub fn together(&self, change: impl FnOnce() -> Result<()>) -> Result<()> {
+        let behavior = TransactionBehavior::Immediate;
+        let transaction = Transaction::new_unchecked(&self.database, behavior)?;
+        change()?;
+        Ok(transaction.commit()?)
     }
 
     pub fn has_entry(&self, id: i64) -> Result<bool> {

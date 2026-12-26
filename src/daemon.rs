@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::{
@@ -17,6 +18,7 @@ use windows::core::{PCSTR, PCWSTR, Result as WinResult, w};
 use crate::arguments::Arguments;
 use crate::clipboard::Origin;
 use crate::hint::{self, Hint};
+use crate::lend;
 use crate::paste;
 use crate::recorder::{Job, Program, Recorder, Source};
 use crate::settings::{Settings, Shortcut};
@@ -27,6 +29,7 @@ use crate::win::{self, Lock, Result, is_same_path, process_id, process_path};
 
 const TRAY: u32 = WM_APP + 20;
 const TRAY_ID: u32 = 1;
+const TIMER_LENT: usize = 1;
 const ICON: u16 = 1;
 const ICON_PAUSED: u16 = 2;
 
@@ -94,6 +97,7 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
             SUSPEND,
             READ_FORMATS,
             WRITTEN,
+            LENT,
         ];
         for message in messages {
             let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
@@ -118,6 +122,7 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
         if first_run {
             with(|daemon| daemon.show_panel(&[]));
         }
+        clean_lent_files(window);
         win::trim_memory();
 
         let mut message = MSG::default();
@@ -173,6 +178,8 @@ extern "system" fn window_proc(
                 }
             }
         }
+        LENT => clean_lent_files(window),
+        WM_TIMER if wparam.0 == TIMER_LENT => clean_lent_files(window),
         HINT => hint::show(Hint::decode(wparam.0, lparam.0)),
         TRAY => match lparam.0 as u32 {
             WM_LBUTTONUP => {
@@ -217,6 +224,19 @@ extern "system" fn window_proc(
         }
     }
     LRESULT(0)
+}
+
+/// Deletes the files that were lent long ago, and does so again later if there are others.
+fn clean_lent_files(window: HWND) {
+    unsafe {
+        if lend::clean() {
+            // Each one that is lent begins the time anew, so it is long enough for all of them.
+            let time = lend::TIME + Duration::from_secs(60);
+            SetTimer(Some(window), TIMER_LENT, time.as_millis() as u32, None);
+        } else {
+            let _ = KillTimer(Some(window), TIMER_LENT);
+        }
+    }
 }
 
 impl Daemon {

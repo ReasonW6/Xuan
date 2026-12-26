@@ -154,6 +154,11 @@ impl MenuItem {
         }
     }
 
+    #[cfg(test)]
+    pub fn locates(&self) -> bool {
+        matches!(self.action, Some(Action::Locate(_)))
+    }
+
     fn height(&self) -> f32 {
         match (&self.action, self.label.is_empty()) {
             _ if self.is_field => FIELD,
@@ -175,6 +180,8 @@ const TOUCHED: f32 = 4.0;
 pub enum Contents {
     Entry(i64),
     Groups,
+    /// What can be done with several entries that are chosen.
+    Marked,
     /// All tags, for this entry.
     Tags(i64),
     /// One of them, and the entry on which it was chosen.
@@ -293,11 +300,16 @@ fn place_menu(anchor: Rect, align: Align, (width, height): (f32, f32), page: Rec
 pub enum DialogKind {
     /// Optionally puts an entry into the new group.
     NewGroup(Option<i64>),
+    /// Puts all entries that are chosen into it.
+    NewGroupOfMarked,
     RenameGroup(i64),
     DeleteGroup(i64),
     RenameTag(i64),
     DeleteTag(i64),
     ClearHistory,
+    /// Asks for the password of a backup that is written or restored.
+    Backup,
+    Restore,
     /// Whether Xuan takes Win+V or gives it back.
     RestartExplorer(bool),
     /// Whether the panel closes then.
@@ -340,6 +352,14 @@ impl Dialog {
             danger: false,
             needs_control: false,
             field: None,
+        }
+    }
+
+    /// What has to be known before something is typed.
+    pub fn with_message(self, message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            ..self
         }
     }
 
@@ -558,7 +578,7 @@ impl App {
         let owner = match contents {
             Contents::Entry(id) | Contents::Tags(id) => Some(id),
             Contents::Tag(_, entry) => entry,
-            Contents::Groups => None,
+            Contents::Groups | Contents::Marked => None,
         };
         self.open_menu(place, align, owner, Vec::new());
         self.fill_menu(contents);
@@ -599,6 +619,7 @@ impl App {
         let items = match contents {
             Some(Contents::Entry(id)) => self.entry_menu(id),
             Some(Contents::Groups) => self.groups_menu(),
+            Some(Contents::Marked) => self.marked_menu(),
             Some(Contents::Tags(id)) => self.tags_menu(id),
             Some(Contents::Tag(tag, entry)) => self.tag_menu(tag, entry),
             None => return,
@@ -1161,6 +1182,10 @@ impl App {
         let (title, message, confirm) =
             (dialog.title.clone(), dialog.message.clone(), dialog.confirm);
         let (has_field, danger) = (dialog.field.is_some(), dialog.danger);
+        let name = match dialog.kind {
+            DialogKind::Backup | DialogKind::Restore => "密码",
+            _ => "名称",
+        };
         let needs_control = dialog.needs_control;
 
         let goal = f32::from(u8::from(is_open));
@@ -1184,7 +1209,12 @@ impl App {
         let inner = width - 2.0 * PADDING;
         let heading = canvas.layout(&title, Style::Heading, inner, 3);
         let text = canvas.layout(&message, Style::Label, inner, 8);
-        let body = if has_field { 38.0 } else { text.height };
+        let above = if message.is_empty() {
+            0.0
+        } else {
+            text.height + 12.0
+        };
+        let body = if has_field { above + 38.0 } else { text.height };
         let height = PADDING + heading.height + 8.0 + body + 20.0 + BUTTON + PADDING;
         let area = rect(
             (self.frame.width - width) / 2.0,
@@ -1217,11 +1247,10 @@ impl App {
             let x = area.x + PADDING;
             canvas.draw_layout(&heading, x, area.y + PADDING - 2.0, theme.text);
             let y = area.y + PADDING + heading.height + 8.0;
+            canvas.draw_layout(&text, x, y, theme.secondary);
             if has_field {
-                let field = rect(x, y, inner, 38.0);
-                self.draw_field(canvas, Focus::Dialog, field, "名称", (12.0, 12.0));
-            } else {
-                canvas.draw_layout(&text, x, y, theme.secondary);
+                let field = rect(x, y + above, inner, 38.0);
+                self.draw_field(canvas, Focus::Dialog, field, name, (12.0, 12.0));
             }
             let half = (inner - 8.0) / 2.0;
             let button = rect(x, area.bottom() - PADDING - BUTTON, half, BUTTON);

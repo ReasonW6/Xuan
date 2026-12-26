@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 
-use super::app::{Action, App, Filter, Focus, View, is_down};
+use super::app::{Action, App, Filter, Focus, Match, View, is_down};
 use super::canvas::{Align, Bitmap, Canvas, Color, Edge, Rect, Style, rect};
 use super::canvas::{BOTTOM_FADE, MESSAGE_FADE, TOP_FADE};
 use super::edit::can_change;
@@ -38,7 +38,7 @@ const INNER: f32 = 7.0;
 const INSET: f32 = 5.0;
 /// Space between entries.
 const GAP: f32 = 6.0;
-/// Height of the line above entries that were only found because of their source.
+/// Height of the line above entries that were found in another way than those before.
 const HEADING: f32 = 26.0;
 /// Source and time below the content.
 const DETAILS: f32 = 16.0;
@@ -374,6 +374,7 @@ impl App {
     /// begin near what is searched for if it would not be seen otherwise.
     fn look(&self, canvas: &mut Canvas, entry: &Entry) -> Look {
         let (lines, code_lines) = self.frame.most_lines();
+        let terms = self.terms_in(entry.id);
         let hit = self.found.get(&entry.id);
         let passage = hit.and_then(|hit| hit.passage.as_ref());
         let (text, goes_on) = match passage {
@@ -384,8 +385,8 @@ impl App {
             // What was found may only be seen in the words. Nothing was if it only comes from a
             // program with such a name.
             Look::Table(table)
-                if (passage.is_some() || !find_terms(&entry.preview, &self.terms).is_empty())
-                    && !self.table_shows(canvas, &table, self.picture_width()) =>
+                if (passage.is_some() || !find_terms(&entry.preview, terms).is_empty())
+                    && !self.table_shows(canvas, &table, terms, self.picture_width()) =>
             {
                 Look::Text(words(entry))
             }
@@ -397,30 +398,28 @@ impl App {
             }
             Look::Text(whole) => {
                 let whole = fold(&whole, lines as usize);
-                if self.terms.is_empty() {
+                if terms.is_empty() {
                     return Look::Text(whole);
                 }
-                let found = find_terms(&whole, &self.terms);
+                let found = find_terms(&whole, terms);
                 let width = self.text_width();
                 let layout = canvas.layout(&whole, Style::Body, width, lines);
                 if found.first().is_some_and(|(_, end)| *end <= layout.shown) {
                     return Look::Text(whole);
                 }
-                let Some(part) = excerpt(text, &self.terms) else {
+                let Some(part) = excerpt(text, terms) else {
                     return Look::Text(whole);
                 };
                 Look::Text(fold(&with_end(&part, goes_on), lines as usize))
             }
-            Look::Code(code) if !self.terms.is_empty() => {
+            Look::Code(code) if !terms.is_empty() => {
                 let width = self.text_width();
                 let mut fits =
                     |text: &str| canvas.layout(text, Style::Code, 9000.0, 1).width <= width;
-                if code_shows(&code, &self.terms, code_lines as usize, &mut fits) {
+                if code_shows(&code, terms, code_lines as usize, &mut fits) {
                     return Look::Code(code);
                 }
-                Look::Code(
-                    code_excerpt(&with_end(text, goes_on), &self.terms, fits).unwrap_or(code),
-                )
+                Look::Code(code_excerpt(&with_end(text, goes_on), terms, fits).unwrap_or(code))
             }
             Look::Link(site, _) if passage.is_some_and(|passage| passage.is_late) => {
                 Look::Link(site, format!("/...{text}"))
@@ -468,6 +467,18 @@ impl App {
         }
     }
 
+    /// What stands above the entry with this index, if it is the first one that was found in such a
+    /// way.
+    fn section_at(&self, index: usize) -> Option<&'static str> {
+        let mut sections = self.sections.iter();
+        let (_, kind) = sections.find(|(first, _)| *first == index)?;
+        Some(match kind {
+            Match::Written => return None,
+            Match::Spelled => "拼音匹配",
+            Match::Source => "来源应用匹配",
+        })
+    }
+
     fn measured_end(&self) -> f32 {
         self.rows.last().map_or(2.0 - GAP, |row| row.bottom)
     }
@@ -501,7 +512,7 @@ impl App {
                 return;
             }
             let entry = &self.entries[self.shown[index]];
-            let has_heading = self.from_sources == Some(index);
+            let has_heading = self.section_at(index).is_some();
             let top = bottom + GAP + if has_heading { HEADING } else { 0.0 };
             let bottom = top + self.content_height(canvas, entry) + 2.0 * PADDING;
             self.rows.push(Row { top, bottom });
@@ -569,11 +580,17 @@ impl App {
             ("文件", Filter::Files),
             ("收藏", Filter::Favorites),
         ];
+        let marking = self.motion.toggle("marking", self.is_marking(), SMOOTH);
+        if self.is_marking() {
+            return self.draw_marked_bar(canvas, marking);
+        }
         let row = self.frame.tabs();
-        // The last tab stands for all groups and tags and takes the name of the chosen one.
+        // The last tab stands for all groups and tags and takes the name of the chosen one, or of the
+        // program that was chosen.
         let label = match self.filter {
             Filter::Group(group) => self.group_name(group),
             Filter::Tag(tag) => format!("#{}", self.tag_name(tag)),
+            Filter::Source(source) => self.source_name(source),
             _ => "分组".to_owned(),
         };
         // It is a little wider when it is chosen.
@@ -695,6 +712,10 @@ impl App {
                 Filter::Favorites => ("还没有收藏", "点条目上的星标，就会一直保留"),
                 Filter::Group(_) => ("这个分组是空的", "加入这个分组的条目会显示在这里"),
                 Filter::Tag(_) => ("没有带这个标签的条目", "选中条目后按 Ctrl+T 打标签"),
+                Filter::Source(_) => (
+                    "没有来自这个应用的条目",
+                    "在这个应用里复制的内容会出现在这里",
+                ),
             }
         };
         let is_new = self.search.is_empty() && self.filter == Filter::All && !self.settings.paused;
@@ -720,6 +741,7 @@ impl App {
                 Filter::Favorites => Icon::Star,
                 Filter::Group(_) => Icon::Folder,
                 Filter::Tag(_) => Icon::Tag,
+                Filter::Source(_) => Icon::Copy,
             };
             let tile = rect(middle - 24.0, y - 64.0, 48.0, 48.0);
             canvas.fill(tile, 14.0, theme.control);
@@ -744,7 +766,7 @@ impl App {
 
     fn draw_visible_entries(&mut self, canvas: &mut Canvas, scroll: f32) {
         // Without the focus, the panel does not hear when the key is released.
-        let has_numbers = is_down(VK_CONTROL) && self.has_focus();
+        let has_numbers = is_down(VK_CONTROL) && self.has_focus() && !self.is_marking();
         let first_numbered = self.first_numbered();
         let numbers = has_numbers.then_some(first_numbered);
         let numbered = self.shown.iter().skip(first_numbered).take(9);
@@ -792,6 +814,12 @@ impl App {
             canvas.fill(*area, theme.slip, theme.sheet.mix(theme.sheet_hover, hover));
             let line = theme.edge.mix(theme.outline.fade(2.0), hover);
             canvas.stroke(*area, theme.slip, line, 1.0);
+            let is_marked = self.mark_of(entry.id).is_some();
+            let marked = self.motion.toggle(("marked", entry.id), is_marked, FAST);
+            if marked > 0.0 {
+                canvas.fill(*area, theme.slip, theme.chosen.fade(marked));
+                canvas.stroke(*area, theme.slip, theme.ring.fade(marked), 1.0);
+            }
         }
         // One surface for all entries, which glides to the selected one.
         if let Some(row) = self.rows.get(self.selected).filter(|_| !theme.glass) {
@@ -803,8 +831,13 @@ impl App {
                 .motion
                 .follow(("selection height", self.arrangement), height, SMOOTH);
             let surface = slip(self, canvas, top + 10.0 * (1.0 - settled), height);
-            canvas.fill(surface, theme.slip, theme.chosen);
-            canvas.stroke(surface, theme.slip, theme.ring, canvas.crisp(1.4));
+            // Among those that are chosen it only tells where the keys are.
+            let marking = self
+                .motion
+                .toggle("marking list", self.is_marking(), SMOOTH);
+            canvas.fill(surface, theme.slip, theme.chosen.fade(1.0 - marking));
+            let line = canvas.crisp(1.4 + 0.6 * marking);
+            canvas.stroke(surface, theme.slip, theme.ring, line);
         }
         // Glass lies below the entry that it rests on, and above those that it passes.
         let slide = self.slide_selection(canvas, list.y - scroll + 10.0 * (1.0 - settled));
@@ -816,14 +849,15 @@ impl App {
                 .and_then(|first| index.checked_sub(first))
                 .filter(|number| *number < 9)
                 .map(|number| number + 1);
-            if self.from_sources == Some(index) {
+            if let Some(text) = self.section_at(index) {
                 let line = rect(LEFT, area.y - 21.0, self.text_width(), 18.0);
-                let text = "来源应用匹配";
                 canvas.text(text, Style::Caption, line, Align::Start, theme.secondary);
             }
             // One entry at a time has buttons.
-            let has_buttons = index == under_mouse.unwrap_or(self.selected);
+            let has_buttons = index == under_mouse.unwrap_or(self.selected) && !self.is_marking();
             let number = number.map(|number| (number, index == self.selected));
+            let mark = self.mark_of(entry.id).map(|place| (place + 1, true));
+            let number = mark.or(number);
             self.draw_entry(canvas, &entry, area, has_buttons, number);
         }
         if let Some(slide) = &slide {
@@ -845,8 +879,12 @@ impl App {
     }
 
     fn draw_selection(&mut self, canvas: &mut Canvas, slide: &Slide, above: bool) {
+        // Among those that are chosen it only tells where the keys are, in the color of the entry.
+        let selected = self.selected_entry().map(|entry| entry.id);
+        let is_plain = self.is_marking() && selected.is_some_and(|id| self.mark_of(id).is_none());
+        let plain = self.motion.toggle("plain selection", is_plain, SMOOTH);
         let rest = Rest {
-            color: self.theme.chosen,
+            color: self.theme.chosen.mix(self.theme.sheet, plain),
             strength: 0.8,
         };
         let opacity = canvas.opacity;
@@ -874,6 +912,7 @@ impl App {
         number: Option<(usize, bool)>,
     ) {
         let theme = self.theme;
+        let terms = self.terms_in(entry.id).to_vec();
         self.on_click(canvas, area, Action::Paste(entry.id));
 
         let content = rect(
@@ -915,7 +954,7 @@ impl App {
         let mut file = None;
         match self.look(canvas, entry) {
             Look::Text(text) => {
-                let found = find_terms(&text, &self.terms);
+                let found = find_terms(&text, &terms);
                 let width = self.text_width();
                 let lines = self.frame.most_lines().0;
                 let heading = if entry.rich && found.is_empty() {
@@ -940,12 +979,12 @@ impl App {
                 } else if count > lines as usize {
                     extra = format!("{count} 行");
                 }
-                let found = find_terms(&code, &self.terms);
+                let found = find_terms(&code, &terms);
                 canvas.mark(&layout, content.x, content.y, &found, theme.found);
                 canvas.draw_layout(&layout, content.x, content.y, theme.text);
             }
             Look::Table(table) => {
-                self.draw_table(canvas, &table, picture);
+                self.draw_table(canvas, &table, &terms, picture);
                 let (rows, columns) = table.size();
                 extra = if is_cut(entry) {
                     format!("{columns} 列")
@@ -956,14 +995,14 @@ impl App {
             Look::Color(color, text) => {
                 canvas.fill(tile, INNER, color);
                 canvas.stroke(tile, INNER, theme.outline.fade(1.6), 1.0);
-                self.draw_found(canvas, &text, Style::Body, name, theme.text);
+                self.draw_found(canvas, &terms, &text, Style::Body, name, theme.text);
                 line = beside_tile(details);
             }
             Look::Link(site, rest) => {
                 self.draw_site(canvas, &entry.preview, tile, (INNER, Style::Heading));
                 // What was found behind a long site stays visible.
-                let room = match found_word(&rest, &self.terms) {
-                    Some(word) if find_terms(&site, &self.terms).is_empty() => {
+                let room = match found_word(&rest, &terms) {
+                    Some(word) if find_terms(&site, &terms).is_empty() => {
                         let part = format!("...{word}…");
                         let needed = canvas.layout(&part, Style::Body, 5000.0, 1).width;
                         name.width - needed.max(LEAST_NAME).min(name.width * 0.6)
@@ -971,10 +1010,10 @@ impl App {
                     _ => name.width,
                 };
                 let place = rect(name.x, name.y, room, name.height);
-                let width = self.draw_found(canvas, &site, Style::Body, place, theme.text);
+                let width = self.draw_found(canvas, &terms, &site, Style::Body, place, theme.text);
                 let space = rect(name.x + width, name.y, name.width - width, name.height);
                 if space.width > 24.0 {
-                    let rest = shorten_link(&rest, &self.terms, |text| {
+                    let rest = shorten_link(&rest, &terms, |text| {
                         canvas.layout(text, Style::Body, 5000.0, 1).width <= space.width
                     });
                     // The ellipsis of the site stands for both.
@@ -983,7 +1022,7 @@ impl App {
                         Some(rest) if whole > place.width => rest,
                         _ => &rest,
                     };
-                    self.draw_found(canvas, rest, Style::Body, space, theme.tertiary);
+                    self.draw_found(canvas, &terms, rest, Style::Body, space, theme.tertiary);
                 }
                 line = beside_tile(details);
             }
@@ -1004,7 +1043,7 @@ impl App {
                 if is_tile {
                     let color = if missing { theme.tertiary } else { theme.text };
                     if let Some(file) = file.take() {
-                        self.draw_found(canvas, &file, Style::Body, name, color);
+                        self.draw_found(canvas, &terms, &file, Style::Body, name, color);
                     } else {
                         let width = canvas.text("图片 ", Style::Body, name, Align::Start, color);
                         let rest = rect(name.x + width + 4.0, name.y, name.width, name.height);
@@ -1052,15 +1091,16 @@ impl App {
     fn draw_found(
         &self,
         canvas: &mut Canvas,
+        terms: &[String],
         text: &str,
         style: Style,
         area: Rect,
         color: Color,
     ) -> f32 {
-        let text = show_found(text, &self.terms, |text| {
+        let text = show_found(text, terms, |text| {
             canvas.layout(text, style, 5000.0, 1).width <= area.width
         });
-        let found = find_terms(&text, &self.terms);
+        let found = find_terms(&text, terms);
         let layout = canvas.layout_with(&text, style, area.width, 1, &found);
         let y = area.y + (area.height - layout.height) / 2.0;
         canvas.mark(&layout, area.x, y, &found, self.theme.found);
@@ -1282,7 +1322,8 @@ impl App {
         let widths: Vec<f32> = widths.collect();
         let room = name.width - widths.iter().sum::<f32>();
         let space = rect(name.x, name.y, room, name.height);
-        let mut x = name.x + self.draw_found(canvas, &first, Style::Body, space, color);
+        let terms = self.terms_in(entry.id);
+        let mut x = name.x + self.draw_found(canvas, terms, &first, Style::Body, space, color);
         for ((text, style, color), width) in parts.iter().zip(widths) {
             let area = rect(x, name.y, width + 2.0, name.height);
             canvas.text(text, *style, area, Align::Start, *color);
@@ -1386,10 +1427,9 @@ impl App {
         active: f32,
     ) {
         let theme = self.theme;
+        let terms = self.terms_in(entry.id).to_vec();
         // Shown by all entries with a program, so that their texts begin at the same place.
         let icon = entry.source.map(|id| self.source_icon(canvas, id));
-        let source = entry.source.and_then(|source| self.sources.get(&source));
-        let source = source.map_or_else(String::new, |source| source.name.clone());
         let (copied, now) = (local_time(entry.time), local_time(now_ms()));
         let time = describe_time(copied, now);
         let day = describe_day(copied, now);
@@ -1415,7 +1455,7 @@ impl App {
             _ => canvas.layout(text(fact), Style::Caption, 1000.0, 1).width,
         };
         let widths = Fact::ALL.map(|fact| (fact, width(fact)));
-        let is_found = !find_terms(&file, &self.terms).is_empty();
+        let is_found = !find_terms(&file, &terms).is_empty();
         let resting = arrange(&widths, end - area.x, is_found, least_tags);
         // Beside the buttons there may be less space.
         let space = (kept - 1.0).min(end) - area.x;
@@ -1460,7 +1500,7 @@ impl App {
                         Some(icon) => canvas.bitmap(icon, canvas.snap(area), 0.0),
                         None => canvas.icon(Icon::File, SOURCE_ICON, area, theme.icon),
                     }
-                    self.explain(canvas, area.inset(-4.0), source.clone());
+                    self.offer_source(canvas, entry, area.inset(-4.0));
                     continue;
                 }
                 Fact::Mark => {
@@ -1486,10 +1526,10 @@ impl App {
             let mut text = text(place.fact).to_owned();
             let mut found = Vec::new();
             if place.fact == Fact::File {
-                text = show_found(&text, &self.terms, |text| {
+                text = show_found(&text, &terms, |text| {
                     canvas.layout(text, Style::Caption, 5000.0, 1).width <= width
                 });
-                found = find_terms(&text, &self.terms);
+                found = find_terms(&text, &terms);
             }
             let layout = canvas.layout_with(&text, Style::Caption, width, 1, &found);
             canvas.mark(&layout, x, area.y, &found, theme.found);
@@ -1498,10 +1538,31 @@ impl App {
         canvas.opacity = opacity;
     }
 
+    /// Tells which program an entry comes from. A click shows what else does.
+    pub fn offer_source(&mut self, canvas: &Canvas, entry: &Entry, area: Rect) {
+        let Some(id) = entry.source else { return };
+        let is_only = self.filter == Filter::Source(id);
+        let tip = if is_only {
+            "显示全部条目".to_owned()
+        } else {
+            format!("只看 {}", self.source_name(id))
+        };
+        self.explain(canvas, area, tip);
+        // On the page where an entry is changed, a click would leave that.
+        if matches!(self.view, View::List | View::Preview) {
+            self.on_click(canvas, area, Action::OnlySource(id));
+        }
+    }
+
+    pub fn source_name(&self, id: i64) -> String {
+        let source = self.sources.get(&id);
+        source.map_or_else(String::new, |source| source.name.clone())
+    }
+
     /// The tags of an entry. Those that were searched for are first, where they are always seen.
     fn labels(&self, canvas: &mut Canvas, entry: &Entry) -> Vec<Label> {
         let mut labels = Vec::new();
-        let terms = tag_terms(&self.terms);
+        let terms = tag_terms(self.terms_in(entry.id));
         for tag in self.tags.iter().filter(|tag| entry.tags.contains(&tag.id)) {
             let text = format!("#{}", tag.name);
             // A long name ends with a whole letter, which leaves less than there is space for.

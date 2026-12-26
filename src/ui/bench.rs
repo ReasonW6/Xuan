@@ -255,6 +255,50 @@ fn bench_search() {
 /// The first frame of a list with pictures.
 #[test]
 #[ignore]
+fn bench_pinyin() {
+    with_private_clipboard(|window: HWND| {
+        let mut app = plain_app("bench-pinyin", window);
+        // Letters that begin many syllables, so that there is much to try.
+        let words = [
+            "中国", "这是", "高工", "作者", "只能", "计划", "故宫", "，", "左右", "共",
+        ];
+        for index in 0..2000usize {
+            let text = (0..400).map(|place| words[(place * place + index) % words.len()]);
+            let content = Content {
+                text: Some(format!("{index}{}", text.collect::<String>())),
+                ..Default::default()
+            };
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+            let limit = Limit {
+                count: 5000,
+                ..LIMIT
+            };
+            app.store.add(&entry, None, index as i64, limit).unwrap();
+        }
+        app.load().unwrap();
+        let mut canvas = hidden_canvas();
+        draw(&mut app, &mut canvas);
+        for words in ["g.o.n.g", "gongzuojihuax", "zgzszz", "ggggggggggggx"] {
+            app.search = Default::default();
+            app.update_shown();
+            draw(&mut app, &mut canvas);
+            let (mut keys, mut frames) = (Steps::default(), Steps::default());
+            for letter in words.encode_utf16() {
+                keys.step(|| app.handle(Event::Character(letter)));
+                frames.step(|| draw(&mut app, &mut canvas));
+            }
+            println!(
+                "{words}: key {:.1?} at most, {:.1?} on average; frame {:.1?} at most",
+                keys.longest,
+                keys.average(),
+                frames.longest
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore]
 fn bench_list() {
     list("pictures", |app| {
         for index in 0..12 {

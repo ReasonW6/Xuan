@@ -38,6 +38,8 @@ pub const HINT: u32 = WM_APP + 5;
 pub const READ_FORMATS: u32 = WM_APP + 7;
 /// The panel has written something to the clipboard, which the parameters tell as `trail::Marks`.
 pub const WRITTEN: u32 = WM_APP + 8;
+/// A picture was lent to another program as a file, which has to be deleted later.
+pub const LENT: u32 = WM_APP + 9;
 /// How long a program gets to make the formats of its copy when somebody waits for them.
 const MAKING: Duration = Duration::from_secs(5);
 

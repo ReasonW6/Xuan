@@ -22,10 +22,11 @@ use super::liquid::{TabRow, Touch};
 use super::list::{ListPicture, Row, Scaled};
 use super::live::{Painter, Watch, Wish};
 use super::loader::{Done, Loaded, Loader, PictureFile, Request};
-use super::look::{Look, has_files, is_picture};
+use super::look::{Look, has_files, is_picture, lowercase};
 use super::motion::{FAST, Motion, SMOOTH, Spring};
 use super::options::{Choice, Options};
 use super::overlay::{Contents, Dialog, DialogKind, LOST, Menu, MenuItem};
+use super::pinyin::{self, is_spelled};
 use super::preview::Preview;
 use super::recent::Recent;
 use super::sample::Samples;
@@ -41,6 +42,7 @@ use crate::clipboard::{self, Content};
 use crate::hint::Hint;
 use crate::image::Pixels;
 use crate::settings::Settings;
+use crate::store::backup;
 use crate::store::{Entry, Format, Group, Hue, Kind, Source, Store, Tag, Usage};
 use crate::trail::Marks;
 use crate::win::now_ms;
@@ -65,6 +67,19 @@ pub enum Filter {
     Favorites,
     Group(i64),
     Tag(i64),
+    /// What was copied from this program.
+    Source(i64),
+}
+
+/// How an entry was found. The best ones are first in the list, and the others have a line above
+/// them that tells why they are there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Match {
+    Written,
+    /// Some of what was typed is Pinyin.
+    Spelled,
+    /// Only the program it comes from has such a name.
+    Source,
 }
 
 /// So many decoded pictures of the list are kept while others are visible.
@@ -118,6 +133,24 @@ pub enum Action {
     TagMenu(i64, Option<i64>),
     /// Shows only what has this tag, or everything again.
     OnlyTag(i64),
+    /// Shows only what comes from this program, or everything again.
+    OnlySource(i64),
+    /// Shows an entry among all others, with what was copied before and after it.
+    Locate(i64),
+    /// Chooses an entry together with others, or not any more.
+    Mark(i64),
+    /// The same for everything from the selected entry up to this one.
+    MarkTo(i64),
+    UnmarkAll,
+    /// Pastes all that are chosen at once, as plain text or not.
+    PasteMarked(bool),
+    DeleteMarked,
+    FavoriteMarked,
+    /// What else can be done with them.
+    MarkedMenu,
+    GroupMarked(i64),
+    NewGroupOfMarked,
+    TagMarked(i64),
     /// Makes the tag whose name was typed, for an entry.
     NewTag(i64),
     PaintTag(i64, Hue),
@@ -210,11 +243,17 @@ pub struct App {
     drops_space: bool,
     /// The words in it, in lower case.
     pub terms: Vec<String>,
-    /// The first of `shown` that was only found because of the program it comes from.
-    pub from_sources: Option<usize>,
+    /// The first of `shown` for each way in which entries were found but for the best one.
+    pub sections: Vec<(usize, Match)>,
+    /// The previews of `entries` in lower case, from the first search on.
+    lowered: Vec<String>,
+    /// What stands in an entry instead of the terms, if some of them were found as Pinyin.
+    spelled: HashMap<i64, Vec<String>>,
     /// Indices into `entries` that match filter and search.
     pub shown: Vec<usize>,
     pub selected: usize,
+    /// Several entries that the user has chosen, in this order. They stay while others are shown.
+    pub marked: Vec<i64>,
     pub scroll: f32,
     /// Places of the shown entries, measured as far as needed.
     pub rows: Vec<Row>,
@@ -378,9 +417,12 @@ impl App {
             composes: false,
             drops_space: false,
             terms: Vec::new(),
-            from_sources: None,
+            sections: Vec::new(),
+            lowered: Vec::new(),
+            spelled: HashMap::new(),
             shown: Vec::new(),
             selected: 0,
+            marked: Vec::new(),
             scroll: 0.0,
             rows: Vec::new(),
             numbered: Vec::new(),
@@ -464,8 +506,13 @@ impl App {
         let selected = self.chosen_entry();
         let entries = self.store.entries()?;
         let before = std::mem::replace(&mut self.entries, entries);
+        self.lowered.clear();
         self.forget_copied_again(&before);
         self.keep_copied_again();
+        if self.is_marking() {
+            let there: HashSet<i64> = self.entries.iter().map(|entry| entry.id).collect();
+            self.marked.retain(|id| there.contains(id));
+        }
         self.sources = self.store.sources()?;
         self.groups = self.store.groups()?;
         self.tags = self.store.tags()?;
@@ -739,7 +786,8 @@ impl App {
     /// Lets a key act on the first entry only when it is known which one that is.
     fn find_first(&mut self) {
         let is_open = |app: &Self| {
-            let first = app.shown.first().filter(|_| app.from_sources != Some(0));
+            let is_written = !app.sections.iter().any(|(first, _)| *first == 0);
+            let first = app.shown.first().filter(|_| is_written);
             let before = first.map_or(app.entries.len(), |first| first + 1);
             let mut before = app.entries[..before].iter();
             app.awaited.is_some() && before.any(|entry| app.is_unknown(entry))
@@ -760,6 +808,7 @@ impl App {
     }
 
     fn choose_shown(&mut self) {
+        let deleted: HashSet<(i64, i64)> = self.deleted.iter().copied().collect();
         let is_visible = |entry: &Entry| {
             let filtered = match self.filter {
                 Filter::All => true,
@@ -770,8 +819,9 @@ impl App {
                 Filter::Favorites => entry.favorite,
                 Filter::Group(group) => entry.groups.contains(&group),
                 Filter::Tag(tag) => entry.tags.contains(&tag),
+                Filter::Source(source) => entry.source == Some(source),
             };
-            filtered && !self.deleted.contains(&(entry.id, entry.time))
+            filtered && !deleted.contains(&(entry.id, entry.time))
         };
         // With the sign before them, so that it finds only tags.
         let tags = self.tags.iter();
@@ -779,40 +829,92 @@ impl App {
             .map(|tag| (tag.id, format!("#{}", tag.name.to_lowercase())))
             .collect();
         let tag_terms = tag_terms(&self.terms);
-        let (mut shown, mut others) = (Vec::new(), Vec::new());
+        let can_be_spelled: Vec<bool> = tag_terms.iter().map(|term| is_spelled(term)).collect();
+        let names = self.sources.iter();
+        let has_term = |name: &str, place: usize| {
+            let term = &self.terms[place];
+            name.contains(term) || can_be_spelled[place] && pinyin::find(name, term).is_some()
+        };
+        // Which of the terms are in the names of the programs.
+        let sources: HashMap<i64, Vec<bool>> = names
+            .map(|(id, source)| {
+                let name = source.name.to_lowercase();
+                let places = 0..self.terms.len();
+                (*id, places.map(|place| has_term(&name, place)).collect())
+            })
+            .collect();
+        // Most panels are closed without a search.
+        if self.lowered.is_empty() && !self.terms.is_empty() {
+            let previews = self.entries.iter();
+            self.lowered = previews.map(|entry| lowercase(&entry.preview)).collect();
+        }
+        let mut found: Vec<(Match, usize)> = Vec::new();
+        let mut spelled = HashMap::new();
         for (index, entry) in self.entries.iter().enumerate() {
             if !is_visible(entry) {
                 continue;
             }
             if self.terms.is_empty() {
-                shown.push(index);
+                found.push((Match::Written, index));
                 continue;
             }
-            let preview = entry.preview.to_lowercase();
+            let preview = &self.lowered[index];
             let hit = self.found.get(&entry.id);
-            let has = |(place, term): (usize, &String)| {
-                let mut names = entry.tags.iter().filter_map(|tag| tags.get(tag));
-                preview.contains(term)
+            let names = || entry.tags.iter().filter_map(|tag| tags.get(tag));
+            let source = entry.source.and_then(|source| sources.get(&source));
+            let mut kind = Match::Written;
+            // What stands in the entry for each term, as long as all of them are found.
+            let mut words = Vec::new();
+            for (place, term) in self.terms.iter().enumerate() {
+                if preview.contains(term)
                     || hit.is_some_and(|hit| hit.words[place])
-                    || names.any(|name| name.contains(&tag_terms[place]))
-            };
-            let source = entry.source.and_then(|id| self.sources.get(&id));
-            let source = source.map_or_else(String::new, |source| source.name.to_lowercase());
-            let mut terms = self.terms.iter().enumerate();
-            if terms.clone().all(has) {
-                shown.push(index);
-            } else if terms.all(|(place, term)| has((place, term)) || source.contains(term)) {
-                others.push(index);
+                    || names().any(|name| name.contains(&tag_terms[place]))
+                {
+                    words.push(term.clone());
+                    continue;
+                }
+                let word = Some(&tag_terms[place]).filter(|_| can_be_spelled[place]);
+                let word = word.and_then(|term| {
+                    let found = pinyin::find(preview, term);
+                    found.or_else(|| names().find_map(|name| pinyin::find(name, term)))
+                });
+                if let Some(word) = word {
+                    kind = kind.max(Match::Spelled);
+                    words.push(word.to_owned());
+                } else if source.is_some_and(|has| has[place]) {
+                    kind = Match::Source;
+                    words.push(term.clone());
+                } else {
+                    break;
+                }
             }
+            if words.len() < self.terms.len() {
+                continue;
+            }
+            if words != self.terms {
+                spelled.insert(entry.id, words);
+            }
+            found.push((kind, index));
         }
-        // Entries that only come from a program with such a name are at the end.
-        self.from_sources = (!others.is_empty()).then_some(shown.len());
-        shown.extend(others);
-        self.shown = shown;
+        found.sort_by_key(|(kind, _)| *kind);
+        self.sections = [Match::Spelled, Match::Source]
+            .into_iter()
+            .filter_map(|kind| {
+                let first = found.iter().position(|(other, _)| *other == kind)?;
+                Some((first, kind))
+            })
+            .collect();
+        self.shown = found.into_iter().map(|(_, index)| index).collect();
+        self.spelled = spelled;
         self.locate_found();
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
         self.rows.clear();
         self.numbered.clear();
+    }
+
+    /// What is searched for as it stands in this entry, where that can be read like Pinyin.
+    pub fn terms_in(&self, entry: i64) -> &[String] {
+        self.spelled.get(&entry).unwrap_or(&self.terms)
     }
 
     /// Changes the list without the user, for whom the numbers stay those on the screen.
@@ -834,7 +936,8 @@ impl App {
                 continue;
             }
             let file = self.found.get(&entry.id).and_then(|hit| hit.file.clone());
-            let file = file.or_else(|| search::find_file(&entry.preview, &self.terms));
+            let terms = self.spelled.get(&entry.id).unwrap_or(&self.terms);
+            let file = file.or_else(|| search::find_file(&entry.preview, terms));
             self.found_files.extend(file.map(|file| (entry.id, file)));
         }
     }
@@ -846,6 +949,28 @@ impl App {
         self.entrance += 1;
         self.arrangement += 1;
         self.update_shown();
+    }
+
+    /// Shows only this part of the history, or all of it again.
+    pub fn show_only(&mut self, filter: Filter) {
+        let is_shown = self.filter == filter;
+        self.perform(Action::Show(if is_shown { Filter::All } else { filter }));
+    }
+
+    /// Ends the search and shows where an entry is among all others.
+    fn locate(&mut self, id: i64) {
+        self.search = Field::default();
+        self.perform(Action::Show(Filter::All));
+        self.select_entry(id);
+        // In the middle, because what is around it is what the user looks for.
+        let above = 0.35 * self.frame.list().height;
+        self.anchor = Some((self.selected, -above));
+        self.by_mouse = false;
+    }
+
+    /// Whether the list does not show everything around an entry.
+    fn is_narrowed(&self) -> bool {
+        self.filter != Filter::All || !self.search.is_empty()
     }
 
     pub fn filters(&self) -> Vec<Filter> {
@@ -860,6 +985,8 @@ impl App {
         .into_iter()
         .chain(self.groups.iter().map(|group| Filter::Group(group.id)))
         .chain(self.tags.iter().map(|tag| Filter::Tag(tag.id)))
+        // The way back is the same as from a tag.
+        .chain(Some(self.filter).filter(|filter| matches!(filter, Filter::Source(_))))
         .collect()
     }
 
@@ -1239,8 +1366,24 @@ impl App {
         if let Some(opening) = &mut self.opening {
             opening.follow(&event);
         }
+        if let Some(message) = self.unfinished_work() {
+            match event {
+                Event::Key(_) | Event::MouseDown(..) | Event::Close => {
+                    return self.notify(message);
+                }
+                Event::RightClick(..)
+                | Event::Character(_)
+                | Event::Composition(_)
+                | Event::Committed(_)
+                | Event::OpenSettings => return,
+                _ => {}
+            }
+        }
         match event {
             Event::MouseMove(x, y) => {
+                if let Some(id) = self.pulled_out(x, y) {
+                    return self.drag_out(id);
+                }
                 let before = self.touched();
                 // Windows also reports movements when only the window has changed.
                 let moved = self.mouse != Some((x, y));
@@ -1275,6 +1418,7 @@ impl App {
                 if let Some(action) =
                     pressed.filter(|action| self.action_at(x, y).as_ref() == Some(action))
                 {
+                    let action = self.meaning_of(action, is_down(VK_CONTROL), is_down(VK_SHIFT));
                     self.perform(action);
                 }
             }
@@ -1469,7 +1613,7 @@ impl App {
         }
     }
 
-    fn delete_for_good(&mut self) {
+    pub fn delete_for_good(&mut self) {
         let deleted = std::mem::take(&mut self.deleted);
         if !deleted.is_empty() {
             let _ = self.store.delete_unless_copied(&deleted);
@@ -1541,6 +1685,38 @@ impl App {
         }
     }
 
+    /// The entry that the user begins to drag with this movement.
+    fn pulled_out(&self, x: f32, y: f32) -> Option<i64> {
+        let Some(Action::Paste(id)) = self.pressed else {
+            return None;
+        };
+        // More than the system asks for, because a click with a shaky hand is a paste.
+        let least = 6.0;
+        let (across, down) = (x - self.pressed_at.0, y - self.pressed_at.1);
+        let is_far = across.hypot(down) >= least;
+        (is_far && self.view == View::List && self.menu.is_none()).then_some(id)
+    }
+
+    /// Lets the user drop an entry on another program.
+    fn drag_out(&mut self, id: i64) {
+        self.pressed = None;
+        self.mouse = None;
+        // This may be the last copy, of which the history has only the text so far.
+        system::complete_last_copy();
+        let result = self
+            .dragged(id)
+            .and_then(|content| clipboard::drag(self.window, &content));
+        match result {
+            Ok(true) if !self.is_pinned => self.close(),
+            Ok(true) => self.marked.clear(),
+            // The panel stays for another try, also if a window was in front meanwhile.
+            Ok(false) => unsafe {
+                let _ = SetForegroundWindow(self.window);
+            },
+            Err(error) => self.notify(error.to_string()),
+        }
+    }
+
     fn drag_to(&mut self, x: f32, y: f32) {
         match self.drag {
             Some(Drag::Text(focus)) => self.place_caret(focus, (x, y), true),
@@ -1598,6 +1774,9 @@ impl App {
         // The mouse pointer itself takes some room.
         let pointer = rect(x - 2.0, y - 4.0, 4.0, 8.0);
         match action {
+            Some(Action::Paste(id)) if self.mark_of(id).is_some() => {
+                self.open_contents(Contents::Marked, (pointer, pointer), Align::Start);
+            }
             Some(
                 Action::Paste(id)
                 | Action::EntryMenu(id)
@@ -1868,7 +2047,7 @@ impl App {
             VK_DELETE => !self.search.can_delete_forward(),
             VK_F10 => shift,
             // Numbers are for the entries that have them on the screen, whatever is found later.
-            VK_E | VK_D | VK_P | VK_T => control,
+            VK_E | VK_D | VK_P | VK_T | VK_G => control,
             _ => false,
         };
         if acts_on_entry {
@@ -1876,8 +2055,16 @@ impl App {
         }
         let selected = self.selected_entry().map(|entry| entry.id);
         let composing = !self.search.composition.is_empty();
+        if self.is_marking() && !composing && self.marked_key(press) {
+            return true;
+        }
         match key {
             VK_ESCAPE if !composing => self.close(),
+            VK_UP | VK_DOWN if shift && !composing => self.mark_next(key == VK_DOWN),
+            // The text comes first.
+            VK_A if control && self.search.selected_text() == self.search.text() => {
+                self.mark_all();
+            }
             VK_UP => self.select(self.selected.saturating_sub(1)),
             VK_DOWN => self.select(self.selected + 1),
             VK_PRIOR => self.select(self.selected.saturating_sub(5)),
@@ -1926,6 +2113,11 @@ impl App {
                 }
             }
             VK_Z if control => self.perform(Action::Undo),
+            VK_G if control && !repeated => {
+                if let Some(id) = selected {
+                    self.perform(Action::Locate(id));
+                }
+            }
             VK_APPS => self.open_menu_with_keyboard(),
             VK_F10 if shift => self.open_menu_with_keyboard(),
             VK_LEFT | VK_RIGHT if self.search.is_empty() && !composing => {
@@ -1949,6 +2141,41 @@ impl App {
                 }
             }
             _ => return false,
+        }
+        true
+    }
+
+    /// Keys that act on all entries that are chosen instead of the selected one.
+    fn marked_key(&mut self, press: KeyPress) -> bool {
+        let KeyPress {
+            key,
+            repeated,
+            shift,
+            control,
+            ..
+        } = press;
+        let action = match key {
+            VK_ESCAPE => Action::UnmarkAll,
+            VK_RETURN => Action::PasteMarked(shift),
+            VK_DELETE if !self.search.can_delete_forward() => Action::DeleteMarked,
+            VK_D if control => Action::FavoriteMarked,
+            VK_T if control => Action::MarkedMenu,
+            VK_APPS => Action::MarkedMenu,
+            VK_F10 if shift => Action::MarkedMenu,
+            VK_P if control => {
+                self.pin_marked();
+                return true;
+            }
+            // They have the numbers of their order.
+            VIRTUAL_KEY(0x31..=0x39) if control => return true,
+            _ => return false,
+        };
+        if !repeated {
+            let is_menu = action == Action::MarkedMenu;
+            self.perform(action);
+            if is_menu {
+                self.menu_key(VK_DOWN);
+            }
         }
         true
     }
@@ -2011,7 +2238,7 @@ impl App {
         self.edit(|field| field.key(command, shift, control));
     }
 
-    fn select(&mut self, index: usize) {
+    pub fn select(&mut self, index: usize) {
         self.selected = index.min(self.shown.len().saturating_sub(1));
         self.reveal_selection = true;
         self.by_mouse = false;
@@ -2025,6 +2252,8 @@ impl App {
             _ => matches!(
                 action,
                 Action::ToggleMember(..)
+                    | Action::GroupMarked(_)
+                    | Action::TagMarked(_)
                     | Action::TagsMenu(_)
                     | Action::TagMenu(..)
                     | Action::NewTag(_)
@@ -2093,18 +2322,8 @@ impl App {
                 self.open_entry_menu(id, (self.up_to_margin(button), button), Align::End);
             }
             Action::Delete(id) => {
-                self.delete_for_good();
-                let time = self.entry(id).map(|entry| (id, entry.time));
-                self.deleted.extend(time);
-                self.view = View::List;
-                self.set_focus(Some(Focus::Search));
-                self.update_shown();
-                let until = Instant::now() + Duration::from_millis(4200);
-                self.toast = Some(Toast {
-                    text: "已删除".to_owned(),
-                    undo: true,
-                    until,
-                });
+                self.marked.retain(|marked| *marked != id);
+                self.delete(&[id], "已删除".to_owned());
             }
             Action::Undo => {
                 self.deleted.clear();
@@ -2161,7 +2380,22 @@ impl App {
             }
             Action::TagsMenu(id) => self.open_tags_menu(id),
             Action::TagMenu(tag, entry) => self.turn_menu(Contents::Tag(tag, entry)),
-            Action::OnlyTag(tag) => self.show_only(tag),
+            Action::OnlyTag(tag) => self.show_only(Filter::Tag(tag)),
+            Action::OnlySource(source) => self.show_only(Filter::Source(source)),
+            Action::Locate(id) => self.locate(id),
+            Action::Mark(id) => self.mark(id),
+            Action::MarkTo(id) => self.mark_to(id),
+            Action::UnmarkAll => self.marked.clear(),
+            Action::PasteMarked(plain) => self.paste_marked(plain),
+            Action::DeleteMarked => self.delete_marked(),
+            Action::FavoriteMarked => self.favorite_marked(),
+            Action::MarkedMenu => self.open_marked_menu(),
+            Action::GroupMarked(group) => self.group_marked(group),
+            Action::TagMarked(tag) => self.tag_marked(tag),
+            Action::NewGroupOfMarked => {
+                let kind = DialogKind::NewGroupOfMarked;
+                self.open_dialog(Dialog::with_field(kind, "新建分组", "", "新建"));
+            }
             Action::NewTag(entry) => self.add_typed_tag(entry),
             Action::PaintTag(tag, hue) => self.paint_tag(tag, hue),
             Action::RenameTag(tag) => {
@@ -2224,6 +2458,23 @@ impl App {
         }
     }
 
+    /// Takes entries out of the list. They are gone for good a little later.
+    pub fn delete(&mut self, entries: &[i64], message: String) {
+        self.delete_for_good();
+        let times = self.entries_of(entries).into_iter();
+        let times: Vec<_> = times.map(|entry| (entry.id, entry.time)).collect();
+        self.deleted.extend(times);
+        self.view = View::List;
+        self.set_focus(Some(Focus::Search));
+        self.update_shown();
+        let until = Instant::now() + Duration::from_millis(4200);
+        self.toast = Some(Toast {
+            text: message,
+            undo: true,
+            until,
+        });
+    }
+
     /// Writes to the clipboard, and tells the background process what that is. It has to know when a
     /// tool puts it back after a paste of its own. If it is all of an `entry`, that is known.
     fn write(&self, content: &Content, entry: Option<i64>) -> win::Result<()> {
@@ -2237,7 +2488,7 @@ impl App {
         Ok(())
     }
 
-    fn paste(&mut self, id: i64, plain: bool) {
+    pub fn paste(&mut self, id: i64, plain: bool) {
         // Something large takes a while to read and to decode, and the target needs the focus
         // anyway. Only files are looked for before that, because they often are not there.
         let has_files = self.entry(id).is_some_and(|it| it.kind == Kind::Files);
@@ -2275,7 +2526,15 @@ impl App {
         let is_file = |it: &Entry| matches!(it.kind, Kind::Image | Kind::Files);
         let is_paths = content.text.is_some() && self.entry(id).is_some_and(is_file);
         let entry = (!is_paths).then_some(id);
-        if let Err(error) = self.write(&content, entry) {
+        self.paste_content(&content, entry);
+    }
+
+    /// Puts this on the clipboard and pastes it. If it is all of an `entry`, that is known.
+    pub fn paste_content(&mut self, content: &Content, entry: Option<i64>) {
+        if !self.is_pinned {
+            self.hide();
+        }
+        if let Err(error) = self.write(content, entry) {
             return self.stay(format!("无法写入剪贴板：{error}"));
         }
         self.finished = !self.is_pinned;
@@ -2372,6 +2631,15 @@ impl App {
         if has_files(entry) {
             let show = MenuItem::new("打开所在位置", Action::ShowInFolder(id));
             items.push(show.icon(Icon::Folder));
+        }
+        if self.is_narrowed() {
+            let locate = MenuItem::new("查看前后的条目", Action::Locate(id));
+            items.push(locate.icon(Icon::Search).hint("Ctrl+G"));
+        }
+        let source = self.entry(id).and_then(|entry| entry.source);
+        if let Some(source) = source.filter(|source| self.filter != Filter::Source(*source)) {
+            let label = format!("只看 {}", self.source_name(source));
+            items.push(MenuItem::new(&label, Action::OnlySource(source)).icon(Icon::Preview));
         }
         items.push(MenuItem::separator());
         let tags = MenuItem::new("标签…", Action::TagsMenu(id));
@@ -2472,6 +2740,10 @@ impl App {
             return;
         }
         let (kind, name) = (dialog.kind, name.unwrap_or_default());
+        if kind == DialogKind::Backup && name.chars().count() < backup::SHORTEST_PASSWORD {
+            let least = backup::SHORTEST_PASSWORD;
+            return self.notify(format!("密码至少要 {least} 个字符"));
+        }
         self.close_dialog();
         let result = match kind {
             DialogKind::NewGroup(entry) => {
@@ -2483,6 +2755,14 @@ impl App {
                     }
                 })
             }
+            DialogKind::NewGroupOfMarked => self.store.together(|| {
+                let group = self.store.add_group(&name)?;
+                let mut marked = self.marked.iter();
+                marked.try_for_each(|id| match self.store.has_entry(*id)? {
+                    true => self.store.set_member(group, *id, true),
+                    false => Ok(()),
+                })
+            }),
             DialogKind::RenameGroup(group) => self.store.rename_group(group, &name),
             DialogKind::DeleteGroup(group) => {
                 if self.filter == Filter::Group(group) {
@@ -2501,6 +2781,8 @@ impl App {
                 self.forget_site_icons();
                 self.store.clear()
             }
+            DialogKind::Backup => return self.back_up(name),
+            DialogKind::Restore => return self.open_backup(name),
             DialogKind::RestartExplorer(take) => return self.switch_win_v(take),
             DialogKind::DiscardChanges(close) => return self.discard_changes(close),
         };
@@ -2575,6 +2857,9 @@ impl App {
             Loaded::Task(Done::AdminMode(enabled, result)) => {
                 self.admin_mode_changed(enabled, result)
             }
+            Loaded::Task(Done::BackedUp(file, result)) => self.backed_up(&file, result),
+            Loaded::Task(Done::BackupOpened(file, backup)) => self.backup_opened(file, backup),
+            Loaded::Task(Done::Restored(result)) => self.restored(result),
         }
     }
 
@@ -2605,6 +2890,11 @@ impl App {
     /// An entry became one with another. What the user does with it goes on with that one.
     fn follow(&mut self, gone: i64, kept: i64) {
         self.forget(gone);
+        // Both can be chosen, but it is only one entry now.
+        if self.marked.contains(&kept) {
+            self.marked.retain(|id| *id != gone);
+        }
+        let marked = self.marked.iter_mut().find(|id| **id == gone);
         let selected = self
             .shown
             .get(self.selected)
@@ -2616,7 +2906,7 @@ impl App {
             Some(DialogKind::NewGroup(Some(id))) => Some(id),
             _ => None,
         };
-        for id in [selected, editor, preview, opening, new_group]
+        for id in [marked, selected, editor, preview, opening, new_group]
             .into_iter()
             .flatten()
         {
@@ -4251,7 +4541,7 @@ pub mod tests {
             let mut find = |words: &str| -> Vec<i64> {
                 app.search = Field::with_text(words);
                 app.update_shown();
-                assert!(app.from_sources.is_none());
+                assert!(app.sections.is_empty());
                 let shown = app.shown.iter();
                 shown.map(|index| app.entries[*index].id).collect()
             };
@@ -4261,6 +4551,389 @@ pub mod tests {
             // Every word can be found somewhere else.
             assert_eq!(find("#命令 CLIPPY"), [tagged]);
             assert!(find("#clippy").is_empty());
+        });
+    }
+
+    fn add_from(app: &mut App, program: &str, text: &str, time: i64) -> i64 {
+        let content = Content {
+            text: Some(text.to_owned()),
+            ..Default::default()
+        };
+        let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+        let path = PathBuf::from(format!("C:\\{program}.exe"));
+        let limit = app.settings.limit();
+        let source = Some((path.as_path(), program));
+        let id = app.store.add(&entry, source, time, limit).unwrap();
+        app.load().unwrap();
+        id.unwrap()
+    }
+
+    fn shown(app: &App) -> Vec<i64> {
+        let shown = app.shown.iter();
+        shown.map(|index| app.entries[*index].id).collect()
+    }
+
+    fn find(app: &mut App, words: &str) -> Vec<i64> {
+        app.search = Field::with_text(words);
+        app.update_shown();
+        shown(app)
+    }
+
+    #[test]
+    fn pinyin_finds_what_is_written_in_chinese_below_what_is_written_like_it() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-pinyin", window);
+            let mut canvas = hidden_canvas();
+            let plan = add_from(&mut app, "Word", "下周的工作计划", 2);
+            let letters = add_from(&mut app, "Word", "gzjh is short for it", 3);
+            let chat = add_from(&mut app, "工作计划表", "hello", 4);
+            let tagged = add_from(&mut app, "Word", "cargo test", 5);
+            give_tag(&mut app, tagged, "工作计划");
+
+            assert_eq!(find(&mut app, "gzjh"), [letters, tagged, plan, chat]);
+            assert_eq!(app.sections, [(1, Match::Spelled), (3, Match::Source)]);
+            // It is marked as it stands there.
+            assert_eq!(app.terms_in(plan), ["工作计划"]);
+            assert_eq!(app.terms_in(letters), ["gzjh"]);
+            app.draw(&mut canvas).unwrap();
+            // Each word can be found in its own way.
+            assert_eq!(find(&mut app, "xiazhou 计划"), [plan]);
+            assert_eq!(app.terms_in(plan), ["下周", "计划"]);
+            assert_eq!(find(&mut app, "#gongzuo"), [tagged]);
+            assert!(find(&mut app, "gzjhx").is_empty());
+            assert!(find(&mut app, "").len() == 5 && app.sections.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_click_on_the_program_shows_what_comes_from_it_and_then_everything_again() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-only-source", window);
+            let mut canvas = hidden_canvas();
+            let first = add_from(&mut app, "Word", "one", 2);
+            add_from(&mut app, "Chrome", "two", 3);
+            let last = add_from(&mut app, "Word", "three", 4);
+            let word = app.entry(first).unwrap().source.unwrap();
+            app.draw(&mut canvas).unwrap();
+            let icon = app.anchor_of(&Action::OnlySource(word));
+            let middle = (icon.x + icon.width / 2.0, icon.y + icon.height / 2.0);
+            assert_eq!(
+                app.action_at(middle.0, middle.1),
+                Some(Action::OnlySource(word))
+            );
+
+            app.perform(Action::OnlySource(word));
+            assert_eq!(shown(&app), [last, first]);
+            app.draw(&mut canvas).unwrap();
+            // Keys go on from there to the others.
+            app.handle(press(VK_LEFT, false));
+            assert_eq!(app.filter, Filter::Favorites);
+            app.perform(Action::OnlySource(word));
+            app.perform(Action::OnlySource(word));
+            assert_eq!((app.filter, app.shown.len()), (Filter::All, 4));
+
+            app.perform(Action::OpenPreview(first));
+            app.perform(Action::OnlySource(word));
+            assert!(app.view == View::List && shown(&app) == [last, first]);
+        });
+    }
+
+    #[test]
+    fn what_was_found_can_be_seen_among_what_was_copied_around_it() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-locate", window);
+            let mut canvas = hidden_canvas();
+            let mut ids = Vec::new();
+            for index in 0..40 {
+                ids.push(add_text(
+                    &mut app,
+                    &format!("entry number-{index}"),
+                    2 + index,
+                ));
+            }
+            let has_item = |app: &App| {
+                let items = app.entry_menu(ids[7]);
+                items.len() > app.entry_menu(-1).len() && items.iter().any(MenuItem::locates)
+            };
+            assert!(!has_item(&app));
+            assert_eq!(find(&mut app, "number-7"), [ids[7]]);
+            assert!(has_item(&app));
+            app.handle(press(VK_G, true));
+            assert!(app.search.is_empty() && app.shown.len() == 41);
+            assert_eq!(app.selected_entry().unwrap().id, ids[7]);
+            app.draw(&mut canvas).unwrap();
+            // Others are above and below it.
+            let (list, row) = (app.frame.list(), &app.rows[app.selected]);
+            assert!(row.top - app.scroll > 60.0 && row.top - app.scroll < list.height - 60.0);
+        });
+    }
+
+    fn with_shift(key: VIRTUAL_KEY) -> Event {
+        let Event::Key(press) = press(key, false) else {
+            unreachable!()
+        };
+        Event::Key(KeyPress {
+            shift: true,
+            ..press
+        })
+    }
+
+    fn pasted() -> String {
+        clipboard::read().unwrap().text.unwrap_or_default()
+    }
+
+    #[test]
+    fn a_click_chooses_one_more_entry_only_with_keys_or_while_others_are_chosen() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-meaning", window);
+            let id = app.entries[0].id;
+            let paste = || Action::Paste(id);
+            assert_eq!(app.meaning_of(paste(), false, false), paste());
+            assert_eq!(app.meaning_of(paste(), true, false), Action::Mark(id));
+            assert_eq!(app.meaning_of(paste(), false, true), Action::MarkTo(id));
+            assert_eq!(app.meaning_of(Action::Undo, true, true), Action::Undo);
+            app.perform(Action::Mark(id));
+            assert_eq!(app.meaning_of(paste(), false, false), Action::Mark(id));
+            app.perform(Action::Mark(id));
+            assert!(!app.is_marking());
+            app.perform(Action::OpenPreview(id));
+            assert_eq!(app.meaning_of(paste(), true, false), paste());
+        });
+    }
+
+    #[test]
+    fn several_texts_are_pasted_as_lines_in_the_order_in_which_they_were_chosen() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-several-texts", window);
+            let mut canvas = hidden_canvas();
+            app.is_pinned = true;
+            let first = add_text(&mut app, "first\r\n", 2);
+            let second = add_text(&mut app, "second", 3);
+            let third = add_text(&mut app, "third", 4);
+            app.perform(Action::Mark(third));
+            app.perform(Action::Mark(first));
+            app.draw(&mut canvas).unwrap();
+            // They stay chosen while others are looked for.
+            find(&mut app, "second");
+            app.perform(Action::Mark(second));
+            assert_eq!(app.marked, [third, first, second]);
+            app.handle(press(VK_RETURN, false));
+            assert_eq!(pasted(), "third\r\nfirst\r\nsecond");
+            assert!(!app.is_marking());
+        });
+    }
+
+    #[test]
+    fn keys_choose_neighbors_and_everything() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-several-keys", window);
+            let mut ids: Vec<i64> = (2..6)
+                .map(|time| add_text(&mut app, &format!("text {time}"), time))
+                .collect();
+            ids.reverse();
+            app.select(0);
+            app.handle(with_shift(VK_DOWN));
+            assert_eq!(app.marked, ids[..2]);
+            app.handle(with_shift(VK_DOWN));
+            assert_eq!((app.marked.as_slice(), app.selected), (&ids[..3], 2));
+            app.handle(with_shift(VK_UP));
+            assert_eq!((app.marked.as_slice(), app.selected), (&ids[..2], 1));
+            app.perform(Action::MarkTo(ids[3]));
+            assert_eq!(app.marked, ids[..4]);
+            app.handle(press(VK_ESCAPE, false));
+            assert!(!app.is_marking() && !app.closing);
+
+            // First the words are selected, and only then the entries.
+            find(&mut app, "text");
+            app.handle(press(VK_A, true));
+            assert!(!app.is_marking());
+            app.handle(press(VK_A, true));
+            assert_eq!(app.marked, ids);
+        });
+    }
+
+    #[test]
+    fn everything_that_is_chosen_is_changed_and_deleted_at_once() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-several-changes", window);
+            let mut canvas = hidden_canvas();
+            let [first, second, other] =
+                [2, 3, 4].map(|time| add_text(&mut app, &format!("text {time}"), time));
+            app.store.set_favorite(first, true).unwrap();
+            app.load().unwrap();
+            give_tag(&mut app, other, "工作");
+            app.perform(Action::Mark(first));
+            app.perform(Action::Mark(second));
+            // All of them get what some have already.
+            app.handle(press(VK_D, true));
+            let is_favorite = |app: &App, id| app.entry(id).unwrap().favorite;
+            assert!(is_favorite(&app, first) && is_favorite(&app, second));
+            app.handle(press(VK_D, true));
+            assert!(!is_favorite(&app, first) && !is_favorite(&app, second));
+            app.draw(&mut canvas).unwrap();
+            app.handle(press(VK_T, true));
+            let tag = app.tags[0].id;
+            app.perform(Action::TagMarked(tag));
+            assert!(app.menu.is_some());
+            assert_eq!(tags_of(&app, first), ["工作"]);
+            assert_eq!(tags_of(&app, second), ["工作"]);
+            app.draw(&mut canvas).unwrap();
+            app.perform(Action::NewGroupOfMarked);
+            name_it(&mut app, "发票");
+            let group = app.groups[0].id;
+            let members = |app: &App| -> Vec<i64> {
+                let all = app.entries.iter();
+                let all = all.filter(|entry| entry.groups.contains(&group));
+                all.map(|entry| entry.id).collect()
+            };
+            assert_eq!(members(&app), [second, first]);
+
+            app.handle(press(VK_DELETE, false));
+            assert_eq!(shown(&app).len(), 2);
+            assert_eq!(app.toast.as_ref().unwrap().text, "已删除 2 条");
+            app.handle(press(VK_Z, true));
+            assert_eq!(shown(&app).len(), 4);
+            assert!(!app.is_marking());
+        });
+    }
+
+    #[test]
+    fn pictures_and_files_are_pasted_together_as_files_but_not_with_texts() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-several-files", window);
+            app.is_pinned = true;
+            let file = crate::win::test_dir("app-several-files-source").join("a.txt");
+            std::fs::write(&file, b"a").unwrap();
+            let add = |app: &mut App, content: Content, time: i64| {
+                let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+                let limit = app.settings.limit();
+                let id = app.store.add(&entry, None, time, limit).unwrap();
+                app.load().unwrap();
+                id.unwrap()
+            };
+            let files = Content {
+                files: vec![file.clone()],
+                ..Default::default()
+            };
+            let files = add(&mut app, files, 2);
+            let pixels = Pixels {
+                width: 2,
+                height: 1,
+                data: vec![255; 8],
+            };
+            let picture = picture_from_pixels(pixels, app.store.key()).unwrap();
+            let limit = app.settings.limit();
+            let picture = app.store.add(&picture, None, 3, limit).unwrap().unwrap();
+            app.load().unwrap();
+            let text = add_text(&mut app, "text", 4);
+
+            app.perform(Action::Mark(picture));
+            app.perform(Action::Mark(files));
+            let dragged = app.dragged(files).unwrap().files;
+            app.handle(press(VK_RETURN, false));
+            let pasted = clipboard::read().unwrap().files;
+            assert_eq!(pasted, dragged);
+            assert_eq!(pasted[1], file);
+            let png = std::fs::read(&pasted[0]).unwrap();
+            assert!(png.starts_with(b"\x89PNG"));
+            std::fs::remove_file(&pasted[0]).unwrap();
+
+            app.perform(Action::Mark(text));
+            app.perform(Action::Mark(files));
+            app.handle(press(VK_RETURN, false));
+            let message = &app.toast.as_ref().unwrap().text;
+            assert!(message.starts_with("文字和文件不能一起粘贴"), "{message}");
+            assert_eq!(app.marked.len(), 2);
+            app.handle(with_shift(VK_RETURN));
+            let both = format!("text\r\n{}", file.display());
+            assert_eq!(clipboard::read().unwrap().text, Some(both));
+        });
+    }
+
+    #[test]
+    fn an_entry_is_dragged_only_when_the_mouse_has_moved_far_enough() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-drag-out", window);
+            let mut canvas = hidden_canvas();
+            let id = add_text(&mut app, "text", 2);
+            app.draw(&mut canvas).unwrap();
+            let slip = app.anchor_of(&Action::Paste(id));
+            let (x, y) = (slip.x + 40.0, slip.y + slip.height / 2.0);
+            app.handle(Event::MouseDown(x, y));
+            assert_eq!(app.pressed, Some(Action::Paste(id)));
+            app.handle(Event::MouseMove(x + 3.0, y));
+            assert_eq!(app.pulled_out(x + 3.0, y), None);
+            assert_eq!(app.pulled_out(x, y + 7.0), Some(id));
+            app.handle(Event::MouseMove(x, y + 7.0));
+            // Releasing the button is not a click any more.
+            assert_eq!(app.pressed, None);
+            app.handle(Event::MouseUp(x, y + 7.0));
+            assert!(!app.closing && !app.is_finished());
+
+            // Of one that is not chosen, only that is dragged.
+            let other = add_text(&mut app, "other", 3);
+            let third = add_text(&mut app, "third", 4);
+            app.perform(Action::Mark(third));
+            app.perform(Action::Mark(id));
+            let text = |id: i64| app.dragged(id).unwrap().text.unwrap();
+            assert_eq!(
+                (text(other), text(id)),
+                ("other".into(), "third\r\ntext".into())
+            );
+        });
+    }
+
+    #[test]
+    fn a_backup_is_restored_whole_even_if_the_history_is_full() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-backup", window);
+            let mut canvas = hidden_canvas();
+            let first = add_text(&mut app, "first", 2);
+            give_tag(&mut app, first, "工作");
+            for time in 3..6 {
+                add_text(&mut app, &format!("text {time}"), time);
+            }
+            app.perform(Action::OpenSettings);
+            app.options.page = Page::System;
+            app.draw(&mut canvas).unwrap();
+            let file = crate::win::test_dir("app-backup-file").join("a.xuan");
+            app.set_backup(&file);
+            let kind = DialogKind::Backup;
+            app.open_dialog(Dialog::with_field(kind, "密码", "", "备份").with_message("说明"));
+            name_it(&mut app, "short");
+            assert!(app.dialog.is_some() && !file.exists());
+            app.handle(Event::Committed(" 够长的密码 1".to_owned()));
+            app.draw(&mut canvas).unwrap();
+            app.handle(press(VK_RETURN, false));
+            // Nothing else can be done until that is finished.
+            assert!(app.unfinished_work().is_some());
+            app.draw(&mut canvas).unwrap();
+            app.handle(press(VK_ESCAPE, false));
+            app.handle(Event::Close);
+            assert!(!app.closing && app.view == View::Settings);
+            wait_until(&mut app, |app| app.unfinished_work().is_none());
+            assert!(file.exists() && !app.busy);
+
+            app.store.clear().unwrap();
+            app.settings.max_count = 2;
+            app.save_settings();
+            add_text(&mut app, "new", 7);
+            add_text(&mut app, "newer", 8);
+            app.open_backup("wrong password".to_owned());
+            wait_until(&mut app, |app| app.unfinished_work().is_none());
+            let is_asked =
+                |app: &App| app.dialog.as_ref().map(|it| it.kind) == Some(DialogKind::Restore);
+            assert!(is_asked(&app) && app.entries.len() == 2);
+            app.handle(Event::Committed("short 够长的密码 1".to_owned()));
+            app.handle(press(VK_RETURN, false));
+            wait_until(&mut app, |app| app.unfinished_work().is_none());
+            assert_eq!(app.entries.len(), 7);
+            assert_eq!(app.settings.max_count, 500);
+            let message = &app.toast.as_ref().unwrap().text;
+            assert_eq!(message, "已恢复 5 条");
+            let first = app.entries.iter().find(|entry| entry.preview == "first");
+            let first = first.unwrap().id;
+            assert_eq!(tags_of(&app, first), ["工作"]);
         });
     }
 

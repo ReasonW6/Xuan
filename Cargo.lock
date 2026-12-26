@@ -89,6 +89,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pinyin"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e225f595052d9c46045755be4b8d7950b6d9f3c33e0c0b74ba58f11bbfa8c64b"
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -435,6 +441,7 @@ dependencies = [
 name = "xuan"
 version = "0.9.1"
 dependencies = [
+ "pinyin",
  "rusqlite",
  "windows",
  "windows-core",

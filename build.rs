@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
+use pinyin::ToPinyinMulti;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::core::PCSTR;
@@ -48,6 +50,67 @@ fn main() {
         let code = compile(&source, name, target).unwrap_or_else(|error| panic!("{name}: {error}"));
         std::fs::write(Path::new(&folder).join(format!("{name}.cso")), code).expect("OUT_DIR");
     }
+    std::fs::write(Path::new(&folder).join("readings.rs"), readings()).expect("OUT_DIR");
+}
+
+/// How Chinese characters are read, as tables that are small and need no work at the start. Of a
+/// character with many readings only the most common ones are kept.
+fn readings() -> String {
+    const FIRST: char = '\u{4e00}';
+    const LAST: char = '\u{9fff}';
+    const MOST: usize = 3;
+    let of = |character: char| {
+        let mut readings: Vec<String> = Vec::new();
+        for reading in character.to_pinyin_multi().into_iter().flatten() {
+            // On a keyboard, that letter is a V, but many write a U before an E.
+            let reading = reading.plain().replace('ê', "e");
+            let typed = [reading.replace('ü', "v"), reading.replace("üe", "ue")];
+            for typed in typed {
+                if typed.is_ascii() && !readings.contains(&typed) {
+                    readings.push(typed);
+                }
+            }
+        }
+        readings.truncate(MOST);
+        readings
+    };
+    let all: Vec<Vec<String>> = (FIRST..=LAST).map(of).collect();
+    let syllables: Vec<&String> = all
+        .iter()
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let sets: Vec<&Vec<String>> = all.iter().collect::<BTreeSet<_>>().into_iter().collect();
+    let numbers: Vec<Vec<usize>> = sets
+        .iter()
+        .map(|set| {
+            let number = |reading: &String| syllables.binary_search(&reading).expect("syllable");
+            let nothing = std::iter::repeat_n(syllables.len(), MOST - set.len());
+            set.iter().map(number).chain(nothing).collect()
+        })
+        .collect();
+    let letters: Vec<u32> = sets
+        .iter()
+        .map(|set| {
+            let letter = |reading: &String| 1 << (reading.as_bytes()[0] - b'a');
+            set.iter().map(letter).fold(0, |all, one: u32| all | one)
+        })
+        .collect();
+    let characters: Vec<usize> = all
+        .iter()
+        .map(|set| sets.binary_search(&set).expect("set"))
+        .collect();
+    format!(
+        "static SYLLABLES: [&str; {}] = {syllables:?};\n\
+         static SETS: [[u16; {MOST}]; {}] = {numbers:?};\n\
+         static LETTERS: [u32; {}] = {letters:?};\n\
+         static CHARACTERS: [u16; {}] = {characters:?};\n",
+        syllables.len(),
+        sets.len(),
+        letters.len(),
+        characters.len(),
+    )
 }
 
 /// Compiling them at every start of the panel would take longer than all the rest of it.

@@ -16,10 +16,15 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_SHARE_DELETE, FILE_SHARE_READ, GetDriveTypeW,
 };
+use windows::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::System::Ole::{
+    CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_NONE, OleInitialize,
+};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, SHCreateDataObject, SHDoDragDrop};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, IsWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL,
@@ -638,6 +643,56 @@ fn prepare(content: &Content) -> Result<Vec<(u32, Global)>> {
     Ok(data)
 }
 
+/// Lets the user drop this somewhere, for which a button of the mouse has to be held. Returns
+/// whether a program took it, after the button was released.
+pub fn drag(window: HWND, content: &Content) -> Result<bool> {
+    // It would wait for the mouse of the user.
+    if cfg!(test) {
+        return Ok(false);
+    }
+    unsafe {
+        // Every time, because the panel seldom needs it and starts faster without.
+        OleInitialize(None)?;
+        let object = data_object(content)?;
+        // Moving would delete the files of the user.
+        let effect = SHDoDragDrop(Some(window), &object, None, DROPEFFECT_COPY)?;
+        Ok(effect != DROPEFFECT_NONE)
+    }
+}
+
+/// What a program gets when this is dropped on it.
+fn data_object(content: &Content) -> Result<IDataObject> {
+    let formats = formats();
+    let object: IDataObject = unsafe { SHCreateDataObject(None, None, None)? };
+    for (format, data) in prepare(content)? {
+        // These two are only about the clipboard.
+        if [formats.marker, formats.drop_effect].contains(&format) {
+            continue;
+        }
+        let kind = FORMATETC {
+            cfFormat: format as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 {
+                hGlobal: data.memory,
+            },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        };
+        unsafe {
+            let _ = GlobalUnlock(data.memory);
+            object.SetData(&kind, &medium, true)?;
+        }
+        // The object owns the memory now.
+        std::mem::forget(data);
+    }
+    Ok(object)
+}
+
 fn drop_files(files: &[PathBuf]) -> Vec<u8> {
     // DROPFILES: offset of the list, drop point, non-client flag, wide character flag.
     let mut data = Vec::new();
@@ -692,6 +747,26 @@ impl Content {
 
     pub fn text_fingerprint(text: &str, key: &Key) -> Result<Fingerprint> {
         key.fingerprint(&[text.as_bytes(), b"text"])
+    }
+
+    /// The fingerprint of what the history has of an entry, for a history with another key.
+    pub fn stored_fingerprint(payloads: &[(Format, Vec<u8>)], key: &Key) -> Result<Fingerprint> {
+        let find = |format: Format| {
+            let mut payloads = payloads.iter();
+            payloads.find(|(other, _)| *other == format)
+        };
+        if let Some((_, png)) = find(Format::Png) {
+            return Ok(entry_of_pixels(&image::decode(png)?, key)?.fingerprint);
+        }
+        if let Some((_, file)) = find(Format::Original) {
+            return original_fingerprint(file, &image::decode(file)?, key);
+        }
+        if let Some((_, text)) = find(Format::Text) {
+            return key.fingerprint(&[text, b"text"]);
+        }
+        let (_, files) = find(Format::Files).ok_or("条目没有内容")?;
+        let files = String::from_utf8_lossy(files).to_lowercase();
+        key.fingerprint(&[files.as_bytes(), b"files"])
     }
 
     /// Tells which files these are, whatever is in them.
@@ -765,6 +840,18 @@ impl Content {
         picture_draft(self.png, self.dib, key)
     }
 
+    /// The files of an entry. Of a picture, only if they still are what was copied.
+    pub fn load_files(store: &Store, entry: i64) -> Result<Vec<PathBuf>> {
+        let files = store.payload(entry, Format::Files)?.unwrap_or_default();
+        let files = String::from_utf8_lossy(&files);
+        let files = files.lines().map(PathBuf::from).collect();
+        let original = store.payload(entry, Format::Original)?;
+        if original.is_none() && store.length(entry, Format::Png)?.is_none() {
+            return Ok(files);
+        }
+        unchanged_files(store, entry, files, original.as_deref())
+    }
+
     /// Loads an entry for pasting. `None` if the entry no longer exists.
     pub fn load(store: &Store, entry: i64, plain: bool) -> Result<Option<Self>> {
         let text = |data: Vec<u8>| {
@@ -797,13 +884,8 @@ impl Content {
         content.png = store.payload(entry, Format::Png)?;
         let original = store.payload(entry, Format::Original)?;
         if content.png.is_some() || original.is_some() {
-            // Programs may have used the same name for another picture meanwhile.
-            let stamp = store.payload(entry, Format::Stamp)?;
-            let is_same =
-                |file: &PathBuf| is_unchanged(file, stamp.as_deref(), original.as_deref());
-            if !content.files.iter().all(is_same) {
-                content.files.clear();
-            }
+            let files = std::mem::take(&mut content.files);
+            content.files = unchanged_files(store, entry, files, original.as_deref())?;
         }
         if let Some(original) = original.filter(|_| content.files.is_empty()) {
             if image::has_more_frames(&original) {
@@ -835,6 +917,19 @@ fn listed<'a>(files: &[Cow<'a, str>]) -> Vec<Cow<'a, str>> {
         *last = other.clone();
     }
     listed
+}
+
+/// The files of a picture, or none if programs have used the same name for another one meanwhile.
+fn unchanged_files(
+    store: &Store,
+    entry: i64,
+    files: Vec<PathBuf>,
+    original: Option<&[u8]>,
+) -> Result<Vec<PathBuf>> {
+    let stamp = store.payload(entry, Format::Stamp)?;
+    let is_same = |file: &PathBuf| is_unchanged(file, stamp.as_deref(), original);
+    let are_same = files.iter().all(is_same);
+    Ok(if are_same { files } else { Vec::new() })
 }
 
 /// Whether a file still is as it was when it was copied. Without a stamp and the content, all
@@ -915,13 +1010,18 @@ fn draft_of_pixels(pixels: Pixels, png: Option<Vec<u8>>, key: &Key) -> Result<Dr
 fn original_entry(file: Vec<u8>, key: &Key) -> Result<NewEntry> {
     let pixels = image::decode(&file)?;
     let mut entry = entry_of_pixels(&pixels, key)?;
-    // Animations may begin with the same picture and still be different.
-    if image::has_more_frames(&file) {
-        entry.fingerprint = key.fingerprint(&[&file, b"animation"])?;
-    }
+    entry.fingerprint = original_fingerprint(&file, &pixels, key)?;
     let thumbnail = image::thumbnail(&pixels)?;
     entry.payloads = vec![(Format::Original, file), (Format::Thumbnail, thumbnail)];
     Ok(entry)
+}
+
+fn original_fingerprint(file: &[u8], pixels: &Pixels, key: &Key) -> Result<Fingerprint> {
+    // Animations may begin with the same picture and still be different.
+    if image::has_more_frames(file) {
+        return key.fingerprint(&[file, b"animation"]);
+    }
+    Ok(entry_of_pixels(pixels, key)?.fingerprint)
 }
 
 /// A picture that was made in the panel, for the history.
@@ -1053,6 +1153,60 @@ pub mod tests {
             assert!(is_ours());
             read().unwrap()
         })
+    }
+
+    #[test]
+    fn what_is_dropped_has_the_formats_of_a_paste_but_cannot_be_moved() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        use windows::Win32::System::Ole::ReleaseStgMedium;
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+        }
+        let read = |object: &IDataObject, format: u32| -> Option<Vec<u8>> {
+            let kind = FORMATETC {
+                cfFormat: format as u16,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            unsafe {
+                let mut medium = object.GetData(&kind).ok()?;
+                let memory = medium.u.hGlobal;
+                let start = GlobalLock(memory).cast::<u8>();
+                let data = std::slice::from_raw_parts(start, GlobalSize(memory)).to_vec();
+                let _ = GlobalUnlock(memory);
+                ReleaseStgMedium(&mut medium);
+                Some(data)
+            }
+        };
+        let formats = formats();
+        let text = Content {
+            text: Some("你好".to_owned()),
+            html: Some(b"<b>1</b>".to_vec()),
+            ..Default::default()
+        };
+        let object = data_object(&text).unwrap();
+        let units: Vec<u8> = "你好\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let written = read(&object, CF_UNICODETEXT.0 as u32).unwrap();
+        assert!(written.starts_with(&units));
+        assert!(
+            read(&object, formats.html)
+                .unwrap()
+                .starts_with(b"<b>1</b>")
+        );
+        assert_eq!(read(&object, CF_HDROP.0 as u32), None);
+
+        let files = Content {
+            files: vec!["C:\\a.txt".into(), "C:\\图片.png".into()],
+            cut: true,
+            ..Default::default()
+        };
+        let object = data_object(&files).unwrap();
+        let written = read(&object, CF_HDROP.0 as u32).unwrap();
+        assert!(written.starts_with(&drop_files(&files.files)));
+        assert_eq!(read(&object, formats.drop_effect), None);
+        assert_eq!(read(&object, formats.marker), None);
     }
 
     #[test]
