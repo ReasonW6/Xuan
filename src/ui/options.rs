@@ -51,9 +51,9 @@ const PAGES: [(&str, Page); 4] = [
 ];
 
 /// Keys that work in the panel and what they do.
-const KEYS: [(&[&str], &str); 10] = [
+const KEYS: [(&[&str], &str); 11] = [
     (&["↑", "↓"], "选择"),
-    (&["←", "→"], "切换类型和分组"),
+    (&["←", "→"], "切换类型、分组和标签"),
     (&["Enter"], "粘贴"),
     (&["Shift", "Enter"], "粘贴为纯文本"),
     (&["Ctrl", "1–9"], "按序号粘贴"),
@@ -61,6 +61,7 @@ const KEYS: [(&[&str], &str); 10] = [
     (&["Ctrl", "E"], "修改"),
     (&["Ctrl", "D"], "收藏"),
     (&["Ctrl", "P"], "置顶"),
+    (&["Ctrl", "T"], "标签"),
     (&["Delete"], "删除"),
 ];
 

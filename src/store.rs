@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS member (
     PRIMARY KEY (category, entry)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS member_entry ON member(entry);
+CREATE TABLE IF NOT EXISTS tag (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name BLOB NOT NULL, hue INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tagged (
+    tag INTEGER NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
+    entry INTEGER NOT NULL REFERENCES entry(id) ON DELETE CASCADE,
+    PRIMARY KEY (tag, entry)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS tagged_entry ON tagged(entry);
 CREATE TABLE IF NOT EXISTS pin (
     entry INTEGER PRIMARY KEY REFERENCES entry(id) ON DELETE CASCADE, time INTEGER NOT NULL
 );
@@ -70,7 +79,8 @@ CREATE TABLE IF NOT EXISTS site (
 );
 ";
 
-/// Entries the history limit applies to: neither favorites nor pinned nor in any group.
+/// Entries the history limit applies to: neither favorites nor pinned nor in any group. Tags are
+/// only for finding them again.
 const TEMPORARY: &str = "favorite = 0 AND id NOT IN (SELECT entry FROM member)
     AND id NOT IN (SELECT entry FROM pin)";
 
@@ -132,6 +142,8 @@ pub struct Entry {
     /// copied as a file as well have its path here.
     pub preview: String,
     pub groups: Vec<i64>,
+    /// The oldest tag first.
+    pub tags: Vec<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +157,54 @@ pub struct Source {
 pub struct Group {
     pub id: i64,
     pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tag {
+    pub id: i64,
+    /// Without the sign that is shown before it.
+    pub name: String,
+    pub hue: Hue,
+}
+
+/// The color of a tag, which looks different in the light and in the dark. New tags get them in
+/// this order, in which neighbors are easy to tell apart. The numbers are in the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Hue {
+    Sage = 0,
+    Apricot = 1,
+    Lavender = 2,
+    Teal = 3,
+    Rose = 4,
+    Sky = 5,
+    Sand = 6,
+    Mauve = 7,
+}
+
+impl Hue {
+    pub const ALL: [Self; 8] = [
+        Self::Sage,
+        Self::Apricot,
+        Self::Lavender,
+        Self::Teal,
+        Self::Rose,
+        Self::Sky,
+        Self::Sand,
+        Self::Mauve,
+    ];
+
+    /// The one that the fewest of these tags have, for another one.
+    pub fn for_new(tags: &[Tag]) -> Self {
+        let count = |hue: &Self| tags.iter().filter(|tag| tag.hue == *hue).count();
+        let rarest = Self::ALL.into_iter().min_by_key(count);
+        rarest.unwrap_or(Self::Sage)
+    }
+
+    /// The one that is so many places further on in the row of all.
+    pub fn neighbor(self, distance: isize) -> Self {
+        let count = Self::ALL.len() as isize;
+        Self::ALL[(self as isize + distance).rem_euclid(count) as usize]
+    }
 }
 
 /// What is known about the icon of a site.
@@ -308,8 +368,9 @@ impl Store {
         self.enforce_but_keep(Some(id), limit)
     }
 
-    /// Gives an entry new content. It keeps its place, source, star, pin and groups. If another
-    /// entry already has this content, both become one. Returns `false` if the entry is gone.
+    /// Gives an entry new content. It keeps its place, source, star, pin, groups and tags. If
+    /// another entry already has this content, both become one. Returns `false` if the entry is
+    /// gone.
     pub fn replace(&mut self, id: i64, entry: &NewEntry, limit: Limit) -> Result<bool> {
         if space_of(entry) > limit.bytes {
             return Err("内容超过了历史的占用上限".into());
@@ -495,14 +556,8 @@ impl Store {
 
     /// All entries, newest first, below those that are pinned. Of these the one pinned last is first.
     pub fn entries(&self) -> Result<Vec<Entry>> {
-        let mut groups: HashMap<i64, Vec<i64>> = HashMap::new();
-        let mut statement = self
-            .database
-            .prepare("SELECT entry, category FROM member")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            groups.entry(row.get(0)?).or_default().push(row.get(1)?);
-        }
+        let mut groups = self.by_entry("SELECT entry, category FROM member")?;
+        let mut tags = self.by_entry("SELECT entry, tag FROM tagged ORDER BY tag")?;
         let mut statement = self.database.prepare(
             "SELECT id, kind, entry.time, source, favorite, length, width, height, rich, preview,
                  pin.time IS NOT NULL
@@ -531,9 +586,21 @@ impl Store {
                 rich: row.get(8)?,
                 preview: self.text(row, 9)?,
                 groups: groups.remove(&id).unwrap_or_default(),
+                tags: tags.remove(&id).unwrap_or_default(),
             });
         }
         Ok(entries)
+    }
+
+    /// What a query finds for each entry, which has to be in its first column.
+    fn by_entry(&self, sql: &str) -> Result<HashMap<i64, Vec<i64>>> {
+        let mut found: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut statement = self.database.prepare(sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            found.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        Ok(found)
     }
 
     fn text(&self, row: &rusqlite::Row, column: usize) -> Result<String> {
@@ -846,6 +913,77 @@ impl Store {
         Ok(())
     }
 
+    /// The oldest one first.
+    pub fn tags(&self) -> Result<Vec<Tag>> {
+        let mut statement = self
+            .database
+            .prepare("SELECT id, name, hue FROM tag ORDER BY id")?;
+        let mut rows = statement.query([])?;
+        let mut tags = Vec::new();
+        while let Some(row) = rows.next()? {
+            let hue: i64 = row.get(2)?;
+            tags.push(Tag {
+                id: row.get(0)?,
+                name: self.text(row, 1)?,
+                // A later version may know more of them.
+                hue: Hue::ALL.get(hue as usize).copied().unwrap_or(Hue::Sage),
+            });
+        }
+        Ok(tags)
+    }
+
+    /// Returns the tag that has this name already, if there is one. A new one gets a color that few
+    /// others have.
+    pub fn add_tag(&self, name: &str) -> Result<i64> {
+        let tags = self.tags()?;
+        if let Some(tag) = tag_called(&tags, name) {
+            return Ok(tag);
+        }
+        self.database.execute(
+            "INSERT INTO tag (name, hue) VALUES (?1, ?2)",
+            params![
+                self.key.encrypt(name.as_bytes())?,
+                Hue::for_new(&tags) as i64
+            ],
+        )?;
+        Ok(self.database.last_insert_rowid())
+    }
+
+    pub fn set_hue(&self, tag: i64, hue: Hue) -> Result<()> {
+        self.database
+            .execute("UPDATE tag SET hue = ?2 WHERE id = ?1", [tag, hue as i64])?;
+        Ok(())
+    }
+
+    pub fn rename_tag(&self, tag: i64, name: &str) -> Result<()> {
+        if tag_called(&self.tags()?, name).is_some_and(|other| other != tag) {
+            return Err(format!("已经有标签“{name}”了").into());
+        }
+        self.database.execute(
+            "UPDATE tag SET name = ?2 WHERE id = ?1",
+            params![tag, self.key.encrypt(name.as_bytes())?],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the tag from all entries, which stay in the history.
+    pub fn delete_tag(&self, tag: i64) -> Result<()> {
+        self.database
+            .execute("DELETE FROM tag WHERE id = ?1", [tag])?;
+        Ok(())
+    }
+
+    pub fn set_tagged(&self, tag: i64, entry: i64, tagged: bool) -> Result<()> {
+        let sql = if tagged {
+            // The entry may have been cleaned up meanwhile.
+            "INSERT OR IGNORE INTO tagged (tag, entry) SELECT ?1, id FROM entry WHERE id = ?2"
+        } else {
+            "DELETE FROM tagged WHERE tag = ?1 AND entry = ?2"
+        };
+        self.database.execute(sql, [tag, entry])?;
+        Ok(())
+    }
+
     pub fn usage(&self) -> Result<Usage> {
         let sum = |condition: &str| -> Result<(i64, i64)> {
             let sql =
@@ -901,7 +1039,16 @@ impl Store {
     }
 }
 
-/// Moves the star, pin, groups and place of an entry to the one with the same content and deletes it.
+/// The tag with this name in any case, which two tags never share.
+fn tag_called(tags: &[Tag], name: &str) -> Option<i64> {
+    let name = name.to_lowercase();
+    let mut tags = tags.iter();
+    tags.find(|tag| tag.name.to_lowercase() == name)
+        .map(|tag| tag.id)
+}
+
+/// Moves the star, pin, groups, tags and place of an entry to the one with the same content and
+/// deletes it.
 fn merge(transaction: &Transaction, gone: i64, kept: i64) -> Result<()> {
     for sql in [
         "UPDATE entry SET (favorite, time) =
@@ -910,6 +1057,8 @@ fn merge(transaction: &Transaction, gone: i64, kept: i64) -> Result<()> {
          WHERE id = ?2",
         "INSERT OR IGNORE INTO member (category, entry)
          SELECT category, ?2 FROM member WHERE entry = ?1 AND ?2 IN (SELECT id FROM entry)",
+        "INSERT OR IGNORE INTO tagged (tag, entry)
+         SELECT tag, ?2 FROM tagged WHERE entry = ?1 AND ?2 IN (SELECT id FROM entry)",
         "INSERT OR IGNORE INTO pin (entry, time)
          SELECT ?2, time FROM pin WHERE entry = ?1 AND ?2 IN (SELECT id FROM entry)",
         "DELETE FROM entry WHERE id = ?1 AND ?2 IN (SELECT id FROM entry)",
@@ -1133,6 +1282,7 @@ mod tests {
             .add(&text("hunter2-secret"), Some(source), 1, LIMIT)
             .unwrap();
         store.add_group("机密分组").unwrap();
+        store.add_tag("机密标签").unwrap();
         for name in ["history.db", "history.db-wal"] {
             let raw = std::fs::read(dir.join(name)).unwrap();
             for needle in ["hunter2", "secret-app", "机密"] {
@@ -1178,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_entries_keep_their_place_star_and_groups() {
+    fn changed_entries_keep_their_place_star_groups_and_tags() {
         let mut store = Store::open(&test_dir("store-replace")).unwrap();
         let mut rich = text("a");
         rich.payloads.push((Format::Html, b"<b>a</b>".to_vec()));
@@ -1193,6 +1343,10 @@ mod tests {
         store.set_member(one, id, true).unwrap();
         store.set_member(two, same, true).unwrap();
         store.set_favorite(same, true).unwrap();
+        let tags = ["甲", "乙", "丙"].map(|name| store.add_tag(name).unwrap());
+        for (tag, entry) in [(0, same), (1, id), (1, same), (2, id)] {
+            store.set_tagged(tags[tag], entry, true).unwrap();
+        }
 
         assert!(store.replace(id, &text("a2"), LIMIT).unwrap());
         assert_eq!(previews(&store), ["b", "c", "a2"]);
@@ -1205,6 +1359,7 @@ mod tests {
         assert_eq!((entry.id, entry.time), (id, 2));
         assert!(entry.favorite && !entry.rich && entry.source.is_some());
         assert_eq!(entry.groups.len(), 2);
+        assert_eq!(entry.tags, tags);
         // Saving without a change is no conflict with itself.
         assert!(store.replace(id, &text("c"), LIMIT).unwrap());
 
@@ -1330,12 +1485,15 @@ mod tests {
         store.set_favorite(old, true).unwrap();
         let group = store.add_group("一").unwrap();
         store.set_member(group, old, true).unwrap();
+        let tag = store.add_tag("一").unwrap();
+        store.set_tagged(tag, old, true).unwrap();
         let new = store.add(&read, None, 3, LIMIT).unwrap().unwrap();
         let again = picture("b", "picture");
         assert_eq!(store.complete((old, 2), &again, LIMIT).unwrap(), Some(new));
         let entries = store.entries().unwrap();
         assert_eq!((entries.len(), entries[0].id), (2, new));
         assert!(entries[0].favorite && entries[0].groups == [group]);
+        assert_eq!(entries[0].tags, [tag]);
         assert_eq!(store.complete((old, 2), &again, LIMIT).unwrap(), None);
         let path = |store: &Store, id| store.payload(id, Format::Files).unwrap();
         // The later copy came from the other file.
@@ -1466,6 +1624,86 @@ mod tests {
         assert_eq!(previews(&store), ["c", "b", "favorite"]);
         store.clear().unwrap();
         assert_eq!(previews(&store), ["favorite"]);
+    }
+
+    #[test]
+    fn tags_do_not_keep_an_entry() {
+        let mut store = Store::open(&test_dir("store-tag-limit")).unwrap();
+        let limit = Limit {
+            count: 1,
+            bytes: 1 << 20,
+        };
+        let old = store.add(&text("old"), None, 1, limit).unwrap().unwrap();
+        let tag = store.add_tag("工作").unwrap();
+        store.set_tagged(tag, old, true).unwrap();
+        // Copied again, it still has its tag.
+        store.add(&text("old"), None, 2, limit).unwrap();
+        assert_eq!(store.entries().unwrap()[0].tags, [tag]);
+        assert_eq!(store.usage().unwrap().kept_count, 0);
+        store.add(&text("new"), None, 3, limit).unwrap();
+        assert_eq!(previews(&store), ["new"]);
+        // The tag itself is not gone with its last entry.
+        assert_eq!(store.tags().unwrap().len(), 1);
+        store.clear().unwrap();
+        assert!(previews(&store).is_empty());
+    }
+
+    #[test]
+    fn two_tags_never_have_the_same_name() {
+        let mut store = Store::open(&test_dir("store-tags")).unwrap();
+        let id = store.add(&text("a"), None, 1, LIMIT).unwrap().unwrap();
+        let (rust, work) = (
+            store.add_tag("Rust").unwrap(),
+            store.add_tag("工作").unwrap(),
+        );
+        assert_eq!(store.add_tag("rust").unwrap(), rust);
+        assert!(store.rename_tag(work, "RUST").is_err());
+        // Only its case changes.
+        store.rename_tag(rust, "RUST").unwrap();
+        store.rename_tag(work, "生活").unwrap();
+        let names = |store: &Store| -> Vec<String> {
+            let tags = store.tags().unwrap().into_iter();
+            tags.map(|tag| tag.name).collect()
+        };
+        assert_eq!(names(&store), ["RUST", "生活"]);
+
+        for tag in [work, rust, rust] {
+            store.set_tagged(tag, id, true).unwrap();
+        }
+        assert_eq!(store.entries().unwrap()[0].tags, [rust, work]);
+        store.set_tagged(work, id, false).unwrap();
+        assert_eq!(store.entries().unwrap()[0].tags, [rust]);
+        store.delete_tag(rust).unwrap();
+        assert!(store.entries().unwrap()[0].tags.is_empty());
+        assert_eq!(names(&store), ["生活"]);
+    }
+
+    #[test]
+    fn new_tags_get_the_color_that_the_fewest_have() {
+        let store = Store::open(&test_dir("store-hues")).unwrap();
+        let hues = |store: &Store| -> Vec<Hue> {
+            let tags = store.tags().unwrap().into_iter();
+            tags.map(|tag| tag.hue).collect()
+        };
+        let tags = Hue::ALL.map(|hue| store.add_tag(&format!("{hue:?}")).unwrap());
+        assert_eq!(hues(&store), Hue::ALL);
+        // The color of the one that is gone is free again.
+        store.delete_tag(tags[2]).unwrap();
+        store.add_tag("next").unwrap();
+        assert_eq!(hues(&store).last(), Some(&Hue::Lavender));
+        // One that was chosen stays, whatever the tag is called.
+        store.set_hue(tags[0], Hue::Mauve).unwrap();
+        store.rename_tag(tags[0], "other").unwrap();
+        assert_eq!(store.add_tag("OTHER").unwrap(), tags[0]);
+        assert_eq!(hues(&store)[0], Hue::Mauve);
+        store.add_tag("last").unwrap();
+        assert_eq!(hues(&store).last(), Some(&Hue::Sage));
+
+        assert_eq!(Hue::Sage.neighbor(-1), Hue::Mauve);
+        assert_eq!(Hue::Mauve.neighbor(1), Hue::Sage);
+        for (number, hue) in Hue::ALL.into_iter().enumerate() {
+            assert_eq!(hue as usize, number);
+        }
     }
 
     #[test]

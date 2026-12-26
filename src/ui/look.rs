@@ -845,6 +845,7 @@ mod tests {
             rich: false,
             preview: code.chars().take(length.min(PREVIEW_LENGTH)).collect(),
             groups: Vec::new(),
+            tags: Vec::new(),
         };
         let shown = |length: usize| match Look::of(&entry(length)) {
             Look::Code(shown) => shown,
@@ -915,6 +916,7 @@ mod tests {
                 rich: false,
                 preview: text.chars().take(PREVIEW_LENGTH).collect(),
                 groups: Vec::new(),
+                tags: Vec::new(),
             })
         };
         let numbers = |count: usize| {
@@ -944,6 +946,7 @@ mod tests {
                 rich: false,
                 preview: files.to_owned(),
                 groups: Vec::new(),
+                tags: Vec::new(),
             })
         };
         assert_eq!(look("C:\\a.png"), Look::Image);

@@ -2,6 +2,7 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+use super::KeyPress;
 use super::app::{Action, App, Focus, View};
 use super::canvas::{Align, Canvas, Color, Layout, Rect, Style, rect};
 use super::field::Field;
@@ -10,11 +11,21 @@ use super::icons::Icon;
 use super::liquid::{mix, smooth};
 use super::motion::{FAST, GENTLE, SMOOTH, Spring};
 use super::options::{Choice, shortcut_keys};
+use super::tags::name_of;
 use super::widgets::{BUTTON, Button, MARGIN, keys_width};
+use crate::store::Hue;
 
 const ITEM: f32 = 32.0;
 const TITLE: f32 = 27.0;
 const SEPARATOR: f32 = 9.0;
+/// Height of a line with a text field and of one with colors, and the distance between these.
+const FIELD: f32 = 42.0;
+const HUES: f32 = 36.0;
+const HUE: f32 = 23.0;
+/// Space for the dot before the name of a tag.
+const DOT: f32 = 15.0;
+/// Width of a menu with a field, which does not change with what is found.
+const WIDE: f32 = 224.0;
 const MENU_PADDING: f32 = 5.0;
 const MENU_ROUND: f32 = 8.0;
 const MENU_ROUND_GLASS: f32 = 18.0;
@@ -34,6 +45,16 @@ pub struct MenuItem {
     chosen: bool,
     /// Can be on or off, for items that leave the menu open.
     switch: Option<bool>,
+    /// The color of a tag, before its name.
+    dot: Option<Color>,
+    /// The color of the icon, if it has one of its own.
+    tint: Option<Color>,
+    /// Shows what else can be done with it, from a button at its end.
+    more: Option<Action>,
+    /// A choice of colors for this tag.
+    hues: Option<(i64, Hue)>,
+    /// The field for the names of tags.
+    is_field: bool,
 }
 
 impl MenuItem {
@@ -58,6 +79,46 @@ impl MenuItem {
             danger: false,
             chosen: false,
             switch: None,
+            dot: None,
+            tint: None,
+            more: None,
+            hues: None,
+            is_field: false,
+        }
+    }
+
+    pub fn field() -> Self {
+        Self {
+            is_field: true,
+            ..Self::title("")
+        }
+    }
+
+    pub fn hues(tag: i64, hue: Hue) -> Self {
+        Self {
+            hues: Some((tag, hue)),
+            ..Self::new("", Action::PaintTag(tag, hue.neighbor(1)))
+        }
+    }
+
+    pub fn dot(self, color: Color) -> Self {
+        Self {
+            dot: Some(color),
+            ..self
+        }
+    }
+
+    pub fn tint(self, color: Color) -> Self {
+        Self {
+            tint: Some(color),
+            ..self
+        }
+    }
+
+    pub fn more(self, more: Action) -> Self {
+        Self {
+            more: Some(more),
+            ..self
         }
     }
 
@@ -95,11 +156,24 @@ impl MenuItem {
 
     fn height(&self) -> f32 {
         match (&self.action, self.label.is_empty()) {
+            _ if self.is_field => FIELD,
+            _ if self.hues.is_some() => HUES,
             (Some(_), _) => ITEM,
             (None, true) => SEPARATOR,
             (None, false) => TITLE,
         }
     }
+}
+
+/// What is in a menu that changes while it is open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Contents {
+    Entry(i64),
+    Groups,
+    /// All tags, for this entry.
+    Tags(i64),
+    /// One of them, and the entry on which it was chosen.
+    Tag(i64, Option<i64>),
 }
 
 pub struct Menu {
@@ -123,6 +197,35 @@ pub struct Menu {
     pub owner: Option<i64>,
     /// Tells menus apart, so each one opens with an animation.
     serial: u32,
+    /// Counts how often it got other items.
+    turns: u32,
+    pub contents: Option<Contents>,
+    /// What was in its place before, to go back to.
+    before: Vec<Contents>,
+    /// Its height at least, so that it stays where it is while less is found.
+    least: f32,
+}
+
+impl Menu {
+    /// Whether names can be typed in it.
+    pub fn has_field(&self) -> bool {
+        matches!(self.contents, Some(Contents::Tags(_)))
+    }
+
+    fn content_height(&self) -> f32 {
+        self.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING
+    }
+
+    /// Scrolls to the chosen item.
+    fn reveal(&mut self) {
+        if let Some(selected) = self.selected {
+            let top: f32 = self.items[..selected].iter().map(MenuItem::height).sum();
+            self.scroll = self
+                .scroll
+                .min(top)
+                .max(top + ITEM + 2.0 * MENU_PADDING - self.visible);
+        }
+    }
 }
 
 /// Where a menu of this size goes within `page`: below the anchor, above it, or beside it. If it
@@ -165,6 +268,8 @@ pub enum DialogKind {
     NewGroup(Option<i64>),
     RenameGroup(i64),
     DeleteGroup(i64),
+    RenameTag(i64),
+    DeleteTag(i64),
     ClearHistory,
     /// Whether Xuan takes Win+V or gives it back.
     RestartExplorer(bool),
@@ -412,7 +517,103 @@ impl App {
             visible: f32::MAX,
             owner,
             serial: self.menus,
+            turns: 0,
+            contents: None,
+            before: Vec::new(),
+            least: 0.0,
         });
+    }
+
+    /// Opens a menu that changes with what is done in it.
+    pub fn open_contents(&mut self, contents: Contents, place: (Rect, Rect), align: Align) {
+        let owner = match contents {
+            Contents::Entry(id) | Contents::Tags(id) => Some(id),
+            Contents::Tag(_, entry) => entry,
+            Contents::Groups => None,
+        };
+        self.open_menu(place, align, owner, Vec::new());
+        self.fill_menu(contents);
+    }
+
+    /// Shows something else in the place of the open menu, from where it goes back again.
+    pub fn turn_menu(&mut self, contents: Contents) {
+        if let Some(menu) = &mut self.menu {
+            menu.before.extend(menu.contents);
+            self.fill_menu(contents);
+        }
+    }
+
+    fn fill_menu(&mut self, contents: Contents) {
+        self.tag_search = Field::default();
+        if let Some(menu) = &mut self.menu {
+            (menu.contents, menu.least, menu.selected) = (Some(contents), 0.0, None);
+        }
+        self.focus_menu();
+        self.refresh_menu();
+        if matches!(contents, Contents::Tags(_)) {
+            self.choose_first_item();
+        }
+    }
+
+    /// The field of a menu has the focus as long as it is there.
+    fn focus_menu(&mut self) {
+        if self.menu.as_ref().is_some_and(Menu::has_field) {
+            self.set_focus(Some(Focus::Tag));
+        } else if self.focus == Some(Focus::Tag) {
+            self.set_focus(self.page_focus());
+        }
+    }
+
+    /// Shows what has changed since the menu was opened.
+    pub fn refresh_menu(&mut self) {
+        let contents = self.menu.as_ref().and_then(|menu| menu.contents);
+        let items = match contents {
+            Some(Contents::Entry(id)) => self.entry_menu(id),
+            Some(Contents::Groups) => self.groups_menu(),
+            Some(Contents::Tags(id)) => self.tags_menu(id),
+            Some(Contents::Tag(tag, entry)) => self.tag_menu(tag, entry),
+            None => return,
+        };
+        if let Some(menu) = &mut self.menu {
+            let count = items.len();
+            menu.items = items;
+            menu.selected = menu.selected.filter(|index| *index < count);
+        }
+    }
+
+    /// The items are not the same as before.
+    pub fn choose_first_item(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            let mut items = menu.items.iter();
+            menu.selected = items.position(|item| item.action.is_some());
+            menu.scroll = 0.0;
+            menu.turns += 1;
+        }
+    }
+
+    pub fn choose_tag(&mut self, tag: i64) {
+        let is_wanted = |item: &MenuItem| matches!(&item.more, Some(Action::TagMenu(other, _)) if *other == tag);
+        if let Some(menu) = &mut self.menu
+            && let Some(index) = menu.items.iter().position(is_wanted)
+        {
+            menu.selected = Some(index);
+            menu.reveal();
+        }
+    }
+
+    /// Goes back to what was in the menu before, or closes it.
+    fn leave_menu(&mut self) {
+        let Some(menu) = &mut self.menu else { return };
+        let left = menu.contents;
+        let Some(before) = menu.before.pop() else {
+            return self.close_menu();
+        };
+        menu.turns += 1;
+        self.fill_menu(before);
+        match left {
+            Some(Contents::Tag(tag, _)) => self.choose_tag(tag),
+            _ => self.choose_first_item(),
+        }
     }
 
     /// The menu stays visible while it fades out.
@@ -420,6 +621,7 @@ impl App {
         if let Some(menu) = self.menu.take() {
             self.leaving_menu = Some(menu);
         }
+        self.focus_menu();
     }
 
     pub fn draw_menu(&mut self, canvas: &mut Canvas) {
@@ -468,9 +670,6 @@ impl App {
         const CLOSE: Spring = Spring::lasting(0.56, 0.1);
         let theme = self.theme;
         let (area, has_icons) = self.menu_area(canvas, menu);
-        let content = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
-        menu.scroll = menu.scroll.clamp(0.0, (content - area.height).max(0.0));
-        menu.visible = area.height;
 
         let goal = f32::from(u8::from(is_open));
         let serial = menu.serial;
@@ -574,7 +773,7 @@ impl App {
     }
 
     /// Where a menu is with all of its items, and whether they have a column for icons.
-    fn menu_area(&self, canvas: &mut Canvas, menu: &Menu) -> (Rect, bool) {
+    fn menu_area(&mut self, canvas: &mut Canvas, menu: &mut Menu) -> (Rect, bool) {
         let has_icons = menu
             .items
             .iter()
@@ -583,13 +782,40 @@ impl App {
         for item in &menu.items {
             let label = canvas.layout(&item.label, Style::Label, 1000.0, 1).width;
             let hint = canvas.layout(&item.hint, Style::Caption, 1000.0, 1).width;
-            width = width.max(label + if hint > 0.0 { hint + 28.0 } else { 0.0 });
+            let hint = if hint > 0.0 { hint + 28.0 } else { 0.0 };
+            let dot = if item.dot.is_some() { DOT } else { 0.0 };
+            width = width.max(label + hint + dot);
         }
         let around = 2.0 * (MENU_PADDING + 10.0) + if has_icons { 26.0 } else { 0.0 };
-        let width = (width + around).ceil().clamp(156.0, 252.0);
-        let height = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
+        let mut width = (width + around).ceil().clamp(156.0, 252.0);
+        let content = menu.content_height();
+        if menu.has_field() {
+            width = WIDE;
+            menu.least = menu.least.max(content);
+        } else if menu.items.iter().any(|item| item.hues.is_some()) {
+            let hues = HUE * Hue::ALL.len() as f32;
+            width = width.max(hues + 2.0 * (MENU_PADDING + 6.0));
+        }
+        let height = content.max(menu.least);
         let page = self.frame.full().inset(MENU_MARGIN);
-        let area = place_menu(menu.anchor, menu.align, (width, height), page);
+        let mut area = place_menu(menu.anchor, menu.align, (width, height), page);
+        // Its upper end stays where it is anyway.
+        if area.y >= menu.anchor.bottom() {
+            area.height = area.height.min(content);
+        }
+        menu.scroll = menu.scroll.clamp(0.0, (content - area.height).max(0.0));
+        menu.visible = area.height;
+        // It becomes another menu without a jump.
+        let mut follow = |side: &str, target: f32| {
+            let name = ("menu area", menu.serial, side);
+            self.motion.follow(name, target, 1.4 * FAST)
+        };
+        let area = rect(
+            follow("x", area.x),
+            follow("y", area.y),
+            follow("width", area.width),
+            follow("height", area.height),
+        );
         (area, has_icons)
     }
 
@@ -597,9 +823,6 @@ impl App {
     fn draw_menu_at(&mut self, canvas: &mut Canvas, menu: &mut Menu, shown: f32) {
         let theme = self.theme;
         let (area, has_icons) = self.menu_area(canvas, menu);
-        let content = menu.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING;
-        menu.scroll = menu.scroll.clamp(0.0, (content - area.height).max(0.0));
-        menu.visible = area.height;
         self.on_click(canvas, area, Action::Nothing);
 
         let opacity = canvas.opacity;
@@ -644,7 +867,10 @@ impl App {
         if self.interactive && self.mouse != menu.mouse {
             menu.mouse = self.mouse;
             menu.selected = (0..rows.len()).find(|index| {
-                menu.items[*index].action.is_some() && self.is_over(canvas, rows[*index])
+                // Each color has its own light.
+                let item = &menu.items[*index];
+                let is_item = item.action.is_some() && item.hues.is_none();
+                is_item && self.is_over(canvas, rows[*index])
             });
         }
 
@@ -674,6 +900,15 @@ impl App {
             // Items appear one after another.
             let delay = 0.05 * index.min(8) as f32;
             canvas.opacity = opacity * ((shown - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+            if item.is_field {
+                let field = rect(row.x + 3.0, row.y + 3.0, row.width - 6.0, FIELD - 10.0);
+                self.draw_field(canvas, Focus::Tag, field, "查找或新建标签", (10.0, 10.0));
+                continue;
+            }
+            if let Some((tag, hue)) = item.hues {
+                self.draw_hues(canvas, row, (tag, hue), menu.serial);
+                continue;
+            }
             let Some(action) = &item.action else {
                 if item.label.is_empty() {
                     let line = rect(row.x + 10.0, row.y + 4.0, row.width - 20.0, 1.0);
@@ -693,25 +928,72 @@ impl App {
             let mut label = rect(row.x + 10.0, row.y, row.width - 20.0, row.height);
             let column = rect(label.x, row.y + (row.height - 16.0) / 2.0, 16.0, 16.0);
             if let Some(on) = item.switch {
-                let on = self
-                    .motion
-                    .toggle(("menu switch", menu.serial, index), on, FAST);
+                let name = ("menu switch", menu.serial, menu.turns, index);
+                let on = self.motion.toggle(name, on, FAST);
                 self.draw_checkbox(canvas, column, on, caps);
             } else if let Some(icon) = item.icon {
-                canvas.icon(icon, 16.0, column, icon_color);
+                canvas.icon(icon, 16.0, column, item.tint.unwrap_or(icon_color));
             }
             if has_icons {
                 (label.x, label.width) = (label.x + 26.0, label.width - 26.0);
             }
-            if !item.hint.is_empty() {
+            if let Some(color) = item.dot {
+                let middle = row.y + row.height / 2.0;
+                let dot = canvas.snap(rect(label.x, middle - 4.5, 9.0, 9.0));
+                canvas.fill(dot, 4.5, color);
+                (label.x, label.width) = (label.x + DOT, label.width - DOT);
+            }
+            // The button takes the place of the hint.
+            let is_lit = menu.selected == Some(index);
+            let more = item.more.as_ref().filter(|_| is_lit);
+            if more.is_some() {
+                label.width -= 24.0;
+            } else if !item.hint.is_empty() {
                 let color = theme.secondary;
                 let hint = canvas.text(&item.hint, Style::Caption, label, Align::End, color);
                 label.width -= hint + 10.0;
             }
             canvas.text(&item.label, Style::Label, label, Align::Start, color);
             self.on_click(canvas, row, action.clone());
+            if let Some(more) = more {
+                let button = rect(row.right() - 29.0, row.y + 3.0, 26.0, 26.0);
+                let hover = self.hover(canvas, ("menu more", menu.serial, index), button);
+                let round = if theme.glass { 13.0 } else { 5.0 };
+                canvas.fill(button, round, theme.tinted.fade(hover));
+                let color = theme.icon.mix(theme.accent, hover);
+                canvas.icon(Icon::More, 16.0, button, color);
+                self.explain(canvas, button, "颜色和名称\t→");
+                self.on_click(canvas, button, more.clone());
+            }
         }
         canvas.opacity = opacity;
+    }
+
+    /// The colors that a tag can have. A click changes it at once.
+    fn draw_hues(&mut self, canvas: &mut Canvas, row: Rect, (tag, chosen): (i64, Hue), menu: u32) {
+        let theme = self.theme;
+        let width = HUE * Hue::ALL.len() as f32;
+        let (start, middle) = (row.x + (row.width - width) / 2.0, row.y + row.height / 2.0);
+        for (index, hue) in Hue::ALL.into_iter().enumerate() {
+            let x = start + HUE * index as f32;
+            let area = rect(x, middle - HUE / 2.0, HUE, HUE);
+            let hover = self.hover(canvas, ("hue", menu, hue), area);
+            let is_chosen = hue == chosen;
+            let on = self
+                .motion
+                .toggle(("hue chosen", menu, hue), is_chosen, FAST);
+            let radius = 7.0 + 1.0 * hover.max(on);
+            let circle = |radius: f32| {
+                let (x, y) = (area.x + HUE / 2.0, area.y + HUE / 2.0);
+                rect(x - radius, y - radius, 2.0 * radius, 2.0 * radius)
+            };
+            let paint = theme.tag(hue);
+            canvas.fill(circle(radius), radius, paint.dot);
+            let ring = circle(radius + 2.5);
+            canvas.stroke(ring, radius + 2.5, paint.dot.fade(on), 1.5);
+            self.explain(canvas, area, name_of(hue));
+            self.on_click(canvas, area, Action::PaintTag(tag, hue));
+        }
     }
 
     /// `on` is 0 to 1, and so is `cap`, which is for glass.
@@ -727,6 +1009,39 @@ impl App {
         }
     }
 
+    /// A key while a menu is open. What means nothing to it is for its field.
+    pub fn menu_press(&mut self, press: KeyPress) {
+        let Some(menu) = &self.menu else { return };
+        let item = menu.selected.and_then(|index| menu.items.get(index));
+        let more = item.and_then(|item| item.more.clone());
+        let hues = item.and_then(|item| item.hues);
+        let (has_field, is_typing) = (menu.has_field(), !self.tag_search.is_empty());
+        if has_field && !self.tag_search.composition.is_empty() {
+            return;
+        }
+        match (press.key, hues, more) {
+            // The key that has opened it.
+            (VK_T, ..) if has_field && press.control => {
+                if !press.repeated {
+                    self.close_menu();
+                }
+            }
+            (VK_LEFT, Some((tag, hue)), _) => {
+                self.perform(Action::PaintTag(tag, hue.neighbor(-1)));
+            }
+            (VK_RIGHT, Some((tag, hue)), _) => {
+                self.perform(Action::PaintTag(tag, hue.neighbor(1)));
+            }
+            (VK_RIGHT, _, Some(more)) if !is_typing => {
+                self.perform(more);
+                self.choose_first_item();
+            }
+            (VK_UP | VK_DOWN | VK_RETURN | VK_ESCAPE, ..) => self.menu_key(press.key),
+            _ if has_field => self.edit_key(press),
+            _ => self.menu_key(press.key),
+        }
+    }
+
     pub fn menu_key(&mut self, key: VIRTUAL_KEY) {
         let Some(menu) = &mut self.menu else { return };
         let usable: Vec<usize> = (0..menu.items.len())
@@ -735,6 +1050,9 @@ impl App {
         let current = menu
             .selected
             .and_then(|index| usable.iter().position(|other| *other == index));
+        if usable.is_empty() && key != VK_ESCAPE {
+            return;
+        }
         match key {
             VK_DOWN => {
                 let next = current.map_or(0, |index| (index + 1) % usable.len());
@@ -752,19 +1070,18 @@ impl App {
                     .and_then(|index| menu.items[index].action.clone());
                 if let Some(action) = action {
                     self.perform(action);
+                    // The keys go on in what has taken its place.
+                    let menu = self.menu.as_ref();
+                    if menu.is_some_and(|menu| menu.selected.is_none()) {
+                        self.menu_key(VK_DOWN);
+                    }
                 }
             }
-            VK_ESCAPE | VK_LEFT => self.close_menu(),
+            VK_ESCAPE | VK_LEFT => self.leave_menu(),
             _ => {}
         }
-        if let Some(menu) = &mut self.menu
-            && let Some(selected) = menu.selected
-        {
-            let top: f32 = menu.items[..selected].iter().map(MenuItem::height).sum();
-            menu.scroll = menu
-                .scroll
-                .min(top)
-                .max(top + ITEM + 2.0 * MENU_PADDING - menu.visible);
+        if let Some(menu) = &mut self.menu {
+            menu.reveal();
         }
     }
 

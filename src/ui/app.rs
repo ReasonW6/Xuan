@@ -25,13 +25,14 @@ use super::loader::{Done, Loaded, Loader, PictureFile, Request};
 use super::look::{Look, has_files, is_picture};
 use super::motion::{FAST, Motion, SMOOTH, Spring};
 use super::options::{Choice, Options};
-use super::overlay::{Dialog, DialogKind, Menu, MenuItem};
+use super::overlay::{Contents, Dialog, DialogKind, Menu, MenuItem};
 use super::preview::Preview;
 use super::recent::Recent;
 use super::sample::Samples;
 use super::scene::{Begun, Place, Scene};
 use super::search::{self, Hit, Searcher};
 use super::sites::{self, Emblem, Interest};
+use super::tags::clean_name;
 use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
 use super::{CARET_BLINK, Event, KeyPress, TIMER_CARET, TIMER_TIP, apply_material};
@@ -40,7 +41,7 @@ use crate::clipboard::{self, Content};
 use crate::hint::Hint;
 use crate::image::Pixels;
 use crate::settings::Settings;
-use crate::store::{Entry, Format, Group, Kind, Source, Store, Usage};
+use crate::store::{Entry, Format, Group, Hue, Kind, Source, Store, Tag, Usage};
 use crate::trail::Marks;
 use crate::win::now_ms;
 use crate::{image, paste, system, win};
@@ -63,6 +64,7 @@ pub enum Filter {
     Files,
     Favorites,
     Group(i64),
+    Tag(i64),
 }
 
 /// So many decoded pictures of the list are kept while others are visible.
@@ -75,6 +77,8 @@ const PATIENCE: Duration = Duration::from_millis(8);
 #[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub enum Focus {
     Search,
+    /// The name of a tag, in the menu of all tags.
+    Tag,
     Dialog,
     /// The text of an entry that is being changed.
     Content,
@@ -108,6 +112,19 @@ pub enum Action {
     RenameGroup(i64),
     DeleteGroup(i64),
     ToggleMember(i64, i64),
+    /// The tags that an entry can have.
+    TagsMenu(i64),
+    /// What can be done with a tag, and with the entry on which it was chosen.
+    TagMenu(i64, Option<i64>),
+    /// Shows only what has this tag, or everything again.
+    OnlyTag(i64),
+    /// Makes the tag whose name was typed, for an entry.
+    NewTag(i64),
+    PaintTag(i64, Hue),
+    RenameTag(i64),
+    DeleteTag(i64),
+    /// Gives a tag to an entry, or takes it away.
+    ToggleTag(i64, i64),
     OpenLink(i64),
     ShowInFolder(i64),
     Back,
@@ -177,6 +194,7 @@ pub struct App {
     pub entries: Vec<Entry>,
     pub sources: HashMap<i64, Source>,
     pub groups: Vec<Group>,
+    pub tags: Vec<Tag>,
     pub usage: Usage,
 
     pub view: View,
@@ -184,6 +202,8 @@ pub struct App {
     pub page: View,
     pub filter: Filter,
     pub search: Field,
+    /// What was typed in the menu of tags.
+    pub tag_search: Field,
     /// The words in it, in lower case.
     pub terms: Vec<String>,
     /// The first of `shown` that was only found because of the program it comes from.
@@ -344,11 +364,13 @@ impl App {
             entries: Vec::new(),
             sources: HashMap::new(),
             groups: Vec::new(),
+            tags: Vec::new(),
             usage: Usage::default(),
             view,
             page: view,
             filter: Filter::All,
             search: Field::default(),
+            tag_search: Field::default(),
             terms: Vec::new(),
             from_sources: None,
             shown: Vec::new(),
@@ -440,6 +462,7 @@ impl App {
         self.keep_copied_again();
         self.sources = self.store.sources()?;
         self.groups = self.store.groups()?;
+        self.tags = self.store.tags()?;
         self.usage = self.store.usage()?;
         if self.view == View::Settings {
             self.count_site_icons();
@@ -739,9 +762,15 @@ impl App {
                 Filter::Files => entry.kind == Kind::Files && !is_picture(entry),
                 Filter::Favorites => entry.favorite,
                 Filter::Group(group) => entry.groups.contains(&group),
+                Filter::Tag(tag) => entry.tags.contains(&tag),
             };
             filtered && !self.deleted.contains(&(entry.id, entry.time))
         };
+        // With the sign before them, so that it finds only tags.
+        let tags = self.tags.iter();
+        let tags: HashMap<i64, String> = tags
+            .map(|tag| (tag.id, format!("#{}", tag.name.to_lowercase())))
+            .collect();
         let (mut shown, mut others) = (Vec::new(), Vec::new());
         for (index, entry) in self.entries.iter().enumerate() {
             if !is_visible(entry) {
@@ -754,7 +783,10 @@ impl App {
             let preview = entry.preview.to_lowercase();
             let hit = self.found.get(&entry.id);
             let has = |(place, term): (usize, &String)| {
-                preview.contains(term) || hit.is_some_and(|hit| hit.words[place])
+                let mut names = entry.tags.iter().filter_map(|tag| tags.get(tag));
+                preview.contains(term)
+                    || hit.is_some_and(|hit| hit.words[place])
+                    || names.any(|name| name.contains(term))
             };
             let source = entry.source.and_then(|id| self.sources.get(&id));
             let source = source.map_or_else(String::new, |source| source.name.to_lowercase());
@@ -819,6 +851,7 @@ impl App {
         ]
         .into_iter()
         .chain(self.groups.iter().map(|group| Filter::Group(group.id)))
+        .chain(self.tags.iter().map(|tag| Filter::Tag(tag.id)))
         .collect()
     }
 
@@ -831,7 +864,7 @@ impl App {
         });
     }
 
-    fn report(&mut self, result: win::Result<()>) {
+    pub fn report(&mut self, result: win::Result<()>) {
         if let Err(error) = result {
             self.notify(error.to_string());
         }
@@ -1140,10 +1173,12 @@ impl App {
         canvas.opacity = open;
         self.interactive = true;
         self.draw_toast(canvas);
-        self.interactive = !covered;
-        self.draw_tip(canvas);
-        self.interactive = true;
+        // Below a menu there is nothing to explain.
+        if self.menu.is_some() {
+            self.tip = None;
+        }
         self.draw_menu(canvas);
+        self.draw_tip(canvas);
         self.draw_dialog(canvas);
     }
 
@@ -1527,8 +1562,21 @@ impl App {
     fn right_click(&mut self, x: f32, y: f32) {
         self.mouse = Some((x, y));
         self.by_mouse = true;
+        let action = self.action_at(x, y);
+        // The tags in a menu have one of their own as well.
+        let menu = self.menu.as_ref().and_then(|menu| menu.contents);
+        let tag = match (menu, &action) {
+            (Some(Contents::Groups), Some(Action::Show(Filter::Tag(tag)))) => Some((*tag, None)),
+            (Some(Contents::Tags(_)), Some(Action::ToggleTag(tag, id))) => Some((*tag, Some(*id))),
+            _ => None,
+        };
+        if let Some((tag, entry)) = tag {
+            return self.turn_menu(Contents::Tag(tag, entry));
+        }
         self.close_menu();
-        match self.action_at(x, y) {
+        // The mouse pointer itself takes some room.
+        let pointer = rect(x - 2.0, y - 4.0, 4.0, 8.0);
+        match action {
             Some(
                 Action::Paste(id)
                 | Action::EntryMenu(id)
@@ -1536,15 +1584,32 @@ impl App {
                 | Action::TogglePin(id)
                 | Action::OpenPreview(id)
                 | Action::Change(id)
+                | Action::TagsMenu(id)
                 | Action::Delete(id),
-            ) => {
-                // The mouse pointer itself takes some room.
-                let pointer = rect(x - 2.0, y - 4.0, 4.0, 8.0);
-                self.open_entry_menu(id, (pointer, pointer), Align::Start);
+            ) => self.open_entry_menu(id, (pointer, pointer), Align::Start),
+            Some(Action::OnlyTag(tag)) => {
+                let entry = self.entry_at(x, y);
+                if let Some(id) = entry {
+                    self.select_entry(id);
+                }
+                let contents = Contents::Tag(tag, entry);
+                self.open_contents(contents, (pointer, pointer), Align::Start);
             }
             Some(Action::GroupsMenu) => self.open_groups_menu(),
             _ => {}
         }
+    }
+
+    /// The entry on which something lies.
+    fn entry_at(&self, x: f32, y: f32) -> Option<i64> {
+        if self.view == View::Preview {
+            return self.preview.as_ref().map(|preview| preview.entry);
+        }
+        let mut hits = self.hits.iter().rev();
+        hits.find_map(|(area, action)| match action {
+            Action::Paste(id) if area.contains((x, y)) => Some(*id),
+            _ => None,
+        })
     }
 
     fn wheel(&mut self, notches: f32) {
@@ -1593,6 +1658,7 @@ impl App {
     pub fn field(&mut self, focus: Focus) -> Option<&mut Field> {
         match focus {
             Focus::Search => Some(&mut self.search),
+            Focus::Tag => Some(&mut self.tag_search),
             Focus::Dialog => self.dialog.as_mut()?.field.as_mut(),
             Focus::Content => self.editor.as_mut()?.field(),
             Focus::MaxCount => Some(&mut self.options.max_count),
@@ -1643,6 +1709,9 @@ impl App {
             self.arrangement += 1;
             self.update_shown();
         }
+        if edit == Edit::Changed && focus == Focus::Tag {
+            self.find_tags();
+        }
     }
 
     fn key(&mut self, press: KeyPress) {
@@ -1654,7 +1723,7 @@ impl App {
             return self.record_shortcut(press);
         }
         if self.menu.is_some() {
-            return self.menu_key(key);
+            return self.menu_press(press);
         }
         if self.dialog.is_some() {
             match key {
@@ -1697,6 +1766,12 @@ impl App {
             (View::Preview, VK_E) if press.control && !repeated => {
                 if let Some(id) = self.preview.as_ref().map(|preview| preview.entry) {
                     self.perform(Action::Change(id));
+                }
+                true
+            }
+            (View::Preview, VK_T) if press.control && !repeated => {
+                if let Some(id) = self.preview.as_ref().map(|preview| preview.entry) {
+                    self.perform(Action::TagsMenu(id));
                 }
                 true
             }
@@ -1753,7 +1828,7 @@ impl App {
             VK_DELETE => !self.search.can_delete_forward(),
             VK_F10 => shift,
             // Numbers are for the entries that have them on the screen, whatever is found later.
-            VK_E | VK_D | VK_P => control,
+            VK_E | VK_D | VK_P | VK_T => control,
             _ => false,
         };
         if acts_on_entry {
@@ -1800,6 +1875,11 @@ impl App {
                     self.reveal_selection = true;
                 }
             }
+            VK_T if control && !repeated => {
+                if let Some(id) = selected {
+                    self.perform(Action::TagsMenu(id));
+                }
+            }
             VK_DELETE if !self.search.can_delete_forward() => {
                 if let Some(id) = selected {
                     self.perform(Action::Delete(id));
@@ -1833,7 +1913,7 @@ impl App {
         true
     }
 
-    fn edit_key(&mut self, press: KeyPress) {
+    pub fn edit_key(&mut self, press: KeyPress) {
         let KeyPress {
             key,
             shift,
@@ -1900,7 +1980,18 @@ impl App {
     // ---- actions ----
 
     pub fn perform(&mut self, action: Action) {
-        let keep_menu = matches!(action, Action::ToggleMember(..) | Action::Nothing);
+        let keep_menu = match action {
+            Action::ToggleTag(..) => self.menu.as_ref().is_some_and(Menu::has_field),
+            _ => matches!(
+                action,
+                Action::ToggleMember(..)
+                    | Action::TagsMenu(_)
+                    | Action::TagMenu(..)
+                    | Action::NewTag(_)
+                    | Action::PaintTag(..)
+                    | Action::Nothing
+            ),
+        };
         if !keep_menu {
             self.close_menu();
         }
@@ -1980,7 +2071,12 @@ impl App {
                 self.toast = None;
                 self.update_shown();
             }
-            Action::Show(filter) => self.show_filter(filter),
+            Action::Show(filter) => {
+                if self.view == View::Preview {
+                    self.perform(Action::Back);
+                }
+                self.show_filter(filter);
+            }
             Action::GroupsMenu => self.open_groups_menu(),
             Action::ClearSearch => {
                 self.search = Field::default();
@@ -2019,11 +2115,25 @@ impl App {
                     .set_member(group, id, !member)
                     .and_then(|()| self.load());
                 self.report(result);
-                let items = self.entry_menu(id);
-                if let Some(menu) = &mut self.menu {
-                    menu.items = items;
-                }
+                self.refresh_menu();
             }
+            Action::TagsMenu(id) => self.open_tags_menu(id),
+            Action::TagMenu(tag, entry) => self.turn_menu(Contents::Tag(tag, entry)),
+            Action::OnlyTag(tag) => self.show_only(tag),
+            Action::NewTag(entry) => self.add_typed_tag(entry),
+            Action::PaintTag(tag, hue) => self.paint_tag(tag, hue),
+            Action::RenameTag(tag) => {
+                let (kind, name) = (DialogKind::RenameTag(tag), self.tag_name(tag));
+                self.open_dialog(Dialog::with_field(kind, "重命名标签", &name, "重命名"));
+            }
+            Action::DeleteTag(tag) => {
+                let title = format!("删除标签“{}”？", self.tag_name(tag));
+                let message = "带这个标签的条目会留在历史里。";
+                let kind = DialogKind::DeleteTag(tag);
+                let dialog = Dialog::confirm(kind, &title, message, "删除");
+                self.open_dialog(dialog.danger());
+            }
+            Action::ToggleTag(tag, entry) => self.toggle_tag(tag, entry),
             Action::OpenLink(id) => {
                 if let Some(entry) = self.entry(id) {
                     let link = entry.preview.trim();
@@ -2177,7 +2287,7 @@ impl App {
     }
 
     /// Menus of entries end where the entries do, not at the button in their middle.
-    fn up_to_margin(&self, anchor: Rect) -> Rect {
+    pub fn up_to_margin(&self, anchor: Rect) -> Rect {
         let width = self.frame.width - MARGIN - anchor.x;
         rect(anchor.x, anchor.y, width, anchor.height)
     }
@@ -2185,8 +2295,7 @@ impl App {
     /// `place` is what the menu is in line with, and the button from which it grows.
     fn open_entry_menu(&mut self, id: i64, place: (Rect, Rect), align: Align) {
         self.select_entry(id);
-        let items = self.entry_menu(id);
-        self.open_menu(place, align, Some(id), items);
+        self.open_contents(Contents::Entry(id), place, align);
     }
 
     fn open_menu_with_keyboard(&mut self) {
@@ -2198,7 +2307,7 @@ impl App {
         self.menu_key(VK_DOWN);
     }
 
-    fn entry_menu(&self, id: i64) -> Vec<MenuItem> {
+    pub fn entry_menu(&self, id: i64) -> Vec<MenuItem> {
         let Some(entry) = self.entry(id) else {
             return Vec::new();
         };
@@ -2223,6 +2332,8 @@ impl App {
             items.push(show.icon(Icon::Folder));
         }
         items.push(MenuItem::separator());
+        let tags = MenuItem::new("标签…", Action::TagsMenu(id));
+        items.push(tags.icon(Icon::Tag).hint("Ctrl+T"));
         if !self.groups.is_empty() {
             items.push(MenuItem::title("加入分组"));
         }
@@ -2236,9 +2347,12 @@ impl App {
         items
     }
 
-    /// All groups, and what can be done with the one that is shown.
-    fn open_groups_menu(&mut self) {
+    /// All groups and tags, and what can be done with the group that is shown.
+    pub fn groups_menu(&self) -> Vec<MenuItem> {
         let mut items = Vec::new();
+        if !self.groups.is_empty() && !self.tags.is_empty() {
+            items.push(MenuItem::title("分组"));
+        }
         for group in &self.groups {
             let chosen = self.filter == Filter::Group(group.id);
             let count = self
@@ -2262,13 +2376,37 @@ impl App {
             let delete = MenuItem::new("删除当前分组…", Action::DeleteGroup(group));
             items.push(delete.icon(Icon::Delete).danger());
         }
+        if !self.tags.is_empty() {
+            items.push(MenuItem::separator());
+            items.push(MenuItem::title("标签"));
+        }
+        for tag in &self.tags {
+            let chosen = self.filter == Filter::Tag(tag.id);
+            let tagged = self.entries.iter();
+            let count = tagged.filter(|entry| entry.tags.contains(&tag.id)).count();
+            let icon = if chosen { Icon::Check } else { Icon::Tag };
+            let item = MenuItem::new(&tag.name, Action::Show(Filter::Tag(tag.id)));
+            let item = item.icon(icon).chosen(chosen).hint(count.to_string());
+            let more = Action::TagMenu(tag.id, None);
+            let item = item.more(more);
+            // The check is as blue as that of a group.
+            items.push(if chosen {
+                item
+            } else {
+                item.tint(self.theme.tag(tag.hue).dot)
+            });
+        }
+        items
+    }
+
+    fn open_groups_menu(&mut self) {
         // It begins above the entries, so that the edge of the first one is not left beside it.
         let tab = self.anchor_of(&Action::GroupsMenu);
         let anchor = rect(tab.x, tab.y, tab.width, tab.height - 6.0);
         // It can be clicked a little above and below itself as well.
         let row = self.frame.tabs();
         let button = rect(tab.x, row.y, tab.width, row.height);
-        self.open_menu((anchor, button), Align::End, None, items);
+        self.open_contents(Contents::Groups, (anchor, button), Align::End);
     }
 
     pub fn open_dialog(&mut self, dialog: Dialog) {
@@ -2284,10 +2422,10 @@ impl App {
 
     fn confirm_dialog(&mut self) {
         let Some(dialog) = &self.dialog else { return };
-        let name = dialog
-            .field
-            .as_ref()
-            .map(|field| field.text().trim().to_owned());
+        let name = dialog.field.as_ref().map(|field| match dialog.kind {
+            DialogKind::RenameTag(_) => clean_name(&field.text()),
+            _ => field.text().trim().to_owned(),
+        });
         if name.as_ref().is_some_and(String::is_empty) {
             return;
         }
@@ -2309,6 +2447,13 @@ impl App {
                     self.filter = Filter::All;
                 }
                 self.store.delete_group(group)
+            }
+            DialogKind::RenameTag(tag) => self.store.rename_tag(tag, &name),
+            DialogKind::DeleteTag(tag) => {
+                if self.filter == Filter::Tag(tag) {
+                    self.filter = Filter::All;
+                }
+                self.store.delete_tag(tag)
             }
             DialogKind::ClearHistory => {
                 self.forget_site_icons();
@@ -2573,7 +2718,7 @@ impl App {
         apply_material(self.window, &self.settings, self.theme.dark);
     }
 
-    /// Whether the menu with all groups is open.
+    /// Whether the menu with all groups and tags is open.
     pub fn shows_groups(&self) -> bool {
         let menu = self.menu.as_ref();
         self.view == View::List && menu.is_some_and(|menu| menu.owner.is_none())
@@ -4011,6 +4156,219 @@ pub mod tests {
                         assert!((groups.right() - edge).abs() < 0.01, "{groups:?}");
                     }
                 }
+            }
+        });
+    }
+
+    fn press(key: VIRTUAL_KEY, control: bool) -> Event {
+        Event::Key(KeyPress {
+            key,
+            repeated: false,
+            shift: false,
+            control,
+            alt: false,
+        })
+    }
+
+    /// Types into the field that has the focus, and confirms it.
+    fn name_it(app: &mut App, name: &str) {
+        app.handle(Event::Committed(name.to_owned()));
+        app.handle(press(VK_RETURN, false));
+    }
+
+    fn give_tag(app: &mut App, id: i64, name: &str) {
+        app.perform(Action::TagsMenu(id));
+        name_it(app, name);
+        app.close_menu();
+    }
+
+    fn tags_of(app: &App, id: i64) -> Vec<String> {
+        let tags = app.entry(id).unwrap().tags.iter();
+        tags.map(|tag| app.tag_name(*tag)).collect()
+    }
+
+    #[test]
+    fn entries_are_found_by_their_tags() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-search", window);
+            let tagged = add_text(&mut app, "cargo clippy", 2);
+            let written = add_text(&mut app, "# 命令", 3);
+            give_tag(&mut app, tagged, " #命令 ");
+            assert_eq!(tags_of(&app, tagged), ["命令"]);
+
+            let mut find = |words: &str| -> Vec<i64> {
+                app.search = Field::with_text(words);
+                app.update_shown();
+                assert!(app.from_sources.is_none());
+                let shown = app.shown.iter();
+                shown.map(|index| app.entries[*index].id).collect()
+            };
+            assert_eq!(find("命令"), [written, tagged]);
+            assert_eq!(find("#命"), [tagged]);
+            // Every word can be found somewhere else.
+            assert_eq!(find("#命令 CLIPPY"), [tagged]);
+            assert!(find("#clippy").is_empty());
+        });
+    }
+
+    #[test]
+    fn a_click_on_a_tag_shows_what_has_it_and_then_everything_again() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-click", window);
+            let mut canvas = hidden_canvas();
+            let id = add_text(&mut app, "cargo clippy", 2);
+            give_tag(&mut app, id, "命令");
+            let tag = app.tags[0].id;
+            let mut click = |app: &mut App| {
+                app.draw(&mut canvas).unwrap();
+                let label = app.anchor_of(&Action::OnlyTag(tag));
+                let (x, y) = (label.x + 4.0, label.y + 4.0);
+                app.handle(Event::MouseDown(x, y));
+                app.handle(Event::MouseUp(x, y));
+                (app.filter, app.shown.len())
+            };
+            assert_eq!(click(&mut app), (Filter::Tag(tag), 1));
+            assert_eq!(app.filters().last(), Some(&app.filter));
+            assert_eq!(click(&mut app), (Filter::All, 2));
+            // From the preview it leads back to the list.
+            app.perform(Action::OpenPreview(id));
+            assert_eq!(click(&mut app), (Filter::Tag(tag), 1));
+            assert_eq!(app.view, View::List);
+            app.perform(Action::DeleteTag(tag));
+            app.perform(Action::Confirm);
+            assert!(app.tags.is_empty() && app.filter == Filter::All);
+        });
+    }
+
+    #[test]
+    fn a_tag_is_changed_in_a_menu_of_its_own() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-menu", window);
+            let mut canvas = hidden_canvas();
+            let id = add_text(&mut app, "cargo clippy", 2);
+            give_tag(&mut app, id, "命令");
+            let (tag, hue) = (app.tags[0].id, app.tags[0].hue);
+            app.draw(&mut canvas).unwrap();
+            let label = app.anchor_of(&Action::OnlyTag(tag));
+            app.handle(Event::RightClick(label.x + 4.0, label.y + 4.0));
+            let contents = |app: &App| app.menu.as_ref().and_then(|menu| menu.contents);
+            assert_eq!(contents(&app), Some(Contents::Tag(tag, Some(id))));
+            assert_eq!(app.filter, Filter::All);
+
+            // Colors change at once, with the mouse and with keys.
+            app.draw(&mut canvas).unwrap();
+            let rose = app.anchor_of(&Action::PaintTag(tag, Hue::Rose));
+            let (x, y) = (rose.x + 5.0, rose.y + 5.0);
+            app.handle(Event::MouseDown(x, y));
+            app.handle(Event::MouseUp(x, y));
+            assert!(app.tags[0].hue == Hue::Rose && hue != Hue::Rose);
+            app.handle(press(VK_DOWN, false));
+            app.handle(press(VK_LEFT, false));
+            assert_eq!(app.tags[0].hue, Hue::Rose.neighbor(-1));
+            assert_eq!(contents(&app), Some(Contents::Tag(tag, Some(id))));
+
+            app.perform(Action::RenameTag(tag));
+            name_it(&mut app, "＃Shell");
+            assert_eq!(tags_of(&app, id), ["Shell"]);
+            app.perform(Action::RenameTag(tag));
+            // The sign alone is no name.
+            name_it(&mut app, "#");
+            assert!(app.dialog.is_some());
+            app.perform(Action::Cancel);
+
+            // It goes away together with the tag on the entry.
+            app.draw(&mut canvas).unwrap();
+            app.handle(Event::RightClick(label.x + 4.0, label.y + 4.0));
+            app.perform(Action::ToggleTag(tag, id));
+            assert!(app.menu.is_none() && tags_of(&app, id).is_empty());
+        });
+    }
+
+    #[test]
+    fn tags_are_found_made_and_given_without_the_mouse() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-keys", window);
+            let id = add_text(&mut app, "cargo clippy", 2);
+            let is_open = |app: &App| app.menu.is_some() && app.focus == Some(Focus::Tag);
+            app.handle(press(VK_T, true));
+            assert!(is_open(&app));
+            // There is nothing to choose yet.
+            for key in [VK_UP, VK_DOWN, VK_RETURN] {
+                app.handle(press(key, false));
+            }
+            name_it(&mut app, "#");
+            assert!(app.tags.is_empty());
+            name_it(&mut app, "工作日");
+            // The field is ready for the next one.
+            assert!(is_open(&app) && app.tag_search.is_empty());
+            // A longer one that the entry has already is not taken away for it.
+            name_it(&mut app, "工作");
+            assert_eq!(tags_of(&app, id), ["工作日", "工作"]);
+            // The same key takes the last one away again.
+            app.handle(press(VK_RETURN, false));
+            assert_eq!(tags_of(&app, id), ["工作日"]);
+            name_it(&mut app, "工作");
+            name_it(&mut app, "工作日");
+            assert_eq!(tags_of(&app, id), ["工作"]);
+            assert_eq!(app.tags.len(), 2);
+            // Part of a name is enough for one that it does not have.
+            name_it(&mut app, "日");
+            assert_eq!(tags_of(&app, id), ["工作日", "工作"]);
+            name_it(&mut app, "工作日");
+            app.handle(Event::Committed("工作".to_owned()));
+            app.handle(press(VK_BACK, false));
+            app.handle(press(VK_BACK, false));
+            app.choose_tag(app.tags[1].id);
+            // What was typed is not searched for.
+            assert!(app.search.is_empty());
+
+            // To the right is what can be done with it, and Esc leads back.
+            app.handle(press(VK_RIGHT, false));
+            assert!(!is_open(&app) && app.menu.is_some());
+            app.handle(press(VK_ESCAPE, false));
+            assert!(is_open(&app));
+            app.handle(press(VK_RETURN, false));
+            assert!(tags_of(&app, id).is_empty());
+            app.handle(press(VK_T, true));
+            assert!(app.menu.is_none() && app.focus == Some(Focus::Search));
+
+            app.handle(press(VK_APPS, false));
+            app.handle(press(VK_DOWN, false));
+            app.handle(press(VK_RETURN, false));
+            assert!(is_open(&app));
+            app.close_menu();
+            app.perform(Action::OpenPreview(id));
+            app.handle(press(VK_T, true));
+            name_it(&mut app, "工作日");
+            assert_eq!(tags_of(&app, id), ["工作日"]);
+            app.close_menu();
+            assert_eq!((app.view, app.focus), (View::Preview, None));
+        });
+    }
+
+    #[test]
+    fn the_menu_of_tags_stays_in_place_while_less_is_found() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tag-place", window);
+            let mut canvas = hidden_canvas();
+            let id = add_text(&mut app, "cargo clippy", 2);
+            for name in ["一", "二", "三", "四"] {
+                app.store.add_tag(name).unwrap();
+            }
+            app.load().unwrap();
+            let mut field = |app: &mut App| {
+                app.draw(&mut canvas).unwrap();
+                app.anchor_of(&Action::Edit(Focus::Tag))
+            };
+            // Below what it belongs to, and above it.
+            for y in [100.0, 500.0] {
+                let place = rect(300.0, y, 20.0, 20.0);
+                app.open_contents(Contents::Tags(id), (place, place), Align::End);
+                let before = field(&mut app);
+                assert_eq!(before.y > y, y < 200.0);
+                app.handle(Event::Committed("三".to_owned()));
+                let count = app.menu.as_ref().unwrap().items.len();
+                assert_eq!((count, field(&mut app)), (2, before));
             }
         });
     }

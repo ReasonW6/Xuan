@@ -1,10 +1,12 @@
 //! Colors of the panel, light or dark like Windows or as the user chose.
 //!
 //! Greys with a single soft blue, all of them flat. The blue is only for what is chosen, what the
-//! mouse is on, links and the most important button, so that it always means something.
+//! mouse is on, links and the most important button, so that it always means something. Only tags
+//! have colors of their own, all of them equally bright and pale, so that none is louder than another.
 
 use super::canvas::{Color, INKS};
 use crate::settings::{Material, Settings, Theme as Choice};
+use crate::store::Hue;
 use crate::win::read_registry_bytes;
 
 const PERSONALIZE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
@@ -85,7 +87,40 @@ pub struct Theme {
     pub round: f32,
 }
 
+/// The colors of a tag.
+#[derive(Clone, Copy, Debug)]
+pub struct Paint {
+    /// Stands for the tag where its name is not on its color.
+    pub dot: Color,
+    /// Opaque, because the color of the selection would change it.
+    pub fill: Color,
+    /// The name on that.
+    pub ink: Color,
+}
+
 impl Theme {
+    pub fn tag(&self, hue: Hue) -> Paint {
+        // The dot, then the area and the name in the light and in the dark. In OKLCH, each of these
+        // has the same brightness and chroma for all of them.
+        let [dot, light, light_ink, dark, dark_ink] = match hue {
+            Hue::Sage => [0x85bb86, 0xd8edd8, 0x3f6640, 0x3b513b, 0xc9e3c9],
+            Hue::Apricot => [0xd89c6e, 0xfae1cf, 0x7a502e, 0x5d4432, 0xf2d4be],
+            Hue::Lavender => [0xb29edf, 0xe9e2fc, 0x605180, 0x4d4560, 0xded5f5],
+            Hue::Teal => [0x59beb8, 0xcceeeb, 0x156864, 0x2b5250, 0xbae5e1],
+            Hue::Rose => [0xe0929b, 0xfddde0, 0x7f484f, 0x604044, 0xf7cfd3],
+            Hue::Sky => [0x76b1e3, 0xd3e9fd, 0x345f82, 0x354d61, 0xc3dff7],
+            Hue::Sand => [0xc0a962, 0xefe6cc, 0x6a5924, 0x534a2d, 0xe5daba],
+            Hue::Mauve => [0xd194c3, 0xf6def0, 0x754a6c, 0x5a4154, 0xefd0e7],
+        }
+        .map(Color::hex);
+        let (fill, ink) = if self.dark {
+            (dark, dark_ink)
+        } else {
+            (light, light_ink)
+        };
+        Paint { dot, fill, ink }
+    }
+
     pub fn new(settings: &Settings) -> Self {
         let theme = Self::plain(settings);
         if settings.material == Material::Glass {
@@ -280,6 +315,35 @@ impl Theme {
                 slip: 8.0,
                 inner: 4.0,
                 round: 8.0,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_tags_can_be_read_on_all_of_their_colors() {
+        let linear = |value: f32| match value {
+            ..=0.04045 => value / 12.92,
+            _ => ((value + 0.055) / 1.055).powf(2.4),
+        };
+        let light = |color: Color| {
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        };
+        for theme in [Choice::Light, Choice::Dark] {
+            let theme = Theme::new(&Settings {
+                theme,
+                ..Default::default()
+            });
+            for hue in Hue::ALL {
+                let paint = theme.tag(hue);
+                let (a, b) = (light(paint.fill) + 0.05, light(paint.ink) + 0.05);
+                let contrast = a.max(b) / a.min(b);
+                // Enough to read it, but far from black on white.
+                assert!((5.0..7.0).contains(&contrast), "{hue:?}: {contrast}");
             }
         }
     }

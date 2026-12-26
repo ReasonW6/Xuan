@@ -48,7 +48,7 @@ cargo fmt
 
 `clipboard::Content` 是剪贴板内容的原样，`into_entry` 把它变成 `store::NewEntry`，`Content::load` 再从历史还原用于粘贴。
 
-- `Kind` 是条目的类型，`Format` 是它的各份数据（`payload` 表）。两者的数值写在数据库里，只能新增，不能改动已有的值。
+- `Kind` 是条目的类型，`Format` 是它的各份数据（`payload` 表），`Hue` 是标签的颜色。它们的数值写在数据库里，只能新增，不能改动已有的值。
 - 复制内容、来源、分组名等都用 `crypt.rs` 加密后存入，密钥由 DPAPI 保护，所以不能用 SQL 搜索内容；搜索在面板的内存中进行。
 - 是否合并由内容的带密钥指纹决定（`Key::fingerprint`，存在 `entry.hash`，唯一）。算法不能改变，否则旧历史不再合并。历史中已有的图片不重新编码（`clipboard::Draft`），已有的文本不重写。
 - 超过 1 MB 的数据在 `part` 表中分段加密，读取用 `Store::payload`，或用 `Store::read_parts` 逐段处理，见 [ADR 0005](docs/adr/0005-large-content-in-parts.md)。处理大内容时不要多留一份拷贝：内存占用以剪贴板中数据的 2 倍为限，用 `src/bench.rs` 中的基准测试检查。
@@ -59,7 +59,7 @@ cargo fmt
 ### 面板
 
 - 窗口过程只把消息放进 `EVENTS` 队列，随后由 `App::handle` 依次处理，避免 Windows 回调时重入。
-- 界面是即时模式：`App::draw` 每帧重新说出全部内容，控件在绘制时用 `on_click(区域, Action)` 登记自己可以点击的位置，后画的在上层。没有控件树，状态都在 `App` 中。`Canvas` 只把这些记成 `Step`（`record.rs`），和上一帧比较后只重画变化的区域，没有变化就不提交。因此新增的绘制方法要通过 `add` 登记，并给出它可能改变的区域；结果由 `a_frame_that_is_only_drawn_where_it_changes_looks_like_a_new_one` 检查。`App` 的方法按页面分在 `list.rs`、`preview.rs`、`edit.rs`、`options.rs` 和 `overlay.rs`。
+- 界面是即时模式：`App::draw` 每帧重新说出全部内容，控件在绘制时用 `on_click(区域, Action)` 登记自己可以点击的位置，后画的在上层。没有控件树，状态都在 `App` 中。`Canvas` 只把这些记成 `Step`（`record.rs`），和上一帧比较后只重画变化的区域，没有变化就不提交。因此新增的绘制方法要通过 `add` 登记，并给出它可能改变的区域；结果由 `a_frame_that_is_only_drawn_where_it_changes_looks_like_a_new_one` 检查。`App` 的方法按页面分在 `list.rs`、`preview.rs`、`edit.rs`、`options.rs` 和 `overlay.rs`，标签的菜单在 `tags.rs`。打开期间会变化的菜单用 `Contents` 说明内容，改动后调用 `refresh_menu`。
 - 动画值按名称保存在 `Motion` 中，绘制时取当前值；没有动画也没有变化时不绘制。`approach` 把 2 以内的值按 1/256 取整，这样淡入淡出的末尾不用重画。要移动很远的东西直接用像素表示，不要用 0 到 1 的比例。
 - 液态玻璃（`Material::Glass`）的样子由 `glass.hlsl` 决定。只有一块屏幕时，面板本身由 `scene.rs` 整块画在单独的一层上，中间和边缘来自 `magnifier.rs` 取得的同一张画面，所以不会有先后：下面变化时由线程画，面板移动、改变大小或颜色时由界面线程当场画，见 [ADR 0008](docs/adr/0008-glass-painted-as-a-whole.md)。做不到时（`App::paints_glass`）才由系统的合成器模糊和着色（`blur.rs`），只有弯曲的边缘由 `live.rs` 的线程画；下面关于合成器和读回的约束只与这时有关。合成器要等界面线程处理消息时才提交，所以画完一帧后要先处理消息再等待，否则模糊会晚一帧；面板上的控件、菜单、提示消息和它荡开的波纹由 `optics.rs` 在处理器上画，`glass.rs` 负责读写画布。着色器只在测试中运行（`shades.rs`），用来核对。控件的玻璃样式和触感在 `liquid.rs`，截取屏幕和阴影在 `desktop.rs`。玻璃折射它之前画的内容，所以绘制顺序会影响结果；下面只有面板的玻璃用 `still_glass`，不变时不重画。见 [ADR 0004](docs/adr/0004-liquid-glass-on-a-desktop-picture.md) 和 [ADR 0007](docs/adr/0007-only-draw-what-changes.md)。
 - 界面坐标是与缩放无关的像素。`scale` 只用于换算窗口大小、对齐到实际像素，以及按显示大小准备图片。

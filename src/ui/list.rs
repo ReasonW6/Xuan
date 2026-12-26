@@ -22,7 +22,7 @@ use super::motion::{FAST, GENTLE, SMOOTH};
 use super::table::LIST_ROW;
 use super::widgets::{GROOVE, MARGIN, OPENS, Tab, draw_dot, keys_width};
 use crate::image::Pixels;
-use crate::store::{Entry, Kind};
+use crate::store::{Entry, Hue, Kind};
 use crate::win::now_ms;
 
 /// A search that is finished earlier shows nothing before its results.
@@ -47,13 +47,19 @@ pub const SOURCE_ICON: f32 = 16.0;
 pub const BESIDE_ICON: f32 = 6.0;
 /// Space between two facts with a dot in its middle, and before the mark, which has none.
 const BETWEEN_FACTS: f32 = 12.0;
-const BESIDE_MARK: f32 = 7.0;
+pub const BESIDE_MARK: f32 = 7.0;
 /// Space between the types and the groups at least.
 const BEFORE_GROUPS: f32 = 14.0;
 /// Width of the names of groups at most.
 const MOST_NAME: f32 = 150.0;
 /// Names of files are only cut off if this much of them is left.
 const LEAST_NAME: f32 = 90.0;
+/// Width of a tag at most, and what is left of it when there is not enough space.
+const MOST_TAG: f32 = 110.0;
+const LEAST_TAG: f32 = 40.0;
+const BETWEEN_TAGS: f32 = 4.0;
+/// Space for the number of tags that are not shown.
+const MORE_TAGS: f32 = 18.0;
 
 /// What stands below the content of an entry, in this order.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,10 +74,11 @@ enum Fact {
     Extra,
     /// Tells that the text has formatting.
     Mark,
+    Tags,
 }
 
 impl Fact {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Icon,
         Self::Time,
         Self::Day,
@@ -79,6 +86,7 @@ impl Fact {
         Self::File,
         Self::Extra,
         Self::Mark,
+        Self::Tags,
     ];
 }
 
@@ -92,15 +100,23 @@ struct Place {
 }
 
 /// Places the facts that have a width. Without enough space the details that the preview shows as
-/// well are left out, and the time becomes shorter. The program and the mark always stay, and so
-/// does the name of a file that `is_found`.
-fn arrange(widths: &[(Fact, f32)], space: f32, is_found: bool) -> Vec<Place> {
-    use Fact::{Day, Extra, File, Time};
+/// well are left out, and the time becomes shorter. Then the tags get narrower, down to `least_tags`.
+/// The program and the mark always stay, and so does the name of a file that `is_found`.
+fn arrange(widths: &[(Fact, f32)], space: f32, is_found: bool, least_tags: f32) -> Vec<Place> {
+    use Fact::{Day, Extra, File, Tags, Time};
     let has = |wanted: Fact| {
         let mut widths = widths.iter();
         widths.any(|(fact, width)| *fact == wanted && *width > 0.0)
     };
     let mut steps: Vec<&[Fact]> = vec![&[Day], &[Day, Extra]];
+    if has(Tags) && has(Day) {
+        steps.push(&[Time, Extra]);
+    }
+    // In the steps before this one, all tags are there.
+    let cuts_tags = steps.len();
+    if has(Tags) {
+        steps.push(if has(Day) { &[Time, Extra] } else { &[Extra] });
+    }
     if has(File) && has(Day) {
         steps.push(&[Time, Extra]);
     }
@@ -110,6 +126,14 @@ fn arrange(widths: &[(Fact, f32)], space: f32, is_found: bool) -> Vec<Place> {
         steps.push(&[Day, Extra, File]);
         steps.push(&[Time, Extra, File]);
         steps.push(&[Time, Day, Extra, File]);
+    }
+    if has(Tags) {
+        let nothing_else: &[Fact] = if has(File) && is_found {
+            &[Time, Day, Extra, Tags]
+        } else {
+            &[Time, Day, Extra, File, Tags]
+        };
+        steps.push(nothing_else);
     }
     let mut places = Vec::new();
     let last = steps.len() - 1;
@@ -123,7 +147,7 @@ fn arrange(widths: &[(Fact, f32)], space: f32, is_found: bool) -> Vec<Place> {
             let before = places.last().map(|place: &Place| place.fact);
             let has_dot = !matches!(
                 (before, fact),
-                (None | Some(Fact::Icon), _) | (_, Fact::Mark)
+                (None | Some(Fact::Icon), _) | (_, Fact::Mark | Fact::Tags)
             );
             x += match before {
                 None => 0.0,
@@ -139,21 +163,79 @@ fn arrange(widths: &[(Fact, f32)], space: f32, is_found: bool) -> Vec<Place> {
             });
             x += width;
         }
-        let missing = x - space;
+        let mut missing = x - space;
+        if missing > 0.0
+            && step >= cuts_tags
+            && let Some(tags) = places.last_mut().filter(|place| place.fact == Tags)
+        {
+            let less = missing.min(tags.width - least_tags).max(0.0);
+            tags.width -= less;
+            missing -= less;
+        }
         if missing <= 0.0 {
             break;
         }
-        // Only the names of files can be cut off, and nothing but the size stands behind them.
-        if let Some(file) = places.last_mut()
-            && file.fact == Fact::File
-            && (file.width - missing >= LEAST_NAME || step == last)
+        // The names of files can be cut off as well, if nothing but the tags stands behind them.
+        let before_tags = places.iter().rposition(|place| place.fact != Tags);
+        if let Some(index) = before_tags.filter(|index| places[*index].fact == File)
+            && (places[index].width - missing >= LEAST_NAME || step == last)
         {
-            file.width = (file.width - missing).max(1.0);
+            let less = missing.min(places[index].width - 1.0);
+            places[index].width -= less;
+            for tags in &mut places[index + 1..] {
+                tags.x -= less;
+            }
             break;
         }
     }
     places
 }
+
+/// A tag below an entry.
+struct Label {
+    tag: i64,
+    /// Its name with the sign before it.
+    text: String,
+    width: f32,
+    hue: Hue,
+    is_found: bool,
+}
+
+/// How wide tags with these widths are side by side.
+fn whole_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + BETWEEN_TAGS * widths.len().saturating_sub(1) as f32
+}
+
+/// How little space they need: for the beginning of the first one and the number of the others.
+fn least_width(widths: &[f32]) -> f32 {
+    let first = widths.first().map_or(0.0, |width| width.min(LEAST_TAG));
+    let others = if widths.len() > 1 {
+        BETWEEN_TAGS + MORE_TAGS
+    } else {
+        0.0
+    };
+    first + others
+}
+
+/// The widths of those that fit into `space`. The first one is cut off if even that does not.
+fn fit_tags(widths: &[f32], space: f32) -> Vec<f32> {
+    for count in (1..=widths.len()).rev() {
+        let others = if count < widths.len() {
+            BETWEEN_TAGS + MORE_TAGS
+        } else {
+            0.0
+        };
+        // Sums of the same numbers can differ a little.
+        if whole_width(&widths[..count]) + others <= space + 0.01 {
+            return widths[..count].to_vec();
+        }
+        if count == 1 {
+            return vec![(space - others).max(1.0)];
+        }
+    }
+    Vec::new()
+}
+
 /// Height of pictures compared to the width of the list, and its limits. Large panels are for more
 /// entries, not for larger ones.
 const PICTURE: f32 = 0.22;
@@ -454,7 +536,7 @@ impl App {
             true => 38.0,
             false => 14.0,
         };
-        let hint = "搜索内容、文件名或应用";
+        let hint = "搜索内容、标签或应用";
         self.draw_field(canvas, Focus::Search, search, hint, (37.0, right));
         let glass = rect(search.x + 12.0, search.y, 17.0, search.height);
         canvas.icon(Icon::Search, 17.0, glass, theme.icon);
@@ -484,9 +566,10 @@ impl App {
             ("收藏", Filter::Favorites),
         ];
         let row = self.frame.tabs();
-        // The last tab stands for all groups and takes the name of the chosen one.
+        // The last tab stands for all groups and tags and takes the name of the chosen one.
         let label = match self.filter {
             Filter::Group(group) => self.group_name(group),
+            Filter::Tag(tag) => format!("#{}", self.tag_name(tag)),
             _ => "分组".to_owned(),
         };
         // It is a little wider when it is chosen.
@@ -607,6 +690,7 @@ impl App {
                 Filter::Files => ("还没有文件", "复制的文件会出现在这里"),
                 Filter::Favorites => ("还没有收藏", "点条目上的星标，就会一直保留"),
                 Filter::Group(_) => ("这个分组是空的", "加入这个分组的条目会显示在这里"),
+                Filter::Tag(_) => ("没有带这个标签的条目", "选中条目后按 Ctrl+T 打标签"),
             }
         };
         let is_new = self.search.is_empty() && self.filter == Filter::All && !self.settings.paused;
@@ -631,6 +715,7 @@ impl App {
                 Filter::Files => Icon::File,
                 Filter::Favorites => Icon::Star,
                 Filter::Group(_) => Icon::Folder,
+                Filter::Tag(_) => Icon::Tag,
             };
             let tile = rect(middle - 24.0, y - 64.0, 48.0, 48.0);
             canvas.fill(tile, 14.0, theme.control);
@@ -1313,19 +1398,24 @@ impl App {
             Fact::File => &file,
             Fact::Extra => extra,
             Fact::Mark if entry.rich => "富文本",
-            Fact::Mark => "",
+            Fact::Mark | Fact::Tags => "",
         };
+        let tags = self.labels(canvas, entry);
+        let tag_widths: Vec<f32> = tags.iter().map(|tag| tag.width).collect();
+        let least_tags = least_width(&tag_widths);
         let mut width = |fact: Fact| match fact {
             Fact::Icon if icon.is_some() => SOURCE_ICON,
+            Fact::Tags => whole_width(&tag_widths),
             _ if text(fact).is_empty() => 0.0,
             Fact::Mark => canvas.layout(text(fact), Style::Caption, 1000.0, 1).width + 10.0,
             _ => canvas.layout(text(fact), Style::Caption, 1000.0, 1).width,
         };
         let widths = Fact::ALL.map(|fact| (fact, width(fact)));
         let is_found = !find_terms(&file, &self.terms).is_empty();
-        let resting = arrange(&widths, end - area.x, is_found);
+        let resting = arrange(&widths, end - area.x, is_found, least_tags);
         // Beside the buttons there may be less space.
-        let beside = arrange(&widths, (kept - 1.0).min(end) - area.x, is_found);
+        let space = (kept - 1.0).min(end) - area.x;
+        let beside = arrange(&widths, space, is_found, least_tags);
 
         // On the color of the selection it needs more strength.
         let is_chosen = self
@@ -1377,6 +1467,13 @@ impl App {
                     canvas.text(text(place.fact), Style::Caption, mark, Align::Center, color);
                     continue;
                 }
+                Fact::Tags => {
+                    let line = rect(x, area.y, place.width, area.height);
+                    // Those that fade out are not there any more.
+                    let can_click = strength > 0.5;
+                    self.draw_labels(canvas, entry.id, &tags, line, can_click);
+                    continue;
+                }
                 Fact::Missing => theme.danger,
                 Fact::Time | Fact::Day => theme.secondary,
                 Fact::File | Fact::Extra => faint,
@@ -1395,6 +1492,108 @@ impl App {
             canvas.draw_layout(&layout, x, area.y, color);
         }
         canvas.opacity = opacity;
+    }
+
+    /// The tags of an entry. Those that were searched for are first, where they are always seen.
+    fn labels(&self, canvas: &mut Canvas, entry: &Entry) -> Vec<Label> {
+        let mut labels = Vec::new();
+        for tag in self.tags.iter().filter(|tag| entry.tags.contains(&tag.id)) {
+            let text = format!("#{}", tag.name);
+            // A long name ends with a whole letter, which leaves less than there is space for.
+            let most = MOST_TAG - 10.0;
+            let width = canvas.layout(&text, Style::Caption, most, 1).width + 10.0;
+            labels.push(Label {
+                tag: tag.id,
+                width,
+                hue: tag.hue,
+                is_found: !find_terms(&text, &self.terms).is_empty(),
+                text,
+            });
+        }
+        labels.sort_by_key(|label| !label.is_found);
+        labels
+    }
+
+    /// As many tags as fit into `line`, and how many others there are. A click shows what else has
+    /// the same tag.
+    fn draw_labels(
+        &mut self,
+        canvas: &mut Canvas,
+        entry: i64,
+        labels: &[Label],
+        line: Rect,
+        can_click: bool,
+    ) {
+        let theme = self.theme;
+        let chosen = self.selected_entry().filter(|_| self.view == View::List);
+        let is_chosen = chosen.is_some_and(|chosen| chosen.id == entry);
+        let widths: Vec<f32> = labels.iter().map(|label| label.width).collect();
+        let widths = fit_tags(&widths, line.width);
+        let mut x = line.x;
+        for (label, width) in labels.iter().zip(&widths) {
+            let name = canvas.layout(&label.text, Style::Caption, width - 9.0, 1);
+            let width = width.min(name.width + 10.0);
+            let area = canvas.snap(rect(x, line.y - 1.0, width, 18.0));
+            let mut hover = 0.0;
+            if can_click {
+                hover = self.hover(canvas, ("tag", entry, label.tag), area);
+                let tip = if self.filter == Filter::Tag(label.tag) {
+                    "显示全部条目".to_owned()
+                } else {
+                    format!("只看 {}", label.text)
+                };
+                self.explain(canvas, area, tip);
+                self.on_click(canvas, area, Action::OnlyTag(label.tag));
+            }
+            let paint = theme.tag(label.hue);
+            canvas.fill(area, 4.0, paint.fill.mix(paint.dot, 0.3 * hover));
+            if label.is_found {
+                canvas.stroke(area, 4.0, paint.ink.fade(0.8), canvas.crisp(1.2));
+            } else if is_chosen {
+                // Blue on the blue of the selection would have no edge.
+                canvas.stroke(area, 4.0, paint.dot.fade(0.45), 1.0);
+            }
+            let text = rect(area.x + 5.0, area.y, area.width - 9.0, area.height);
+            canvas.text(&label.text, Style::Caption, text, Align::Start, paint.ink);
+            x += width + BETWEEN_TAGS;
+        }
+        let hidden = labels.len() - widths.len();
+        if hidden > 0 {
+            let area = rect(x, line.y, MORE_TAGS, line.height);
+            let names: Vec<&str> = labels[widths.len()..]
+                .iter()
+                .map(|label| label.text.as_str())
+                .collect();
+            let mut color = theme.secondary;
+            if can_click {
+                let hover = self.hover(canvas, ("tags", entry), area);
+                color = color.mix(theme.accent, hover);
+                self.explain(canvas, area, names.join("  "));
+                self.on_click(canvas, area, Action::TagsMenu(entry));
+            }
+            let more = format!("+{hidden}");
+            canvas.text(&more, Style::Caption, area, Align::Start, color);
+        }
+    }
+
+    /// The tags of an entry in the header of its page, if there is enough space for them.
+    pub fn draw_tags(&mut self, canvas: &mut Canvas, entry: &Entry, line: Rect) {
+        let labels = self.labels(canvas, entry);
+        if !labels.is_empty() {
+            // A click would leave the page on which an entry is changed.
+            let can_click = self.view == View::Preview;
+            self.draw_labels(canvas, entry.id, &labels, line, can_click);
+        }
+    }
+
+    /// The least space that the tags of an entry need behind something else, or none without tags.
+    pub fn space_for_tags(&self, canvas: &mut Canvas, entry: &Entry) -> f32 {
+        let labels = self.labels(canvas, entry);
+        let widths: Vec<f32> = labels.iter().map(|label| label.width).collect();
+        match least_width(&widths) {
+            0.0 => 0.0,
+            least => BESIDE_MARK + least,
+        }
     }
 
     /// Buttons at the right end of the details. Their places never change. Returns where they
@@ -1617,7 +1816,7 @@ mod tests {
             ]
         };
         let facts = |widths: &[(Fact, f32)], space: f32| -> Vec<Fact> {
-            let places = arrange(widths, space, false);
+            let places = arrange(widths, space, false, 0.0);
             let end = places.last().map_or(0.0, |place| place.x + place.width);
             assert!(end <= space, "{end} > {space}");
             places.iter().map(|place| place.fact).collect()
@@ -1645,7 +1844,7 @@ mod tests {
             ]
         };
         let last = |widths: &[(Fact, f32)], space: f32, is_found: bool| {
-            let places = arrange(widths, space, is_found);
+            let places = arrange(widths, space, is_found, 0.0);
             let last = places.last().unwrap();
             assert!(last.x + last.width <= space);
             (places.len(), last.fact, last.width)
@@ -1662,10 +1861,71 @@ mod tests {
         // The name says more than the clock of a day that is over.
         let earlier = widths(127.0, 52.0);
         assert_eq!(last(&earlier, 203.0, false), (3, Fact::File, 117.0));
-        let places = arrange(&earlier, 203.0, false);
+        let places = arrange(&earlier, 203.0, false, 0.0);
         assert_eq!(places[1].fact, Fact::Day);
         assert_eq!(last(&earlier, 160.0, false), (2, Fact::Time, 127.0));
         assert_eq!(last(&earlier, 160.0, true), (2, Fact::File, 138.0));
+    }
+
+    #[test]
+    fn tags_get_narrower_before_the_time_is_left_out() {
+        use Fact::{Day, Extra, File, Icon, Tags, Time};
+        let last = |widths: &[(Fact, f32)], space: f32, is_found: bool| {
+            let places = arrange(widths, space, is_found, 62.0);
+            let mut end = 0.0;
+            for place in &places {
+                assert!(place.x >= end && !(place.fact == Tags && place.has_dot));
+                end = place.x + place.width;
+            }
+            assert!(end <= space + 0.01, "{end} > {space}");
+            let facts: Vec<_> = places.iter().map(|place| place.fact).collect();
+            (facts, places.last().unwrap().width)
+        };
+        let widths = |time: f32, day: f32, file: f32| {
+            [
+                (Icon, 16.0),
+                (Time, time),
+                (Day, day),
+                (File, file),
+                (Extra, 25.0),
+                (Tags, 90.0),
+            ]
+        };
+        let today = widths(31.0, 0.0, 0.0);
+        assert_eq!(
+            last(&today, 190.0, false),
+            (vec![Icon, Time, Extra, Tags], 90.0)
+        );
+        assert_eq!(last(&today, 180.0, false), (vec![Icon, Time, Tags], 90.0));
+        assert_eq!(last(&today, 125.0, false), (vec![Icon, Time, Tags], 65.0));
+        assert_eq!(last(&today, 115.0, false), (vec![Icon, Tags], 90.0));
+        assert_eq!(last(&today, 88.0, false), (vec![Icon, Tags], 66.0));
+        assert_eq!(last(&today, 80.0, false), (vec![Icon], 16.0));
+        let earlier = widths(127.0, 52.0, 0.0);
+        assert_eq!(last(&earlier, 250.0, false), (vec![Icon, Time, Tags], 90.0));
+        assert_eq!(last(&earlier, 200.0, false), (vec![Icon, Day, Tags], 90.0));
+        assert_eq!(last(&earlier, 160.0, false), (vec![Icon, Day, Tags], 79.0));
+        // The name of a file is cut off first, and is also the first to go.
+        let file = widths(31.0, 0.0, 150.0);
+        let whole = vec![Icon, Time, File, Tags];
+        assert_eq!(last(&file, 320.0, false), (whole.clone(), 90.0));
+        assert_eq!(last(&file, 290.0, false), (whole.clone(), 90.0));
+        assert_eq!(last(&file, 240.0, false), (whole, 62.0));
+        assert_eq!(last(&file, 200.0, false), (vec![Icon, Time, Tags], 90.0));
+        assert_eq!(last(&file, 200.0, true), (vec![Icon, File, Tags], 62.0));
+    }
+
+    #[test]
+    fn tags_that_do_not_fit_are_counted() {
+        let widths = [50.0, 60.0, 70.0];
+        assert_eq!(whole_width(&widths), 188.0);
+        assert_eq!(fit_tags(&widths, 188.0), widths);
+        assert_eq!(fit_tags(&widths, 187.0), [50.0, 60.0]);
+        assert_eq!(fit_tags(&widths, 100.0), [50.0]);
+        assert_eq!(fit_tags(&widths, least_width(&widths)), [LEAST_TAG]);
+        assert_eq!(fit_tags(&widths[..1], 45.0), [45.0]);
+        assert_eq!(least_width(&[30.0]), 30.0);
+        assert!(fit_tags(&[], 100.0).is_empty() && least_width(&[]) == 0.0);
     }
 
     #[test]
@@ -1788,6 +2048,7 @@ mod tests {
             rich: false,
             preview: String::new(),
             groups: Vec::new(),
+            tags: Vec::new(),
         };
         Framing::new(&entry, space, scale)
     }

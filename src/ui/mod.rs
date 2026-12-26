@@ -34,6 +34,7 @@ mod shades;
 mod sites;
 mod sketch;
 mod table;
+mod tags;
 mod theme;
 mod widgets;
 

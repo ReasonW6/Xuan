@@ -11,7 +11,9 @@ use super::edit::can_change;
 use super::flow::{Flow, Script};
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
-use super::list::{BESIDE_ICON, SOURCE_ICON, describe_day, describe_time, file_name, local_time};
+use super::list::{
+    BESIDE_ICON, BESIDE_MARK, SOURCE_ICON, describe_day, describe_time, file_name, local_time,
+};
 use super::loader::{Original, Request, View};
 use super::look::{Look, has_files, is_code, is_cut, split_link};
 use super::motion::{FAST, SMOOTH};
@@ -763,11 +765,17 @@ impl App {
         let (copied, now) = (local_time(entry.time), local_time(now_ms()));
         let mut time = describe_time(copied, now);
         let day = describe_day(copied, now);
+        let tags = self.space_for_tags(canvas, entry);
         let width = canvas.layout(&time, Style::Caption, 1000.0, 1).width;
-        if width > line.width && !day.is_empty() {
+        if width + tags > line.width && !day.is_empty() {
             time = day;
         }
-        canvas.text(&time, Style::Caption, line, Align::Start, theme.tertiary);
+        let width = canvas.text(&time, Style::Caption, line, Align::Start, theme.tertiary);
+        if tags > 0.0 && width + tags <= line.width {
+            let start = width + BESIDE_MARK;
+            let line = rect(line.x + start, line.y, line.width - start, line.height);
+            self.draw_tags(canvas, entry, line);
+        }
     }
 
     /// Everything around the sheet.
