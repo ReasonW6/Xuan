@@ -372,7 +372,10 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
     let mut done: Option<(Place, u64)> = None;
     let mut source = RECT::default();
     let mut changed = Instant::now();
+    // Since when no picture could be taken.
     let mut failed: Option<Instant> = None;
+    let begun = Instant::now();
+    let mut prepared: Option<Instant> = None;
     loop {
         let start = Instant::now();
         let (place, is_moving) = {
@@ -387,14 +390,22 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
             (state.place, is_moving)
         };
         let Some(place) = place else {
-            done = None;
+            (done, failed) = (None, None);
             wait(None);
             continue;
         };
         let screen = screen_around(place.area);
         // It can be moved off the screen as a whole, or that is turned off.
         if is_empty(overlap(place.area, screen)) {
+            failed = None;
             wait(Some(WHILE));
+            continue;
+        }
+        // While Windows asks for permission or the screen is locked, a failure says nothing, and trying
+        // again and again would load a graphics driver each time.
+        if failed.is_some() && !is_desktop_shown() {
+            failed = Some(start);
+            wait(Some(PAUSE));
             continue;
         }
         let used = if is_moving {
@@ -416,12 +427,9 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
         let picture = match look(&session, used, source, &hidden_for(&place, source)) {
             Ok(picture) => picture,
             Err(error) => {
-                // While Windows asks for permission or the screen is locked, that says nothing.
-                let since = failed.filter(|_| is_desktop_shown()).unwrap_or(start);
-                if since.elapsed() > PATIENCE {
+                if failed.get_or_insert(start).elapsed() > PATIENCE {
                     return Err(error);
                 }
-                failed = Some(since);
                 wait(Some(PAUSE));
                 continue;
             }
@@ -475,8 +483,12 @@ fn watch(shared: &Mutex<State>) -> Result<()> {
             done = Some((place, number));
         }
         drop(screen);
-        // Making it takes a while, and the panel is not to wait for that when it is moved.
-        if !is_moving && wide.is_none() && changed.elapsed() > MOMENT / 2 {
+        // Making it takes a while, and the panel is not to wait for that when it is moved. Above a video
+        // there is no better moment than any other.
+        let is_time = changed.elapsed() > MOMENT / 2 || begun.elapsed() > 2 * MOMENT;
+        let is_due = is_time && prepared.is_none_or(|at| at.elapsed() > WHILE);
+        if !is_moving && wide.is_none() && is_due {
+            prepared = Some(start);
             let area = around(place.area, screen_around(place.area));
             let size = (area.right - area.left, area.bottom - area.top);
             wide = session.magnifier(size).ok();
@@ -771,6 +783,7 @@ mod tests {
     #[ignore]
     fn all_of_the_glass_follows_the_desktop_at_once() {
         crate::win::initialize_com();
+        assert!(is_desktop_shown());
         let large = RECT {
             left: 700,
             top: 150,
