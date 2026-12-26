@@ -541,8 +541,8 @@ impl App {
         let Some(entry) = self.entry(preview.entry).cloned() else {
             // The background process may have cleaned it up meanwhile.
             self.view = super::app::View::List;
-            // A menu or a dialog keeps it.
-            if self.focus.is_none() {
+            // The keys stay with a menu or a dialog, which can be without a field.
+            if self.focus.is_none() && self.dialog.is_none() {
                 self.set_focus(Some(Focus::Search));
             }
             return;

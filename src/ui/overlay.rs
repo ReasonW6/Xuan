@@ -167,7 +167,7 @@ impl MenuItem {
 
 /// Stands in the menu of an entry that was cleaned up meanwhile.
 pub const LOST: &str = "这个条目已经不在了";
-/// The mouse can move this far while something is typed in a menu.
+/// The mouse can move this far without a meaning while keys are used in a menu.
 const TOUCHED: f32 = 4.0;
 
 /// What is in a menu that changes while it is open.
@@ -193,8 +193,11 @@ pub struct Menu {
     selected: Option<usize>,
     /// The item that the highlight is on or was on last, and how often it appeared.
     lit: (usize, u32),
-    /// Where the mouse was when it last chose something. It only does when it moves.
+    /// Where the mouse was. It only selects something when it moves.
     mouse: Option<(f32, f32)>,
+    /// Whether a key was used since then in a menu with a field. Whoever types can touch the mouse,
+    /// so it has to move a little further at first.
+    pub rests: bool,
     pub scroll: f32,
     /// Height of what can be seen of it.
     visible: f32,
@@ -231,6 +234,10 @@ impl Menu {
 
     fn content_height(&self) -> f32 {
         self.items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * MENU_PADDING
+    }
+
+    fn rest(&mut self, mouse: Option<(f32, f32)>) {
+        (self.mouse, self.rests) = (mouse, self.has_field());
     }
 
     /// Scrolls to the chosen item.
@@ -534,6 +541,7 @@ impl App {
             selected: None,
             lit: (0, 0),
             mouse: self.mouse,
+            rests: false,
             scroll: 0.0,
             visible: f32::MAX,
             owner,
@@ -623,7 +631,7 @@ impl App {
             menu.selected = items.position(|item| item.action.is_some());
             menu.scroll = 0.0;
             menu.turns += 1;
-            menu.mouse = self.mouse;
+            menu.rest(self.mouse);
         }
     }
 
@@ -901,14 +909,11 @@ impl App {
             y += item.height();
         }
         let has_moved = match (menu.mouse, self.mouse) {
-            // Whoever types can touch the mouse.
-            (Some(from), Some(to)) if menu.has_field() && !self.tag_search.is_empty() => {
-                (to.0 - from.0).hypot(to.1 - from.1) > TOUCHED
-            }
+            (Some(from), Some(to)) if menu.rests => (to.0 - from.0).hypot(to.1 - from.1) > TOUCHED,
             (from, to) => from != to,
         };
         if self.interactive && has_moved {
-            menu.mouse = self.mouse;
+            (menu.mouse, menu.rests) = (self.mouse, false);
             let under = (0..rows.len()).find(|index| {
                 // Each color has its own light.
                 let item = &menu.items[*index];
@@ -1132,6 +1137,7 @@ impl App {
             _ => {}
         }
         if let Some(menu) = &mut self.menu {
+            menu.rest(self.mouse);
             menu.reveal();
         }
     }

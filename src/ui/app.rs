@@ -1254,8 +1254,11 @@ impl App {
                     _ => self.drag.is_some(),
                 };
                 let changed = self.touched() != before || self.by_mouse != was_by_mouse;
+                // How far it has moved is only seen with the next frame.
+                let rests = self.menu.as_ref().is_some_and(|menu| menu.rests);
                 // Light follows the mouse on glass.
-                self.dirty = was_dirty || drags || changed || (self.theme.glass && moved);
+                let follows = moved && (self.theme.glass || rests);
+                self.dirty = was_dirty || drags || changed || follows;
             }
             Event::MouseLeave => self.mouse = None,
             Event::MouseDown(x, y) => self.mouse_down(x, y),
@@ -4430,6 +4433,28 @@ pub mod tests {
                 app.draw(&mut canvas).unwrap();
                 assert_eq!(chosen(&app) == first, is_first);
             }
+            // From then on it chooses what it is on, however little it moves.
+            for (y, is_first) in [(1.0, false), (-1.0, true), (1.0, false)] {
+                app.handle(Event::MouseMove(new.x + 40.0, new.y + y));
+                app.draw(&mut canvas).unwrap();
+                assert_eq!(chosen(&app) == first, is_first);
+            }
+            // Within an item it only has to be drawn as long as it may still choose that.
+            for _ in 0..2 {
+                app.handle(Event::MouseMove(new.x + 40.0, new.y + 9.0));
+                app.draw(&mut canvas).unwrap();
+                app.handle(press(VK_UP, false));
+                app.draw(&mut canvas).unwrap();
+                let before = chosen(&app);
+                for (x, is_drawn) in [(42.0, true), (60.0, true), (62.0, false)] {
+                    app.dirty = false;
+                    app.handle(Event::MouseMove(new.x + x, new.y + 9.0));
+                    assert_eq!(app.dirty, is_drawn, "{x}");
+                    app.draw(&mut canvas).unwrap();
+                    assert!(x > 42.0 || chosen(&app) == before);
+                }
+                assert_ne!(chosen(&app), first);
+            }
         });
     }
 
@@ -4470,6 +4495,19 @@ pub mod tests {
             app.draw(&mut canvas).unwrap();
             assert!(tells(&app) && app.view == View::List);
             assert_eq!(app.focus, Some(Focus::Tag));
+            app.handle(press(VK_ESCAPE, false));
+            assert_eq!(app.focus, Some(Focus::Search));
+
+            // Nor does it have them behind a dialog without a field.
+            let id = add_text(&mut app, "cargo clippy", 2);
+            give_tag(&mut app, id, "work");
+            app.perform(Action::OpenPreview(id));
+            app.perform(Action::DeleteTag(app.tags[0].id));
+            app.store.delete(&[id]).unwrap();
+            app.handle(Event::Refresh);
+            app.draw(&mut canvas).unwrap();
+            app.handle(Event::Committed("xyz".to_owned()));
+            assert!(app.view == View::List && app.search.is_empty());
             app.handle(press(VK_ESCAPE, false));
             assert_eq!(app.focus, Some(Focus::Search));
         });
