@@ -5,18 +5,21 @@ use std::path::PathBuf;
 
 use super::app::{Action, App, View};
 use super::canvas::{Align, Canvas, Style, rect};
+use super::html;
 use super::icons::Icon;
 use super::list::local_time;
 use super::overlay::{Contents, LOST, MenuItem};
 use crate::clipboard::Content;
-use crate::store::{Entry, Kind, Store};
+use crate::lend::{self, Lent};
+use crate::store::{Entry, Format, Kind, Store};
+use crate::system;
 use crate::win::{self, Result};
-use crate::{lend, system};
 
 /// Width of the buttons in the bar.
 const BUTTON: f32 = 30.0;
-/// What a file is called that a picture gets, before the time when it was copied.
+/// What the files are called that pictures and texts get, before the time when they were copied.
 const PICTURE: &str = "图片";
+const TEXT: &str = "文本";
 
 fn is_text(entry: &Entry) -> bool {
     matches!(entry.kind, Kind::Text | Kind::Link)
@@ -25,9 +28,16 @@ fn is_text(entry: &Entry) -> bool {
 /// Entries that are loaded together. It knows all that is needed for that, so another thread can do
 /// it.
 pub struct Bundle {
-    /// In this order, with the time when they were copied.
-    entries: Vec<(i64, i64)>,
+    /// In this order.
+    parts: Vec<Part>,
     form: Form,
+}
+
+struct Part {
+    entry: i64,
+    /// When it was copied.
+    time: i64,
+    is_text: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,25 +46,48 @@ enum Form {
     Whole,
     /// Texts as lines without formatting, and files as their paths.
     Lines,
+    /// Texts get files of their own here, because a program takes either files or text.
     Files,
 }
 
+/// What was loaded, with the files that were written for it. They are deleted with this, unless a
+/// program gets them.
+#[derive(Default)]
+pub struct Gathered {
+    pub content: Content,
+    lent: Vec<Lent>,
+}
+
+impl Gathered {
+    /// A program has got it.
+    pub fn keep(self) -> Content {
+        self.lent.into_iter().for_each(Lent::keep);
+        self.content
+    }
+}
+
 impl Bundle {
-    pub fn load(&self, store: &Store) -> Result<Content> {
-        let mut content = Content::default();
+    pub fn load(&self, store: &Store) -> Result<Gathered> {
+        let Gathered {
+            mut content,
+            mut lent,
+        } = Gathered::default();
         let mut lines = Vec::new();
-        for (id, time) in &self.entries {
+        for part in &self.parts {
             if self.form == Form::Files {
-                for file in files_of(store, *id, *time)? {
+                for file in files_of(store, part, &mut lent)? {
                     if !content.files.contains(&file) {
                         content.files.push(file);
                     }
                 }
                 continue;
             }
-            let loaded = Content::load(store, *id, self.form == Form::Lines)?.ok_or(LOST)?;
+            let loaded = Content::load(store, part.entry, self.form == Form::Lines)?.ok_or(LOST)?;
             if self.form == Form::Whole {
-                return Ok(loaded);
+                return Ok(Gathered {
+                    content: loaded,
+                    lent,
+                });
             }
             // What was copied as a whole line brings its end with it.
             let text = loaded.text.ok_or(LOST)?;
@@ -63,14 +96,25 @@ impl Bundle {
         if self.form == Form::Lines {
             content.text = Some(lines.join("\r\n"));
         }
-        Ok(content)
+        Ok(Gathered { content, lent })
     }
 }
 
-/// The files of an entry, or a new one for a picture that has none.
-fn files_of(store: &Store, id: i64, time: i64) -> Result<Vec<PathBuf>> {
+/// The files of an entry, or a new one for a text or a picture that has none.
+fn files_of(store: &Store, part: &Part, lent: &mut Vec<Lent>) -> Result<Vec<PathBuf>> {
+    let time = local_time(part.time);
+    let named = |kind: &str| {
+        format!(
+            "{kind} {}-{:02}-{:02} {:02}.{:02}.{:02}",
+            time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+        )
+    };
+    if part.is_text {
+        let new = write_text(store, part.entry, &named(TEXT))?;
+        return Ok(vec![lend_to(lent, new)]);
+    }
     let content = Content {
-        files: Content::load_files(store, id)?,
+        files: Content::load_files(store, part.entry)?,
         ..Default::default()
     };
     if content.has_missing_files() {
@@ -79,19 +123,36 @@ fn files_of(store: &Store, id: i64, time: i64) -> Result<Vec<PathBuf>> {
     if !content.files.is_empty() {
         return Ok(content.files);
     }
-    let picture = store.picture(id)?.ok_or(LOST)?;
-    let time = local_time(time);
-    let name = format!(
-        "{PICTURE} {}-{:02}-{:02} {:02}.{:02}.{:02}",
-        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
-    );
-    let file = lend::write(&name, &picture)?;
-    // At once, because it has to be deleted also if nothing comes of the rest. A test must not tell
-    // the Xuan of the user, which another thread would find.
+    let picture = store.picture(part.entry)?.ok_or(LOST)?;
+    let new = lend::write_picture(&named(PICTURE), &picture)?;
+    Ok(vec![lend_to(lent, new)])
+}
+
+/// Writes a text into the kind of file that keeps its formatting.
+fn write_text(store: &Store, entry: i64, name: &str) -> Result<Lent> {
+    // Programs for documents provide this, and it needs nothing beside it.
+    let rtf = store.payload(entry, Format::Rtf)?;
+    if let Some(rtf) = rtf.filter(|rtf| rtf.starts_with(b"{\\rtf")) {
+        return lend::write_rtf(name, &rtf);
+    }
+    let html = store.payload(entry, Format::Html)?;
+    if let Some(page) = html.as_deref().and_then(html::page) {
+        return lend::write_text(name, "html", page);
+    }
+    let text = store.payload(entry, Format::Text)?.ok_or(LOST)?;
+    lend::write_text(name, "txt", &text)
+}
+
+/// Adds a file to the others. The background process is told at once to delete it later, because the
+/// panel may end before it knows what comes of the rest.
+fn lend_to(all: &mut Vec<Lent>, new: Lent) -> PathBuf {
+    // A test must not tell the Xuan of the user, which another thread would find.
     if !cfg!(test) {
         system::tell_daemon(system::LENT, 0, 0);
     }
-    Ok(vec![file])
+    let file = new.file().to_owned();
+    all.push(new);
+    file
 }
 
 impl App {
@@ -216,37 +277,36 @@ impl App {
         })
     }
 
-    /// What is needed to load these together, or why that cannot be done.
-    pub fn bundle(&self, entries: &[i64], plain: bool) -> Result<Bundle> {
-        if let Some(obstacle) = self.obstacle(entries, plain) {
-            return Err(obstacle.into());
-        }
+    /// What is needed to load these together.
+    fn bundle(&self, entries: &[i64], plain: bool) -> Bundle {
         let entries = self.entries_of(entries);
         let are_texts = entries.iter().all(|entry| is_text(entry));
-        Ok(Bundle {
+        let part = |entry: &&Entry| Part {
+            entry: entry.id,
+            time: entry.time,
+            is_text: is_text(entry),
+        };
+        Bundle {
             form: if plain || are_texts {
                 Form::Lines
             } else {
                 Form::Files
             },
-            entries: entries.iter().map(|entry| (entry.id, entry.time)).collect(),
-        })
+            parts: entries.iter().map(part).collect(),
+        }
     }
 
     /// What is dragged out of the panel together with this entry: all that are chosen, if it is one
     /// of them.
-    pub fn dragged(&self, id: i64) -> Result<Bundle> {
+    pub fn dragged(&self, id: i64) -> Bundle {
         if self.mark_of(id).is_some() && self.marked.len() > 1 {
-            if self.obstacle(&self.marked, false).is_some() {
-                return Err("文字和文件不能一起拖动".into());
-            }
             return self.bundle(&self.marked, false);
         }
-        let mut bundle = self.bundle(&[id], false)?;
+        let mut bundle = self.bundle(&[id], false);
         if bundle.form == Form::Lines {
             bundle.form = Form::Whole;
         }
-        Ok(bundle)
+        bundle
     }
 
     pub fn paste_marked(&mut self, plain: bool) {
@@ -262,15 +322,16 @@ impl App {
             return;
         }
         // Said before the panel is gone.
-        let bundle = match self.bundle(&self.marked, plain) {
-            Ok(bundle) => bundle,
-            Err(error) => return self.notify(error.to_string()),
-        };
+        if let Some(obstacle) = self.obstacle(&self.marked, plain) {
+            return self.notify(obstacle);
+        }
+        let bundle = self.bundle(&self.marked, plain);
         self.hide_to_paste();
         system::complete_last_copy();
         match bundle.load(&self.store) {
-            Ok(content) => {
-                if self.paste_content(&content, None) {
+            Ok(gathered) => {
+                if self.paste_content(&gathered.content, None) {
+                    gathered.keep();
                     self.marked.clear();
                 }
             }

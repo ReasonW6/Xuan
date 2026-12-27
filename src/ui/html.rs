@@ -29,6 +29,13 @@ pub fn parse(data: &[u8]) -> Document {
     Parser::default().run(split(&source).1)
 }
 
+/// The page without the header, as a file has it. It keeps what surrounds the copied part, because
+/// there are the styles. The header is about the clipboard, and tells where the page is from.
+pub fn page(data: &[u8]) -> Option<&[u8]> {
+    let start = data.iter().position(|byte| *byte == b'<')?;
+    Some(&data[start..])
+}
+
 /// What is before the copied part of the page, and that part.
 fn split(source: &str) -> (&str, &str) {
     let (head, html) = source.split_at(source.find('<').unwrap_or(source.len()));

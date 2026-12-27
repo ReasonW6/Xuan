@@ -23,6 +23,7 @@ use windows::core::HSTRING;
 
 use super::LOADED;
 use super::preview::Text;
+use super::several::Gathered;
 use super::sites::{self, Order};
 use crate::clipboard::{
     Content, Refusal, exists, is_in_cloud, is_on_network, is_too_large, picture_from_pixels,
@@ -162,7 +163,7 @@ pub enum Done {
     BackupOpened(PathBuf, Result<Store>),
     Restored(Result<Restored>),
     /// What is dragged is ready, with the number of that request.
-    Gathered(u64, Result<Content>),
+    Gathered(u64, Result<Gathered>),
 }
 
 pub enum PictureFile {

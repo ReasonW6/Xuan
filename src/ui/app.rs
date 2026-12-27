@@ -32,6 +32,7 @@ use super::recent::Recent;
 use super::sample::Samples;
 use super::scene::{Begun, Place, Scene};
 use super::search::{self, Hit, Searcher};
+use super::several::Gathered;
 use super::sites::{self, Emblem, Interest};
 use super::tags::{clean_name, tag_terms};
 use super::theme::Theme;
@@ -1719,10 +1720,7 @@ impl App {
     /// Loads an entry for another program. A large picture or a file on the network takes a while.
     fn drag_out(&mut self, id: i64) {
         self.pressed = None;
-        let bundle = match self.dragged(id) {
-            Ok(bundle) => bundle,
-            Err(error) => return self.notify(error.to_string()),
-        };
+        let bundle = self.dragged(id);
         let ticket = self.ticket();
         self.pulled = Some((ticket, id));
         let archive = self.loader.archive.clone();
@@ -1737,7 +1735,7 @@ impl App {
     }
 
     /// Lets the user drop what was loaded on another program.
-    fn drop_elsewhere(&mut self, ticket: u64, content: win::Result<Content>) {
+    fn drop_elsewhere(&mut self, ticket: u64, gathered: win::Result<Gathered>) {
         let Some((_, id)) = self.pulled.filter(|(awaited, _)| *awaited == ticket) else {
             return;
         };
@@ -1747,7 +1745,15 @@ impl App {
             return;
         }
         self.mouse = None;
-        match content.and_then(|content| clipboard::drag(self.window, &content)) {
+        // Without a program that takes it, the files that were written for it are deleted here.
+        let result = gathered.and_then(|gathered| {
+            let is_taken = clipboard::drag(self.window, &gathered.content)?;
+            if is_taken {
+                gathered.keep();
+            }
+            Ok(is_taken)
+        });
+        match result {
             Ok(true) if !self.is_pinned => self.close(),
             // Another one can be dragged while some are chosen.
             Ok(true) => {
@@ -4998,7 +5004,7 @@ pub mod tests {
     }
 
     #[test]
-    fn pictures_and_files_are_pasted_together_as_files_but_not_with_texts() {
+    fn pictures_and_files_go_together_as_files_and_texts_only_when_they_are_dragged() {
         with_private_clipboard(|window| {
             let mut app = plain_app("app-several-files", window);
             app.is_pinned = true;
@@ -5029,7 +5035,7 @@ pub mod tests {
 
             app.perform(Action::Mark(picture));
             app.perform(Action::Mark(files));
-            let dragged = app.dragged(files).unwrap().load(&app.store).unwrap().files;
+            let dragged = app.dragged(files).load(&app.store).unwrap().keep().files;
             app.handle(press(VK_RETURN, false));
             let pasted = clipboard::read().unwrap().files;
             assert_eq!(pasted, dragged);
@@ -5047,6 +5053,63 @@ pub mod tests {
             app.handle(with_shift(VK_RETURN));
             let both = format!("text\r\n{}", file.display());
             assert_eq!(clipboard::read().unwrap().text, Some(both));
+
+            // When they are dragged, the texts get files as well.
+            let chinese = add_text(&mut app, "你好\r\n", 5);
+            app.marked = vec![text, picture, chinese, files];
+            let dragged = app.dragged(picture).load(&app.store).unwrap().keep();
+            assert_eq!(dragged.text, None);
+            let [one, png, other, last] = &dragged.files[..] else {
+                panic!("{:?}", dragged.files);
+            };
+            assert_eq!(std::fs::read(one).unwrap(), b"text");
+            assert_eq!(std::fs::read_to_string(other).unwrap(), "\u{feff}你好\r\n");
+            assert!(std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
+            assert_eq!(last, &file);
+            for (path, name) in [(one, "文本 "), (other, "文本 "), (png, "图片 ")] {
+                let found = path.file_name().unwrap().to_string_lossy();
+                assert!(found.starts_with(name), "{found}");
+                std::fs::remove_file(path).unwrap();
+            }
+            // Those with formatting get a file that keeps it.
+            let page = "<html><body><b>粗</b></body></html>";
+            let rich = |text: &str, rtf: Option<&[u8]>| Content {
+                text: Some(text.to_owned()),
+                html: Some(format!("Version:0.9\r\nSourceURL:https://a.b\r\n{page}").into()),
+                rtf: rtf.map(<[u8]>::to_vec),
+                ..Default::default()
+            };
+            let rtf = b"{\\rtf1 \\b bold}".as_slice();
+            let from_page = add(&mut app, rich("粗", None), 6);
+            let from_document = add(&mut app, rich("bold", Some(rtf)), 7);
+            app.marked = vec![from_page, from_document, files];
+            let dragged = app.dragged(files).load(&app.store).unwrap().keep().files;
+            let ending = |path: &PathBuf| path.extension().unwrap().to_owned();
+            assert_eq!([0, 1].map(|index| ending(&dragged[index])), ["html", "rtf"]);
+            let written = std::fs::read_to_string(&dragged[0]).unwrap();
+            assert_eq!(written, format!("\u{feff}{page}"));
+            assert_eq!(std::fs::read(&dragged[1]).unwrap(), rtf);
+            assert!(dragged.len() == 3 && dragged[2] == file);
+            for path in &dragged[..2] {
+                std::fs::remove_file(path).unwrap();
+            }
+
+            // If nothing comes of it, no text is left behind, also if only a later one fails.
+            app.marked = vec![text, files];
+            let dragged = app.dragged(files).load(&app.store).unwrap();
+            let written = dragged.content.files[0].clone();
+            assert!(written.exists());
+            drop(dragged);
+            assert!(!written.exists());
+            std::fs::remove_file(&file).unwrap();
+            assert!(app.dragged(files).load(&app.store).is_err());
+            assert!(!written.exists());
+
+            // Alone they stay what they are.
+            app.marked = vec![text, chinese];
+            let dragged = app.dragged(text).load(&app.store).unwrap().keep();
+            assert_eq!(dragged.text.as_deref(), Some("text\r\n你好"));
+            assert!(dragged.files.is_empty());
         });
     }
 
@@ -5076,7 +5139,7 @@ pub mod tests {
             app.handle(Event::MouseMove(x, y + 7.0));
             // What an earlier try was about does not count any more.
             let (ticket, _) = app.pulled.unwrap();
-            app.drop_elsewhere(ticket - 1, Ok(Content::default()));
+            app.drop_elsewhere(ticket - 1, Ok(Gathered::default()));
             assert!(app.pulled.is_some());
             app.handle(press(VK_ESCAPE, false));
             app.handle(held(VK_ESCAPE));
@@ -5092,7 +5155,7 @@ pub mod tests {
             app.perform(Action::Mark(third));
             app.perform(Action::Mark(id));
             let text = |id: i64| {
-                let content = app.dragged(id).unwrap().load(&app.store).unwrap();
+                let content = app.dragged(id).load(&app.store).unwrap().keep();
                 content.text.unwrap()
             };
             assert_eq!(

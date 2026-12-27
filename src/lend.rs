@@ -1,8 +1,14 @@
 //! Pictures as files for other programs, which take several of them, or one that is dragged, only
-//! like that. The history is encrypted and these are not, so they do not stay for long.
+//! like that, and texts that are dragged together with files. The history is encrypted and these are
+//! not, so they do not stay for long.
 
+use std::collections::HashSet;
+use std::fs::{File, FileTimes, Metadata};
+use std::io::{ErrorKind, Write};
+use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 
 use crate::win::Result;
 
@@ -13,6 +19,42 @@ const NEW: Duration = Duration::from_secs(15 * 60);
 /// When it is deleted, so that there was enough time after the last time it was lent.
 pub const END: Duration = TIME.saturating_add(NEW);
 
+/// New files of which nobody knows yet whether a program gets them.
+static PENDING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+fn pending() -> MutexGuard<'static, HashSet<PathBuf>> {
+    PENDING.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// A file for another program. If it is new, it is deleted again unless a program gets it.
+pub struct Lent {
+    file: PathBuf,
+    is_pending: bool,
+}
+
+impl Lent {
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// A program has it now, so it stays for a while.
+    pub fn keep(mut self) {
+        if std::mem::take(&mut self.is_pending) {
+            pending().remove(&self.file);
+        }
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if self.is_pending {
+            // If that fails, the background process does it later.
+            let _ = std::fs::remove_file(&self.file);
+            pending().remove(&self.file);
+        }
+    }
+}
+
 fn folder() -> PathBuf {
     let folder = std::env::temp_dir();
     if cfg!(test) {
@@ -21,36 +63,87 @@ fn folder() -> PathBuf {
     folder.join("Xuan")
 }
 
-/// Writes a picture into a file with this name, or a similar one if there is another picture.
-pub fn write(name: &str, picture: &[u8]) -> Result<PathBuf> {
-    write_in(&folder(), name, picture)
+/// Writes a picture into a file with this name, or a similar one if that has another content.
+pub fn write_picture(name: &str, picture: &[u8]) -> Result<Lent> {
+    write_in(&folder(), name, ending_of(picture), picture)
 }
 
-fn write_in(folder: &Path, name: &str, picture: &[u8]) -> Result<PathBuf> {
+/// The same for a text with this ending, which is in UTF-8.
+pub fn write_text(name: &str, ending: &str, text: &[u8]) -> Result<Lent> {
+    // Without the mark at the start, some programs take Chinese for another encoding.
+    let mark = if text.is_ascii() { "" } else { "\u{feff}" };
+    let content = [mark.as_bytes(), text].concat();
+    write_in(&folder(), name, ending, &content)
+}
+
+/// The same for a text as RTF, which tells its encoding itself.
+pub fn write_rtf(name: &str, rtf: &[u8]) -> Result<Lent> {
+    write_in(&folder(), name, "rtf", rtf)
+}
+
+fn write_in(folder: &Path, name: &str, ending: &str, content: &[u8]) -> Result<Lent> {
     std::fs::create_dir_all(folder)?;
-    let ending = ending_of(picture);
     for number in 1.. {
         let file = folder.join(match number {
             1 => format!("{name}.{ending}"),
             _ => format!("{name} ({number}).{ending}"),
         });
         let Ok(there) = file.metadata() else {
-            let result = std::fs::write(&file, picture);
-            if result.is_err() {
-                // A part of it would be of no use.
-                let _ = std::fs::remove_file(&file);
+            if !pending().insert(file.clone()) {
+                continue;
             }
-            return result.map(|()| file).map_err(Into::into);
+            // Another attempt can have finished it since then, so nothing may be replaced.
+            let new = match File::create_new(&file) {
+                Ok(new) => new,
+                Err(error) => {
+                    pending().remove(&file);
+                    if error.kind() == ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+            };
+            // From here on, also a part of it is deleted if something fails.
+            let is_pending = true;
+            let lent = Lent { file, is_pending };
+            fill(new, content)?;
+            return Ok(lent);
         };
-        // The same picture is often used again. A program may still need the file, so it is never
+        // It is gone as soon as the other attempt comes to nothing.
+        if pending().contains(&file) {
+            continue;
+        }
+        // The same content is often used again. A program may still need the file, so it is never
         // changed, but one that is about to be deleted is not lent again.
         let age = there.modified().map(|written| written.elapsed());
         let stays = age.is_ok_and(|age| age.is_ok_and(|age| age < NEW));
-        if stays && std::fs::read(&file).is_ok_and(|there| there == picture) {
-            return Ok(file);
+        if stays && std::fs::read(&file).is_ok_and(|there| there == content) {
+            let is_pending = false;
+            return Ok(Lent { file, is_pending });
         }
     }
     unreachable!()
+}
+
+fn fill(mut file: File, content: &[u8]) -> Result<()> {
+    file.write_all(content)?;
+    // Both are the same as long as nobody changes it.
+    let now = SystemTime::now();
+    file.set_times(FileTimes::new().set_created(now).set_modified(now))?;
+    Ok(())
+}
+
+/// Whether somebody has saved something in it, for example because an editor opened the file that
+/// was dropped on it. Then it is not ours any more.
+fn is_changed(file: &Metadata) -> bool {
+    // Some file systems count in steps of two seconds.
+    let least = Duration::from_secs(2);
+    let (Ok(created), Ok(modified)) = (file.created(), file.modified()) else {
+        return false;
+    };
+    modified
+        .duration_since(created)
+        .is_ok_and(|time| time > least)
 }
 
 fn ending_of(picture: &[u8]) -> &'static str {
@@ -100,7 +193,7 @@ pub fn clean() -> bool {
     clean_in(&folder(), END)
 }
 
-/// Deletes all of them, because nobody will do that later.
+/// Deletes all of them but those that somebody has changed, because nobody will do that later.
 pub fn delete_all() {
     clean_in(&folder(), Duration::ZERO);
 }
@@ -109,7 +202,11 @@ fn clean_in(folder: &Path, time: Duration) -> bool {
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let mut are_left = false;
     for file in files {
-        let written = file.metadata().and_then(|metadata| metadata.modified());
+        let metadata = file.metadata();
+        if metadata.as_ref().is_ok_and(is_changed) {
+            continue;
+        }
+        let written = metadata.and_then(|metadata| metadata.modified());
         // A clock that was set back must not keep them forever.
         let is_new = written.is_ok_and(|written| written.elapsed().is_ok_and(|age| age < time));
         are_left |= is_new || std::fs::remove_file(file.path()).is_err();
@@ -129,7 +226,13 @@ mod tests {
     #[test]
     fn pictures_get_their_own_files_which_do_not_stay() {
         let folder = test_dir("lend").join("files");
-        let write = |picture: &[u8]| write_in(&folder, "图片", picture).unwrap();
+        let lend = |picture: &[u8]| write_in(&folder, "图片", ending_of(picture), picture).unwrap();
+        let write = |picture: &[u8]| {
+            let lent = lend(picture);
+            let file = lent.file().to_owned();
+            lent.keep();
+            file
+        };
         let (one, other) = (write(b"\x89PNG one"), write(b"\x89PNG other"));
         assert_eq!(one, folder.join("图片.png"));
         assert_eq!(other, folder.join("图片 (2).png"));
@@ -159,5 +262,46 @@ mod tests {
         assert!(!folder.exists());
         // There is nothing to do most of the time.
         assert!(!clean_in(&folder, END));
+    }
+
+    #[test]
+    fn a_file_that_no_program_gets_is_deleted_at_once() {
+        let folder = test_dir("lend-pending").join("files");
+        let lend = |text: &str| write_in(&folder, "文本", "txt", text.as_bytes()).unwrap();
+        let first = lend("one");
+        // The first one can be gone before the second one is needed.
+        let second = lend("one");
+        assert_ne!(first.file(), second.file());
+        let (first_file, file) = (first.file().to_owned(), second.file().to_owned());
+        drop(first);
+        assert!(!first_file.exists() && file.exists());
+        second.keep();
+        // This one was there before, and a program has it.
+        std::fs::rename(&file, &first_file).unwrap();
+        let again = lend("one");
+        assert_eq!(again.file(), first_file);
+        drop(again);
+        assert!(first_file.exists());
+    }
+
+    #[test]
+    fn a_file_that_somebody_has_changed_stays() {
+        let folder = test_dir("lend-changed").join("files");
+        let lend = |name: &str| {
+            let lent = write_in(&folder, name, "txt", b"text").unwrap();
+            let file = lent.file().to_owned();
+            lent.keep();
+            file
+        };
+        let (changed, other) = (lend("a"), lend("b"));
+        let file = File::options().append(true).open(&changed).unwrap();
+        (&file).write_all(b" and more").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(10);
+        file.set_modified(later).unwrap();
+        drop(file);
+        // There is nothing left to wait for.
+        assert!(!clean_in(&folder, Duration::ZERO));
+        assert_eq!(std::fs::read(&changed).unwrap(), b"text and more");
+        assert!(!other.exists());
     }
 }
