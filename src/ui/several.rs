@@ -8,6 +8,7 @@ use super::canvas::{Align, Canvas, Style, rect};
 use super::html;
 use super::icons::Icon;
 use super::list::local_time;
+use super::look::is_code;
 use super::overlay::{Contents, LOST, MenuItem};
 use crate::clipboard::Content;
 use crate::lend::{self, Lent};
@@ -37,7 +38,7 @@ struct Part {
     entry: i64,
     /// When it was copied.
     time: i64,
-    is_text: bool,
+    kind: Kind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,8 +110,8 @@ fn files_of(store: &Store, part: &Part, lent: &mut Vec<Lent>) -> Result<Vec<Path
             time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
         )
     };
-    if part.is_text {
-        let new = write_text(store, part.entry, &named(TEXT))?;
+    if matches!(part.kind, Kind::Text | Kind::Link) {
+        let new = write_text(store, part, &named(TEXT))?;
         return Ok(vec![lend_to(lent, new)]);
     }
     let content = Content {
@@ -128,26 +129,36 @@ fn files_of(store: &Store, part: &Part, lent: &mut Vec<Lent>) -> Result<Vec<Path
     Ok(vec![lend_to(lent, new)])
 }
 
-/// Writes a text into the kind of file that keeps its formatting.
-fn write_text(store: &Store, entry: i64, name: &str) -> Result<Lent> {
+/// Writes a text into the kind of file that keeps its formatting, if that means anything.
+fn write_text(store: &Store, part: &Part, name: &str) -> Result<Lent> {
+    let load = |format| store.payload(part.entry, format);
+    let load_text = || -> Result<Vec<u8>> { Ok(load(Format::Text)?.ok_or(LOST)?) };
+    // Browsers copy addresses with emphasis that says nothing.
+    if part.kind == Kind::Link {
+        return lend::write_text(name, &load_text()?);
+    }
     // Programs for documents provide this, and it needs nothing beside it.
-    let rtf = store.payload(entry, Format::Rtf)?;
+    let rtf = load(Format::Rtf)?;
     if let Some(rtf) = rtf.filter(|rtf| rtf.starts_with(b"{\\rtf")) {
         return lend::write_rtf(name, &rtf);
     }
-    let html = store.payload(entry, Format::Html)?;
-    if let Some(page) = html.as_deref().and_then(html::page) {
-        return lend::write_text(name, "html", page);
+    if let Some(html) = load(Format::Html)? {
+        // Some programs provide HTML that contains nothing readable.
+        let is_readable = !html::parse(&html).text.trim().is_empty();
+        // Editors copy code as HTML too, but nobody wants code as a page.
+        if is_readable && !is_code(&String::from_utf8_lossy(&load_text()?)) {
+            return lend::write_page(name, html::page(&html));
+        }
     }
-    let text = store.payload(entry, Format::Text)?.ok_or(LOST)?;
-    lend::write_text(name, "txt", &text)
+    lend::write_text(name, &load_text()?)
 }
 
-/// Adds a file to the others. The background process is told at once to delete it later, because the
-/// panel may end before it knows what comes of the rest.
+/// Adds a file to the others.
 fn lend_to(all: &mut Vec<Lent>, new: Lent) -> PathBuf {
-    // A test must not tell the Xuan of the user, which another thread would find.
-    if !cfg!(test) {
+    // The background process is told at once to delete it later, because this one may be stopped
+    // before it knows what comes of the rest. It looks for the others when it deletes the first. A
+    // test must not tell the Xuan of the user, which another thread would find.
+    if all.is_empty() && !cfg!(test) {
         system::tell_daemon(system::LENT, 0, 0);
     }
     let file = new.file().to_owned();
@@ -284,7 +295,7 @@ impl App {
         let part = |entry: &&Entry| Part {
             entry: entry.id,
             time: entry.time,
-            is_text: is_text(entry),
+            kind: entry.kind,
         };
         Bundle {
             form: if plain || are_texts {

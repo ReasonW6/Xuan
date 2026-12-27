@@ -1,6 +1,7 @@
 //! Reading from and writing to the system clipboard.
 
 use std::borrow::Cow;
+use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -10,7 +11,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
-    ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM,
+    DRAGDROP_S_CANCEL, ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
@@ -22,14 +23,14 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::{
-    CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_NONE, OleInitialize,
+    CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, OleInitialize,
 };
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, SHCreateDataObject, SHDoDragDrop};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, SHCreateDataObject};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, IsWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL,
 };
-use windows::core::{HSTRING, w};
+use windows::core::{HRESULT, HSTRING, Interface, w};
 
 use crate::crypt::{Fingerprint, Key};
 use crate::image::{self, Pixels};
@@ -643,20 +644,46 @@ fn prepare(content: &Content) -> Result<Vec<(u32, Global)>> {
     Ok(data)
 }
 
-/// Lets the user drop this somewhere, for which a button of the mouse has to be held. Returns
-/// whether a program took it, after the button was released.
-pub fn drag(window: HWND, content: &Content) -> Result<bool> {
+/// How a drag ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dropped {
+    Taken,
+    /// The button was released, but no program says that it took anything. Some take it all the
+    /// same.
+    Unclear,
+    Cancelled,
+}
+
+/// Lets the user drop this somewhere, for which a button of the mouse has to be held. Returns after
+/// it was released.
+pub fn drag(window: HWND, content: &Content) -> Result<Dropped> {
+    // The one of the `windows` crate does not tell whether it was cancelled.
+    windows::core::link!("shell32.dll" "system" fn SHDoDragDrop(
+        window: HWND,
+        data: *mut c_void,
+        source: *mut c_void,
+        allowed: DROPEFFECT,
+        effect: *mut DROPEFFECT
+    ) -> HRESULT);
+
     // It would wait for the mouse of the user.
     if cfg!(test) {
-        return Ok(false);
+        return Ok(Dropped::Cancelled);
     }
     unsafe {
         // Every time, because the panel seldom needs it and starts faster without.
         OleInitialize(None)?;
         let object = data_object(content)?;
         // Moving would delete the files of the user.
-        let effect = SHDoDragDrop(Some(window), &object, None, DROPEFFECT_COPY)?;
-        Ok(effect != DROPEFFECT_NONE)
+        let (allowed, mut effect) = (DROPEFFECT_COPY, DROPEFFECT_NONE);
+        let source = std::ptr::null_mut();
+        let result = SHDoDragDrop(window, object.as_raw(), source, allowed, &mut effect);
+        result.ok()?;
+        Ok(match result {
+            DRAGDROP_S_CANCEL => Dropped::Cancelled,
+            _ if effect == DROPEFFECT_NONE => Dropped::Unclear,
+            _ => Dropped::Taken,
+        })
     }
 }
 

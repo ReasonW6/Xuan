@@ -39,7 +39,7 @@ use super::theme::Theme;
 use super::widgets::{MARGIN, Tip};
 use super::{CARET_BLINK, Event, KeyPress, TIMER_CARET, TIMER_TIP, apply_material};
 use crate::arguments::Arguments;
-use crate::clipboard::{self, Content};
+use crate::clipboard::{self, Content, Dropped};
 use crate::hint::Hint;
 use crate::image::Pixels;
 use crate::settings::Settings;
@@ -1745,24 +1745,24 @@ impl App {
             return;
         }
         self.mouse = None;
-        // Without a program that takes it, the files that were written for it are deleted here.
+        // If it is cancelled, the files that were written for it are deleted here.
         let result = gathered.and_then(|gathered| {
-            let is_taken = clipboard::drag(self.window, &gathered.content)?;
-            if is_taken {
+            let dropped = clipboard::drag(self.window, &gathered.content)?;
+            if dropped != Dropped::Cancelled {
                 gathered.keep();
             }
-            Ok(is_taken)
+            Ok(dropped)
         });
         match result {
-            Ok(true) if !self.is_pinned => self.close(),
+            Ok(Dropped::Taken) if !self.is_pinned => self.close(),
             // Another one can be dragged while some are chosen.
-            Ok(true) => {
+            Ok(Dropped::Taken) => {
                 if self.mark_of(id).is_some() {
                     self.marked.clear();
                 }
             }
             // The panel stays for another try, also if a window was in front meanwhile.
-            Ok(false) => unsafe {
+            Ok(Dropped::Unclear | Dropped::Cancelled) => unsafe {
                 let _ = SetForegroundWindow(self.window);
             },
             Err(error) => self.notify(error.to_string()),
@@ -5087,11 +5087,38 @@ pub mod tests {
             let ending = |path: &PathBuf| path.extension().unwrap().to_owned();
             assert_eq!([0, 1].map(|index| ending(&dragged[index])), ["html", "rtf"]);
             let written = std::fs::read_to_string(&dragged[0]).unwrap();
-            assert_eq!(written, format!("\u{feff}{page}"));
+            assert!(
+                written.starts_with("\u{feff}<meta ") && written.ends_with(&format!("\">{page}"))
+            );
+            assert!(written.contains("script-src 'none'"));
             assert_eq!(std::fs::read(&dragged[1]).unwrap(), rtf);
             assert!(dragged.len() == 3 && dragged[2] == file);
             for path in &dragged[..2] {
                 std::fs::remove_file(path).unwrap();
+            }
+
+            // Not all HTML says more than the text.
+            let with_html = |text: &str, html: &str| Content {
+                text: Some(text.to_owned()),
+                html: Some(format!("Version:0.9\r\n{html}").into()),
+                ..Default::default()
+            };
+            let code = "fn main() {\n    let a = 1;\n    println!(\"{a}\");\n}\n";
+            for (time, text, html) in [
+                (8, "important words", "<html><body><p></p></body></html>"),
+                (
+                    9,
+                    "https://a.example/b",
+                    "<a href='https://a.example/b'>b</a>",
+                ),
+                (10, code, "<pre><b>fn</b> main()</pre>"),
+            ] {
+                let id = add(&mut app, with_html(text, html), time);
+                app.marked = vec![id, files];
+                let dragged = app.dragged(files).load(&app.store).unwrap();
+                let written = &dragged.content.files[0];
+                assert_eq!(ending(written), "txt", "{text}");
+                assert_eq!(std::fs::read_to_string(written).unwrap(), text);
             }
 
             // If nothing comes of it, no text is left behind, also if only a later one fails.

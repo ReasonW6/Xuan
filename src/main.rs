@@ -48,7 +48,11 @@ fn main() {
 fn run(arguments: Arguments) -> Result<()> {
     match arguments.action {
         Action::Start => start(arguments),
-        Action::Panel => ui::run(arguments),
+        Action::Panel => {
+            let result = ui::run(arguments);
+            lend::end();
+            result
+        }
         Action::InstallAdmin => {
             system::install_admin_mode(&arguments.install, &arguments.user, arguments.logon)
         }

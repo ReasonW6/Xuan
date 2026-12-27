@@ -30,15 +30,46 @@ pub fn parse(data: &[u8]) -> Document {
 }
 
 /// The page without the header, as a file has it. It keeps what surrounds the copied part, because
-/// there are the styles. The header is about the clipboard, and tells where the page is from.
-pub fn page(data: &[u8]) -> Option<&[u8]> {
-    let start = data.iter().position(|byte| *byte == b'<')?;
-    Some(&data[start..])
+/// there are the styles.
+pub fn page(data: &[u8]) -> &[u8] {
+    &data[header_length(data)..]
+}
+
+/// Length of what is before the page. That is about the clipboard, and tells where the page is from.
+/// The numbers in it say where the page begins, but some programs count wrong.
+fn header_length(data: &[u8]) -> usize {
+    const NAMES: [&[u8]; 8] = [
+        b"Version:",
+        b"StartHTML:",
+        b"EndHTML:",
+        b"StartFragment:",
+        b"EndFragment:",
+        b"StartSelection:",
+        b"EndSelection:",
+        b"SourceURL:",
+    ];
+    let mut length = 0;
+    for line in data.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
+        let begins_with = |name: &&[u8]| {
+            let start = line.get(..name.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(name))
+        };
+        if NAMES.iter().any(begins_with) {
+            // The page can follow in the same line.
+            if let Some(end) = line.iter().position(|byte| *byte == b'<') {
+                return length + end;
+            }
+        } else if !line.trim_ascii().is_empty() {
+            break;
+        }
+        length += line.len();
+    }
+    length
 }
 
 /// What is before the copied part of the page, and that part.
 fn split(source: &str) -> (&str, &str) {
-    let (head, html) = source.split_at(source.find('<').unwrap_or(source.len()));
+    let (head, html) = source.split_at(header_length(source.as_bytes()));
     let Some(start) = html.find("<!--StartFragment-->") else {
         return (head, html);
     };
@@ -718,6 +749,27 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_page_begins_right_behind_the_header() {
+        for (data, expected) in [
+            (
+                "Version:0.9\r\nStartHTML:0001\r\n\r\n<html>a</html>",
+                "<html>a</html>",
+            ),
+            (
+                "Version:0.9\nSourceURL:https://a.b/?q=1\nhello <b>c</b>",
+                "hello <b>c</b>",
+            ),
+            ("version:0.9 starthtml:12 <b>a</b>", "<b>a</b>"),
+            ("Note: a <b>c</b>", "Note: a <b>c</b>"),
+            ("Version:0.9\r\n", ""),
+            ("", ""),
+        ] {
+            assert_eq!(page(data.as_bytes()), expected.as_bytes(), "{data}");
+        }
+        assert_eq!(parse(b"Version:0.9\nhello <b>c</b>").text, "hello c");
     }
 
     #[test]
