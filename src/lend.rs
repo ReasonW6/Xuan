@@ -7,7 +7,11 @@ use std::time::Duration;
 use crate::win::Result;
 
 /// Programs may read a file only when what was pasted is sent.
-pub const TIME: Duration = Duration::from_secs(60 * 60);
+const TIME: Duration = Duration::from_secs(60 * 60);
+/// While a file is not older than this, it is lent again.
+const NEW: Duration = Duration::from_secs(15 * 60);
+/// When it is deleted, so that there was enough time after the last time it was lent.
+pub const END: Duration = TIME.saturating_add(NEW);
 
 fn folder() -> PathBuf {
     let folder = std::env::temp_dir();
@@ -41,7 +45,7 @@ fn write_in(folder: &Path, name: &str, picture: &[u8]) -> Result<PathBuf> {
         // The same picture is often used again. A program may still need the file, so it is never
         // changed, but one that is about to be deleted is not lent again.
         let age = there.modified().map(|written| written.elapsed());
-        let stays = age.is_ok_and(|age| age.is_ok_and(|age| age < TIME / 2));
+        let stays = age.is_ok_and(|age| age.is_ok_and(|age| age < NEW));
         if stays && std::fs::read(&file).is_ok_and(|there| there == picture) {
             return Ok(file);
         }
@@ -93,7 +97,7 @@ fn ending_of(picture: &[u8]) -> &'static str {
 
 /// Deletes files that were lent for long enough. Returns whether there are others.
 pub fn clean() -> bool {
-    clean_in(&folder(), TIME)
+    clean_in(&folder(), END)
 }
 
 /// Deletes all of them, because nobody will do that later.
@@ -146,14 +150,14 @@ mod tests {
         assert_eq!(time(&one), written);
         // The next one should not lose its file soon.
         let old = std::fs::OpenOptions::new().write(true).open(&one).unwrap();
-        old.set_modified(written - TIME * 2 / 3).unwrap();
+        old.set_modified(written - NEW * 2).unwrap();
         drop(old);
         assert_eq!(write(b"\x89PNG one"), folder.join("图片 (3).png"));
-        assert!(clean_in(&folder, TIME));
+        assert!(clean_in(&folder, END));
         assert_eq!(std::fs::read(&one).unwrap(), b"\x89PNG one");
         assert!(!clean_in(&folder, Duration::ZERO));
         assert!(!folder.exists());
         // There is nothing to do most of the time.
-        assert!(!clean_in(&folder, TIME));
+        assert!(!clean_in(&folder, END));
     }
 }

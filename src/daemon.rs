@@ -231,7 +231,7 @@ fn clean_lent_files(window: HWND) {
     unsafe {
         if lend::clean() {
             // Each one that is lent begins the time anew, so it is long enough for all of them.
-            let time = lend::TIME + Duration::from_secs(60);
+            let time = lend::END + Duration::from_secs(60);
             SetTimer(Some(window), TIMER_LENT, time.as_millis() as u32, None);
         } else {
             let _ = KillTimer(Some(window), TIMER_LENT);

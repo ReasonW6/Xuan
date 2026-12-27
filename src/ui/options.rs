@@ -128,10 +128,13 @@ pub struct Options {
     /// While one is written or restored: which of these, and how many percent are done.
     work: Option<(Work, Arc<AtomicU32>)>,
     /// How much of the history should stay after that.
-    limit: Option<Limit>,
+    pub limit: Option<Limit>,
     /// Track of the tint slider in window coordinates.
     slider: Rect,
 }
+
+/// Name of the setting with the limits that count again after a restore.
+const LIMIT_BEFORE: &str = "limit_before_restore";
 
 impl Options {
     pub fn new(settings: &Settings) -> Self {
@@ -740,7 +743,20 @@ impl App {
     // ---- changes ----
 
     fn store_settings(&mut self) -> Result<()> {
-        self.settings.save_changes(&self.stored, &self.store)?;
+        let limit = self.options.limit.as_ref();
+        let limit = limit.map(|limit| format!("{} {}", limit.count, limit.bytes));
+        let limit = limit.unwrap_or_default();
+        let is_same = self.store.setting(LIMIT_BEFORE)?.unwrap_or_default() == limit;
+        // To write nothing could still mean to wait for the background process.
+        if is_same && self.settings == self.stored {
+            return Ok(());
+        }
+        self.store.together(|| {
+            if !is_same {
+                self.store.set_setting(LIMIT_BEFORE, &limit)?;
+            }
+            self.settings.save_changes(&self.stored, &self.store)
+        })?;
         self.stored = self.settings.clone();
         Ok(())
     }
@@ -1225,39 +1241,56 @@ impl App {
 
     /// Nothing may be cleaned up while there are more entries than the history had before, neither
     /// here nor in the background process.
-    fn make_room_for(&mut self, backup: &Store) -> Result<()> {
+    pub fn make_room_for(&mut self, backup: &Store) -> Result<()> {
         let (here, there) = (self.store.usage()?, backup.usage()?);
         let limit = self.settings.limit();
         let settings = &mut self.settings;
         // What is copied meanwhile needs some room as well.
         settings.max_count = limit.count.max(here.count + there.count + 1000);
         settings.max_bytes = limit.bytes.max(here.bytes + there.bytes + 4 * GIGABYTE);
+        self.options.limit = Some(limit);
         if let Err(error) = self.store_settings() {
             (self.settings.max_count, self.settings.max_bytes) = (limit.count, limit.bytes);
+            self.options.limit = None;
             return Err(error);
         }
-        self.options.limit = Some(limit);
         system::reload_daemon();
         Ok(())
     }
 
+    /// Ends what a restore began that was interrupted, for example because the computer was shut
+    /// down.
+    pub fn settle_interrupted_restore(&mut self) -> Result<()> {
+        let limit = self.store.setting(LIMIT_BEFORE)?.unwrap_or_default();
+        let mut numbers = limit.split(' ').map(str::parse);
+        if let (Some(Ok(count)), Some(Ok(bytes))) = (numbers.next(), numbers.next()) {
+            self.options.limit = Some(Limit { count, bytes });
+            self.settle_limits();
+        }
+        Ok(())
+    }
+
+    /// As much as before the restore, but at least enough for all that is there now. Returns whether
+    /// it is more.
+    fn settle_limits(&mut self) -> bool {
+        let Some(limit) = self.options.limit.take() else {
+            return false;
+        };
+        let usage = self.store.usage().unwrap_or_default();
+        let count = whole(usage.count, 100);
+        let bytes = whole(usage.bytes, GIGABYTE / 2);
+        let room = |used: i64, limit: i64, enough: i64| if used > limit { enough } else { limit };
+        self.settings.max_count = room(usage.count, limit.count, count);
+        self.settings.max_bytes = room(usage.bytes, limit.bytes, bytes);
+        let fields = Options::new(&self.settings);
+        (self.options.max_count, self.options.max_space) = (fields.max_count, fields.max_space);
+        self.save_settings();
+        usage.count > limit.count || usage.bytes > limit.bytes
+    }
+
     pub fn restored(&mut self, result: Result<Restored>) {
         self.end_work();
-        // As much as before the backup, but at least enough for all that is there now.
-        let usage = self.store.usage().unwrap_or_default();
-        let mut has_grown = false;
-        if let Some(limit) = self.options.limit.take() {
-            let count = whole(usage.count, 100);
-            let bytes = whole(usage.bytes, GIGABYTE / 2);
-            has_grown = usage.count > limit.count || usage.bytes > limit.bytes;
-            let room =
-                |used: i64, limit: i64, enough: i64| if used > limit { enough } else { limit };
-            self.settings.max_count = room(usage.count, limit.count, count);
-            self.settings.max_bytes = room(usage.bytes, limit.bytes, bytes);
-            let fields = Options::new(&self.settings);
-            (self.options.max_count, self.options.max_space) = (fields.max_count, fields.max_space);
-            self.save_settings();
-        }
+        let has_grown = self.settle_limits();
         let loaded = self.load();
         let result = result.and_then(|restored| loaded.map(|()| restored));
         let restored = match result {

@@ -504,6 +504,7 @@ impl App {
             stored: settings.clone(),
             settings,
         };
+        app.settle_interrupted_restore()?;
         app.load()?;
         Ok(app)
     }
@@ -1704,7 +1705,8 @@ impl App {
 
     /// The entry that the user begins to drag with this movement.
     fn pulled_out(&self, x: f32, y: f32) -> Option<i64> {
-        let Some(Action::Paste(id)) = self.pressed else {
+        let pressed = self.pressed.clone()?;
+        let Action::Paste(id) = self.meaning_at(self.pressed_at, pressed, true) else {
             return None;
         };
         // More than the system asks for, because a click with a shaky hand is a paste.
@@ -4751,6 +4753,9 @@ pub mod tests {
             let icon = || Action::OnlySource(word);
             assert_eq!(app.meaning_at(middle, icon(), true), Action::Paste(first));
             assert_eq!(app.meaning_at(middle, icon(), false), icon());
+            app.handle(Event::MouseDown(middle.0, middle.1));
+            assert_eq!(app.pulled_out(middle.0 + 20.0, middle.1), Some(first));
+            app.handle(Event::CaptureLost);
             app.perform(Action::Mark(last));
             app.draw(&mut canvas).unwrap();
             assert_eq!(
@@ -5145,6 +5150,18 @@ pub mod tests {
             assert_eq!(app.settings.max_count, 100);
             let message = &app.toast.as_ref().unwrap().text;
             assert_eq!(message, "已恢复 5 条，历史上限已相应调高");
+
+            // The computer was shut down before the end.
+            app.settings.max_count = 8;
+            let backup = Store::open(&crate::win::test_dir("app-backup-empty")).unwrap();
+            app.make_room_for(&backup).unwrap();
+            assert!(app.settings.max_count > 1000);
+            app.options.limit = None;
+            for _ in 0..2 {
+                app.settle_interrupted_restore().unwrap();
+                assert_eq!(app.settings.max_count, 8);
+                assert_eq!(Settings::load(&app.store).unwrap().max_count, 8);
+            }
             let first = app.entries.iter().find(|entry| entry.preview == "first");
             let first = first.unwrap().id;
             assert_eq!(tags_of(&app, first), ["工作"]);
