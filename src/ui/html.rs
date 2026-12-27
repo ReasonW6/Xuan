@@ -38,6 +38,7 @@ pub fn page(data: &[u8]) -> &[u8] {
 /// Where the page begins. What is before that is about the clipboard, and tells where the page is
 /// from.
 fn page_start(data: &[u8]) -> usize {
+    const MOST_LINES: usize = 30;
     const MARK: &[u8] = "\u{feff}".as_bytes();
     let behind_mark = |place: usize| {
         let has_mark = data[place..].starts_with(MARK);
@@ -52,6 +53,7 @@ fn page_start(data: &[u8]) -> usize {
     // The last line with a name that every header has, and the end of all that look like one.
     let (mut last, mut end) = (place..place, place);
     let mut names = Vec::new();
+    let mut same_line = None;
     for line in data[place..].split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
         let next = place + line.len();
         if !line.trim_ascii().is_empty() {
@@ -59,7 +61,7 @@ fn page_start(data: &[u8]) -> usize {
                 break;
             };
             // A page can begin like a header.
-            if names.contains(&name) {
+            if names.contains(&name) || names.len() == MOST_LINES {
                 break;
             }
             // The page can follow in the same line, but some addresses have such a sign, too.
@@ -69,7 +71,9 @@ fn page_start(data: &[u8]) -> usize {
                     .get(..4)
                     .is_some_and(|start| start.eq_ignore_ascii_case(b"http"));
             if !is_odd_address && line.contains(&b'<') {
-                return first_tag(place);
+                same_line = Some(first_tag(place));
+                (last, end, place) = (place..next, next, next);
+                break;
             }
             let number = std::str::from_utf8(value.trim_ascii()).ok();
             let number = number.and_then(|number| number.parse::<usize>().ok());
@@ -97,17 +101,21 @@ fn page_start(data: &[u8]) -> usize {
         .rposition(|byte| *byte != 0)
         .map_or(0, |at| at + 1);
     let is_right = |start: &usize| {
-        if *start <= last.start || *start > tag || tag == data.len() {
+        if *start <= last.start || *start > tag {
             return false;
         }
+        let has_tag = tag < data.len();
         data[behind_mark(*start)..].starts_with(b"<")
-            || match html_end {
-                Some(html_end) => *start >= last.end && (written..=data.len()).contains(&html_end),
-                None => (end..=place).contains(start),
-            }
+            || has_tag
+                && match html_end {
+                    Some(html_end) => {
+                        *start >= last.end && (written..=data.len()).contains(&html_end)
+                    }
+                    None => (end..=place).contains(start),
+                }
     };
-    let start = html.or(fragment).filter(is_right);
-    start.map_or(tag, behind_mark)
+    let start = html.filter(is_right).or(fragment.filter(is_right));
+    start.map_or(same_line.unwrap_or(tag), behind_mark)
 }
 
 /// What every header can have.
@@ -903,6 +911,18 @@ mod tests {
             (
                 "Version:1\nStartHTML:23\nVersion:2 <b>c</b>",
                 "Version:2 <b>c</b>",
+            ),
+            (
+                "Version:1\nStartHTML:44\nSourceURL:about:blank<i>b</i>",
+                "<i>b</i>",
+            ),
+            (
+                "Version:1\nStartHTML:54\nSourceURL:https://a/?q=<i>&r=1\n<b>c</b>",
+                "<b>c</b>",
+            ),
+            (
+                "Version:1\nStartHTML:1\nStartFragment:39\na <b>c</b>",
+                "a <b>c</b>",
             ),
             // Without tags, the plain text is better.
             ("Version:0.9\r\nfirst\r\nsecond", ""),
