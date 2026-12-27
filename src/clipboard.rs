@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT,
-    POINT, WPARAM,
+    WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
@@ -30,10 +30,9 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, SHCreateDataObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowThreadProcessId,
-    HWND_MESSAGE, IsWindow, MSG, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_GETMESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONUP, WM_NULL,
-    WindowFromPoint,
+    CallNextHookEx, CreateWindowExW, DestroyWindow, GetWindowThreadProcessId, HWND_MESSAGE,
+    IsWindow, MSG, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_GETMESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONUP, WM_NULL, WindowFromPoint,
 };
 use windows::core::{HRESULT, HSTRING, Interface, w};
 
@@ -689,11 +688,14 @@ fn drag_for_real(window: HWND, content: &Content) -> Result<Dropped> {
         let (allowed, mut effect) = (DROPEFFECT_COPY, DROPEFFECT_NONE);
         IS_BACK.set(false);
         let thread = GetCurrentThreadId();
-        let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(watch_release), None, thread)?;
+        let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(watch_release), None, thread);
         // Without a source, Windows shows what is dragged and what will happen to it.
         let source = std::ptr::null_mut();
         let result = SHDoDragDrop(window, object.as_raw(), source, allowed, &mut effect);
-        let _ = UnhookWindowsHookEx(hook);
+        // Without it, files only stay longer than they have to.
+        if let Ok(hook) = hook {
+            let _ = UnhookWindowsHookEx(hook);
+        }
         if let Err(error) = result.ok() {
             return Ok(Dropped::Failed(error.message()));
         }
@@ -712,26 +714,20 @@ thread_local! {
     static IS_BACK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Sees the messages of this thread during a drag. Only when the button is released it is known
-/// what is below the pointer, which can be somewhere else when a program is done with what it got.
+/// Sees the messages of this thread during a drag. The place has to be looked at when the button is
+/// released, because the pointer can be somewhere else when a program is done with what it got.
 unsafe extern "system" fn watch_release(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        let message = &*(lparam.0 as *const MSG);
-        if code >= 0 && message.message == WM_LBUTTONUP {
-            IS_BACK.set(is_over_this_process());
+        if code >= 0 {
+            let message = &*(lparam.0 as *const MSG);
+            if message.message == WM_LBUTTONUP {
+                // The place in the message is the one that Windows drops at.
+                let mut process = 0;
+                GetWindowThreadProcessId(WindowFromPoint(message.pt), Some(&mut process));
+                IS_BACK.set(process == std::process::id());
+            }
         }
         CallNextHookEx(None, code, wparam, lparam)
-    }
-}
-
-fn is_over_this_process() -> bool {
-    unsafe {
-        let (mut place, mut process) = (POINT::default(), 0);
-        if GetCursorPos(&mut place).is_err() {
-            return false;
-        }
-        GetWindowThreadProcessId(WindowFromPoint(place), Some(&mut process));
-        process == std::process::id()
     }
 }
 

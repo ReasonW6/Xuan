@@ -25,7 +25,7 @@ pub const MAX_LENGTH: usize = 40_000;
 
 /// Parses the clipboard's `HTML Format`: a header followed by the page.
 pub fn parse(data: &[u8]) -> Document {
-    let source = String::from_utf8_lossy(data);
+    let source = String::from_utf8_lossy(page(data));
     Parser::default().run(split(&source).1)
 }
 
@@ -39,58 +39,91 @@ pub fn page(data: &[u8]) -> &[u8] {
 /// from.
 fn page_start(data: &[u8]) -> usize {
     const MARK: &[u8] = "\u{feff}".as_bytes();
-    let mark = |place: usize| data[place..].starts_with(MARK) as usize * MARK.len();
+    let behind_mark = |place: usize| {
+        let has_mark = data[place..].starts_with(MARK);
+        if has_mark { place + MARK.len() } else { place }
+    };
     let first_tag = |place: usize| {
         let found = data[place..].iter().position(|byte| *byte == b'<');
         found.map_or(data.len(), |found| place + found)
     };
-    let (mut html, mut fragment) = (None, None);
-    let mut place = mark(0);
-    let mut end = place;
+    let (mut html, mut html_end, mut fragment) = (None, None, None);
+    let mut place = behind_mark(0);
+    // The last line with a name that every header has, and the end of all that look like one.
+    let (mut last, mut end) = (place..place, place);
+    let mut names = Vec::new();
     for line in data[place..].split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
+        let next = place + line.len();
         if !line.trim_ascii().is_empty() {
             let Some((name, value)) = header_line(line) else {
                 break;
             };
+            // A page can begin like a header.
+            if names.contains(&name) {
+                break;
+            }
             // The page can follow in the same line, but some addresses have such a sign, too.
-            if name != "sourceurl" && line.contains(&b'<') {
+            let is_odd_address = name == "sourceurl"
+                && !value
+                    .trim_ascii_start()
+                    .get(..4)
+                    .is_some_and(|start| start.eq_ignore_ascii_case(b"http"));
+            if !is_odd_address && line.contains(&b'<') {
                 return first_tag(place);
             }
             let number = std::str::from_utf8(value.trim_ascii()).ok();
             let number = number.and_then(|number| number.parse::<usize>().ok());
+            let number = number.filter(|number| *number > 0);
             match name.as_str() {
                 "starthtml" => html = number,
+                "endhtml" => html_end = number,
                 "startfragment" => fragment = number,
                 _ => {}
             }
-            end = place + line.len();
+            if NAMES.contains(&&*name) {
+                last = place..next;
+            }
+            names.push(name);
+            end = next;
         }
-        place += line.len();
+        place = next;
     }
-    // Text can come before the first tag. Some programs count wrong, so that is only believed if
-    // the header says that the page begins right behind it.
-    let begins_here = html
-        .or(fragment)
-        .is_some_and(|start| (end..=place).contains(&start));
-    let tag = first_tag(end);
-    if begins_here && tag < data.len() {
-        return place + mark(place);
-    }
-    tag
+    let tag = first_tag(last.end);
+    // Text can come before the first tag, and only the numbers tell. Some programs count wrong, but
+    // hardly so that the end is right.
+    let written = data.trim_ascii_end();
+    let written = written
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |at| at + 1);
+    let is_right = |start: &usize| {
+        if *start <= last.start || *start > tag || tag == data.len() {
+            return false;
+        }
+        data[behind_mark(*start)..].starts_with(b"<")
+            || match html_end {
+                Some(html_end) => *start >= last.end && (written..=data.len()).contains(&html_end),
+                None => (end..=place).contains(start),
+            }
+    };
+    let start = html.or(fragment).filter(is_right);
+    start.map_or(tag, behind_mark)
 }
+
+/// What every header can have.
+const NAMES: [&str; 8] = [
+    "version",
+    "starthtml",
+    "endhtml",
+    "startfragment",
+    "endfragment",
+    "startselection",
+    "endselection",
+    "sourceurl",
+];
 
 /// Name and value of a line that belongs to the header.
 fn header_line(line: &[u8]) -> Option<(String, &[u8])> {
-    const NAMES: [&str; 8] = [
-        "version",
-        "starthtml",
-        "endhtml",
-        "startfragment",
-        "endfragment",
-        "startselection",
-        "endselection",
-        "sourceurl",
-    ];
     let line = line.trim_ascii_start();
     let colon = line.iter().take(32).position(|byte| *byte == b':')?;
     let (name, value) = (&line[..colon], &line[colon + 1..]);
@@ -108,11 +141,10 @@ fn header_line(line: &[u8]) -> Option<(String, &[u8])> {
 
 /// What is before the copied part of the page, and that part.
 fn split(source: &str) -> (&str, &str) {
-    let (head, html) = source.split_at(page_start(source.as_bytes()));
-    let Some(start) = html.find("<!--StartFragment-->") else {
-        return (head, html);
+    let Some(start) = source.find("<!--StartFragment-->") else {
+        return ("", source);
     };
-    let (before, html) = html.split_at(start);
+    let (before, html) = source.split_at(start);
     let end = html.find("<!--EndFragment-->").unwrap_or(html.len());
     (before, &html[..end])
 }
@@ -122,7 +154,7 @@ const LONGEST_CELL: usize = 1000;
 
 /// The table that was copied, if there is nothing else, and whether it goes on.
 pub fn table(data: &[u8]) -> Option<(Table, bool)> {
-    let source = String::from_utf8_lossy(data);
+    let source = String::from_utf8_lossy(page(data));
     let (before, mut html) = split(&source);
     let find = |html: &str, tag: &[u8]| {
         let mut places = html.as_bytes().windows(tag.len());
@@ -825,7 +857,31 @@ mod tests {
                 "Version:0.9\nStartHTML:0027\nSourceApp:Foo\n<b>c</b>",
                 "<b>c</b>",
             ),
+            (
+                "Version:1\nStartHTML:34\nEndHTML:42\nX-App: Foo\n<b>c</b>",
+                "<b>c</b>",
+            ),
             // These are right, however unusual.
+            (
+                "Version:1\nStartHTML:34\nEndHTML:53\nTime:10:30\n<b>c</b>",
+                "Time:10:30\n<b>c</b>",
+            ),
+            (
+                "Version:1\nStartHTML:34\nEndHTML:44\na <b>c</b>\0",
+                "a <b>c</b>\0",
+            ),
+            (
+                "Version:1\nSourceURL:https://a<i>b</i>\n<b>c</b>",
+                "<i>b</i>\n<b>c</b>",
+            ),
+            (
+                "Version:1\nStartHTML:44\nSourceURL:about:blank<i>b</i>\n<b>c</b>",
+                "<i>b</i>\n<b>c</b>",
+            ),
+            (
+                "Version:0.9\nStartHTML:0000\nStartFragment:0046\na <b>c</b>",
+                "a <b>c</b>",
+            ),
             (
                 "Version:0.9\nStartHTML:-1\nStartFragment:0044\na <b>c</b>",
                 "a <b>c</b>",
@@ -843,6 +899,10 @@ mod tests {
             (
                 "Version:0.9\nSourceURL:data:,<i>d</i>\n<b>c</b>",
                 "<b>c</b>",
+            ),
+            (
+                "Version:1\nStartHTML:23\nVersion:2 <b>c</b>",
+                "Version:2 <b>c</b>",
             ),
             // Without tags, the plain text is better.
             ("Version:0.9\r\nfirst\r\nsecond", ""),

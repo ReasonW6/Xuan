@@ -138,12 +138,23 @@ fn doctype_end(page: &[u8]) -> Option<usize> {
         if start.eq_ignore_ascii_case(kind) {
             return Some(page.len() - rest.len() + skip(rest, b">")?);
         }
-        let end: &[u8] = match rest {
-            [b'<', b'!', b'-', b'-', ..] => b"-->",
-            [b'<', b'?', ..] => b">",
-            _ => return None,
+        let end = if let Some(comment) = rest.strip_prefix(b"<!--") {
+            // Browsers end a comment in all of these ways, and the rule has to be where they do.
+            let short = [&b">"[..], b"->"]
+                .into_iter()
+                .find(|end| comment.starts_with(end));
+            let long = || {
+                let ends = comment.windows(4).position(|part| part == b"--!>");
+                let ends = ends.map(|place| place + 4);
+                ends.into_iter().chain(skip(comment, b"-->")).min()
+            };
+            4 + short.map(<[u8]>::len).or_else(long)?
+        } else if rest.starts_with(b"<?") {
+            skip(rest, b">")?
+        } else {
+            return None;
         };
-        rest = &rest[skip(rest, end)?..];
+        rest = &rest[end..];
     }
 }
 
@@ -386,12 +397,15 @@ mod tests {
         let write = |page: &str| String::from_utf8(parts_of(page.as_bytes()).concat()).unwrap();
         let mark = "\u{feff}";
         assert_eq!(write("<b>a</b>"), format!("{RULE}<b>a</b>"));
+        let page = "<!-- a --!><script>1</script><!-- --><!doctype html>";
+        assert_eq!(write(page), format!("{RULE}{page}"));
         for page in ["<b>粗</b>", "\u{feff}<b>粗</b>"] {
             assert_eq!(write(page), format!("{mark}{RULE}<b>粗</b>"));
         }
         for kind in [
             "<!DOCTYPE html>",
             "<?xml version='1.0'?>\n<!-- > -->\n<!doctype html>",
+            "<!-- a --!><!--><!---><!----><!--!> --><!doctype html>",
         ] {
             let page = write(&format!("{kind}\n<b>粗</b>"));
             assert_eq!(page, format!("{mark}{kind}{RULE}\n<b>粗</b>"));
