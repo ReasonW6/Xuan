@@ -60,7 +60,7 @@ pub fn end() {
     pending().end();
 }
 
-/// A file for another program. If it is new, it is deleted again unless a program gets it.
+/// A file for another program. If it is new, it is deleted with this, unless a program may have it.
 pub struct Lent {
     file: PathBuf,
     is_pending: bool,
@@ -71,7 +71,7 @@ impl Lent {
         &self.file
     }
 
-    /// A program has it now, so it stays for a while.
+    /// A program has it now, or could have it, so it stays for a while.
     pub fn keep(mut self) {
         if std::mem::take(&mut self.is_pending) {
             pending().files.remove(&self.file);
@@ -109,24 +109,35 @@ pub fn write_text(name: &str, text: &[u8]) -> Result<Lent> {
 
 /// The same for a page.
 pub fn write_page(name: &str, page: &[u8]) -> Result<Lent> {
-    // The page can come from anywhere, but as a file it must not do anything.
-    let rule = "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">";
-    write_in(
-        &folder(),
-        name,
-        "html",
-        &[mark_of(page), rule.as_bytes(), page],
-    )
+    write_in(&folder(), name, "html", &parts_of(page))
 }
+
+/// The page can come from anywhere, so as a file it must not run scripts or show other pages in
+/// itself. It can still lead to another page, like a link.
+const RULE: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; \
+    object-src 'none'; frame-src 'none'; form-action 'none'\">";
+
+fn parts_of(page: &[u8]) -> [&[u8]; 4] {
+    // Its own mark has to be at the start of the file as well.
+    let page = page.strip_prefix(MARK).unwrap_or(page);
+    // Browsers only look for this at the start.
+    let kind = b"<!doctype";
+    let has_kind = page.get(..kind.len());
+    let has_kind = has_kind.is_some_and(|start| start.eq_ignore_ascii_case(kind));
+    let end = page.iter().position(|byte| *byte == b'>');
+    let end = end.filter(|_| has_kind).map_or(0, |end| end + 1);
+    [mark_of(page), &page[..end], RULE.as_bytes(), &page[end..]]
+}
+
+const MARK: &[u8] = "\u{feff}".as_bytes();
 
 /// What has to be before a text in UTF-8. Without that, some programs take Chinese for another
 /// encoding.
 fn mark_of(text: &[u8]) -> &'static [u8] {
-    let mark = "\u{feff}".as_bytes();
-    if text.is_ascii() || text.starts_with(mark) {
+    if text.is_ascii() || text.starts_with(MARK) {
         return b"";
     }
-    mark
+    MARK
 }
 
 /// The same for a text as RTF, which tells its encoding itself.
@@ -350,6 +361,18 @@ mod tests {
         assert_eq!(again.file(), first_file);
         drop(again);
         assert!(first_file.exists());
+    }
+
+    #[test]
+    fn a_page_keeps_its_encoding_and_kind_before_the_rule() {
+        let write = |page: &str| String::from_utf8(parts_of(page.as_bytes()).concat()).unwrap();
+        let mark = "\u{feff}";
+        assert_eq!(write("<b>a</b>"), format!("{RULE}<b>a</b>"));
+        for page in ["<b>粗</b>", "\u{feff}<b>粗</b>"] {
+            assert_eq!(write(page), format!("{mark}{RULE}<b>粗</b>"));
+        }
+        let page = write("<!DOCTYPE html>\n<b>粗</b>");
+        assert_eq!(page, format!("{mark}<!DOCTYPE html>{RULE}\n<b>粗</b>"));
     }
 
     #[test]

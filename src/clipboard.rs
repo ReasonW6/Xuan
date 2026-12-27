@@ -11,7 +11,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM,
+    DRAGDROP_S_CANCEL, ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT,
+    WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
@@ -27,8 +28,8 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, SHCreateDataObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, IsWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL,
+    CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL, WindowFromPoint,
 };
 use windows::core::{HRESULT, HSTRING, Interface, w};
 
@@ -645,9 +646,11 @@ fn prepare(content: &Content) -> Result<Vec<(u32, Global)>> {
 }
 
 /// How a drag ended.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Dropped {
     Taken,
+    /// The program failed, but it may have taken some of it.
+    Failed(String),
     /// The button was released, but no program says that it took anything. Some take it all the
     /// same.
     Unclear,
@@ -678,12 +681,27 @@ pub fn drag(window: HWND, content: &Content) -> Result<Dropped> {
         let (allowed, mut effect) = (DROPEFFECT_COPY, DROPEFFECT_NONE);
         let source = std::ptr::null_mut();
         let result = SHDoDragDrop(window, object.as_raw(), source, allowed, &mut effect);
-        result.ok()?;
+        if let Err(error) = result.ok() {
+            return Ok(Dropped::Failed(error.message()));
+        }
         Ok(match result {
             DRAGDROP_S_CANCEL => Dropped::Cancelled,
-            _ if effect == DROPEFFECT_NONE => Dropped::Unclear,
-            _ => Dropped::Taken,
+            _ if effect != DROPEFFECT_NONE => Dropped::Taken,
+            // Back on the panel, it was given up.
+            _ if is_over_this_process() => Dropped::Cancelled,
+            _ => Dropped::Unclear,
         })
+    }
+}
+
+fn is_over_this_process() -> bool {
+    unsafe {
+        let (mut place, mut process) = (POINT::default(), 0);
+        if GetCursorPos(&mut place).is_err() {
+            return false;
+        }
+        GetWindowThreadProcessId(WindowFromPoint(place), Some(&mut process));
+        process == std::process::id()
     }
 }
 

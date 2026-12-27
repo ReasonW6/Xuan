@@ -52,7 +52,7 @@ enum Form {
 }
 
 /// What was loaded, with the files that were written for it. They are deleted with this, unless a
-/// program gets them.
+/// program may have them.
 #[derive(Default)]
 pub struct Gathered {
     pub content: Content,
@@ -60,7 +60,7 @@ pub struct Gathered {
 }
 
 impl Gathered {
-    /// A program has got it.
+    /// A program has got it, or could have.
     pub fn keep(self) -> Content {
         self.lent.into_iter().for_each(Lent::keep);
         self.content
@@ -96,6 +96,10 @@ impl Bundle {
         }
         if self.form == Form::Lines {
             content.text = Some(lines.join("\r\n"));
+        }
+        // For those that were written since the first.
+        if lent.len() > 1 {
+            tell_lent();
         }
         Ok(Gathered { content, lent })
     }
@@ -153,13 +157,19 @@ fn write_text(store: &Store, part: &Part, name: &str) -> Result<Lent> {
     lend::write_text(name, &load_text()?)
 }
 
+/// Lets the background process delete later what is there now.
+fn tell_lent() {
+    // A test must not tell the Xuan of the user, which another thread would find.
+    if !cfg!(test) {
+        system::tell_daemon(system::LENT, 0, 0);
+    }
+}
+
 /// Adds a file to the others.
 fn lend_to(all: &mut Vec<Lent>, new: Lent) -> PathBuf {
-    // The background process is told at once to delete it later, because this one may be stopped
-    // before it knows what comes of the rest. It looks for the others when it deletes the first. A
-    // test must not tell the Xuan of the user, which another thread would find.
-    if all.is_empty() && !cfg!(test) {
-        system::tell_daemon(system::LENT, 0, 0);
+    // At once, because this process may be stopped before it knows what comes of the rest.
+    if all.is_empty() {
+        tell_lent();
     }
     let file = new.file().to_owned();
     all.push(new);

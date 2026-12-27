@@ -30,46 +30,41 @@ pub fn parse(data: &[u8]) -> Document {
 }
 
 /// The page without the header, as a file has it. It keeps what surrounds the copied part, because
-/// there are the styles.
+/// there are the styles. It is empty if there are no tags at all.
 pub fn page(data: &[u8]) -> &[u8] {
-    &data[header_length(data)..]
+    &data[page_start(data)..]
 }
 
-/// Length of what is before the page. That is about the clipboard, and tells where the page is from.
-/// The numbers in it say where the page begins, but some programs count wrong.
-fn header_length(data: &[u8]) -> usize {
-    const NAMES: [&[u8]; 8] = [
-        b"Version:",
-        b"StartHTML:",
-        b"EndHTML:",
-        b"StartFragment:",
-        b"EndFragment:",
-        b"StartSelection:",
-        b"EndSelection:",
-        b"SourceURL:",
-    ];
-    let mut length = 0;
-    for line in data.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
-        let begins_with = |name: &&[u8]| {
-            let start = line.get(..name.len());
-            start.is_some_and(|start| start.eq_ignore_ascii_case(name))
-        };
-        if NAMES.iter().any(begins_with) {
-            // The page can follow in the same line.
-            if let Some(end) = line.iter().position(|byte| *byte == b'<') {
-                return length + end;
-            }
-        } else if !line.trim_ascii().is_empty() {
-            break;
-        }
-        length += line.len();
-    }
-    length
+/// Where the page begins. What is before that is about the clipboard, and tells where the page is
+/// from.
+fn page_start(data: &[u8]) -> usize {
+    let Some(tag) = data.iter().position(|byte| *byte == b'<') else {
+        return data.len();
+    };
+    let lowercase = |part: &[u8]| {
+        let part = &part[..part.len().min(4000)];
+        String::from_utf8_lossy(part).to_ascii_lowercase()
+    };
+    // Text can come before the first tag. The header says where it begins, but some programs count
+    // wrong, and nothing of the header may be taken for the page.
+    let header = lowercase(&data[..tag]);
+    let number = header.lines().find_map(|line| {
+        let number = line.trim().strip_prefix("starthtml:")?;
+        number.trim().parse::<usize>().ok()
+    });
+    let is_right = |start: &usize| {
+        (1..=tag).contains(start)
+            && matches!(data[start - 1], b'\r' | b'\n')
+            && !["html:", "fragment:", "selection:", "sourceurl:"]
+                .iter()
+                .any(|name| lowercase(&data[*start..tag]).contains(name))
+    };
+    number.filter(is_right).unwrap_or(tag)
 }
 
 /// What is before the copied part of the page, and that part.
 fn split(source: &str) -> (&str, &str) {
-    let (head, html) = source.split_at(header_length(source.as_bytes()));
+    let (head, html) = source.split_at(page_start(source.as_bytes()));
     let Some(start) = html.find("<!--StartFragment-->") else {
         return (head, html);
     };
@@ -403,10 +398,10 @@ impl Parser {
     fn run(mut self, mut html: &str) -> Document {
         while !html.is_empty() && self.characters < MAX_LENGTH {
             let Some(start) = html.find('<') else {
-                self.text(html);
+                self.text(beginning(html));
                 break;
             };
-            self.text(&html[..start]);
+            self.text(beginning(&html[..start]));
             html = &html[start..];
             if html.starts_with("<!--") {
                 html = html.find("-->").map_or("", |end| &html[end + 3..]);
@@ -598,6 +593,16 @@ impl Parser {
     }
 }
 
+/// As much of a text as can be shown. A long one without tags would be copied several times.
+fn beginning(text: &str) -> &str {
+    // Spaces and entities become fewer characters.
+    let mut end = text.len().min(16 * MAX_LENGTH);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn is_block(name: &str) -> bool {
     matches!(
         name,
@@ -754,22 +759,34 @@ mod tests {
     #[test]
     fn a_page_begins_right_behind_the_header() {
         for (data, expected) in [
+            ("Version:0.9\r\nStartHTML:0001\r\n\r\n<b>c</b>", "<b>c</b>"),
             (
-                "Version:0.9\r\nStartHTML:0001\r\n\r\n<html>a</html>",
-                "<html>a</html>",
-            ),
-            (
-                "Version:0.9\nSourceURL:https://a.b/?q=1\nhello <b>c</b>",
+                "Version:0.9\nStartHTML:0027\nhello <b>c</b>",
                 "hello <b>c</b>",
             ),
-            ("version:0.9 starthtml:12 <b>a</b>", "<b>a</b>"),
-            ("Note: a <b>c</b>", "Note: a <b>c</b>"),
-            ("Version:0.9\r\n", ""),
+            // These numbers are wrong.
+            (
+                "Version:0.9\nStartHTML:0012\nEndHTML:0050\n<b>c</b>",
+                "<b>c</b>",
+            ),
+            (
+                "Version:0.9\nStartHTML:-1\nSourceURL:https://a.b\n<b>c</b>",
+                "<b>c</b>",
+            ),
+            ("Version:0.9\nStartHTML:9999\n<b>c</b>", "<b>c</b>"),
+            // Not every program writes the header like others.
+            ("\u{feff}Version:0.9\nSourceApp:Foo\n<b>c</b>", "<b>c</b>"),
+            ("version:0.9 starthtml:12 <b>c</b>", "<b>c</b>"),
+            // Without tags, the plain text is better.
+            ("Version:0.9\r\nfirst\r\nsecond", ""),
             ("", ""),
         ] {
             assert_eq!(page(data.as_bytes()), expected.as_bytes(), "{data}");
         }
-        assert_eq!(parse(b"Version:0.9\nhello <b>c</b>").text, "hello c");
+        let text = parse(b"Version:0.9\nStartHTML:0027\nhello <b>c</b>").text;
+        assert_eq!(text, "hello c");
+        let long = format!("<pre>{}</pre>", "文".repeat(1 << 20));
+        assert!(parse(long.as_bytes()).text.chars().count() >= MAX_LENGTH);
     }
 
     #[test]
