@@ -120,13 +120,31 @@ const RULE: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"scrip
 fn parts_of(page: &[u8]) -> [&[u8]; 4] {
     // Its own mark has to be at the start of the file as well.
     let page = page.strip_prefix(MARK).unwrap_or(page);
-    // Browsers only look for this at the start.
-    let kind = b"<!doctype";
-    let has_kind = page.get(..kind.len());
-    let has_kind = has_kind.is_some_and(|start| start.eq_ignore_ascii_case(kind));
-    let end = page.iter().position(|byte| *byte == b'>');
-    let end = end.filter(|_| has_kind).map_or(0, |end| end + 1);
+    let end = doctype_end(page).unwrap_or(0);
     [mark_of(page), &page[..end], RULE.as_bytes(), &page[end..]]
+}
+
+/// The end of the doctype, for which browsers only look before everything but comments.
+fn doctype_end(page: &[u8]) -> Option<usize> {
+    let mut rest = page;
+    let skip = |rest: &[u8], end: &[u8]| {
+        let place = rest.windows(end.len()).position(|part| part == end)?;
+        Some(place + end.len())
+    };
+    loop {
+        rest = rest.trim_ascii_start();
+        let kind = b"<!doctype";
+        let start = rest.get(..kind.len())?;
+        if start.eq_ignore_ascii_case(kind) {
+            return Some(page.len() - rest.len() + skip(rest, b">")?);
+        }
+        let end: &[u8] = match rest {
+            [b'<', b'!', b'-', b'-', ..] => b"-->",
+            [b'<', b'?', ..] => b">",
+            _ => return None,
+        };
+        rest = &rest[skip(rest, end)?..];
+    }
 }
 
 const MARK: &[u8] = "\u{feff}".as_bytes();
@@ -371,8 +389,17 @@ mod tests {
         for page in ["<b>粗</b>", "\u{feff}<b>粗</b>"] {
             assert_eq!(write(page), format!("{mark}{RULE}<b>粗</b>"));
         }
-        let page = write("<!DOCTYPE html>\n<b>粗</b>");
-        assert_eq!(page, format!("{mark}<!DOCTYPE html>{RULE}\n<b>粗</b>"));
+        for kind in [
+            "<!DOCTYPE html>",
+            "<?xml version='1.0'?>\n<!-- > -->\n<!doctype html>",
+        ] {
+            let page = write(&format!("{kind}\n<b>粗</b>"));
+            assert_eq!(page, format!("{mark}{kind}{RULE}\n<b>粗</b>"));
+        }
+        assert_eq!(
+            write("<!-- a --><b>a</b>"),
+            format!("{RULE}<!-- a --><b>a</b>")
+        );
     }
 
     #[test]

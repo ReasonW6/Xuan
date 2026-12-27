@@ -1,6 +1,7 @@
 //! Reading from and writing to the system clipboard.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::ops::{Deref, DerefMut};
@@ -11,8 +12,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT,
-    WPARAM,
+    DRAGDROP_S_CANCEL, ERROR_SHARING_VIOLATION, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT,
+    POINT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
@@ -26,10 +27,13 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::{
     CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, OleInitialize,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, SHCreateDataObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL, WindowFromPoint,
+    CallNextHookEx, CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowThreadProcessId,
+    HWND_MESSAGE, IsWindow, MSG, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_GETMESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONUP, WM_NULL,
+    WindowFromPoint,
 };
 use windows::core::{HRESULT, HSTRING, Interface, w};
 
@@ -660,6 +664,14 @@ pub enum Dropped {
 /// Lets the user drop this somewhere, for which a button of the mouse has to be held. Returns after
 /// it was released.
 pub fn drag(window: HWND, content: &Content) -> Result<Dropped> {
+    // It would wait for the mouse of the user.
+    if cfg!(test) {
+        return Ok(Dropped::Cancelled);
+    }
+    drag_for_real(window, content)
+}
+
+fn drag_for_real(window: HWND, content: &Content) -> Result<Dropped> {
     // The one of the `windows` crate does not tell whether it was cancelled.
     windows::core::link!("shell32.dll" "system" fn SHDoDragDrop(
         window: HWND,
@@ -669,18 +681,19 @@ pub fn drag(window: HWND, content: &Content) -> Result<Dropped> {
         effect: *mut DROPEFFECT
     ) -> HRESULT);
 
-    // It would wait for the mouse of the user.
-    if cfg!(test) {
-        return Ok(Dropped::Cancelled);
-    }
     unsafe {
         // Every time, because the panel seldom needs it and starts faster without.
         OleInitialize(None)?;
         let object = data_object(content)?;
         // Moving would delete the files of the user.
         let (allowed, mut effect) = (DROPEFFECT_COPY, DROPEFFECT_NONE);
+        IS_BACK.set(false);
+        let thread = GetCurrentThreadId();
+        let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(watch_release), None, thread)?;
+        // Without a source, Windows shows what is dragged and what will happen to it.
         let source = std::ptr::null_mut();
         let result = SHDoDragDrop(window, object.as_raw(), source, allowed, &mut effect);
+        let _ = UnhookWindowsHookEx(hook);
         if let Err(error) = result.ok() {
             return Ok(Dropped::Failed(error.message()));
         }
@@ -688,9 +701,26 @@ pub fn drag(window: HWND, content: &Content) -> Result<Dropped> {
             DRAGDROP_S_CANCEL => Dropped::Cancelled,
             _ if effect != DROPEFFECT_NONE => Dropped::Taken,
             // Back on the panel, it was given up.
-            _ if is_over_this_process() => Dropped::Cancelled,
+            _ if IS_BACK.get() => Dropped::Cancelled,
             _ => Dropped::Unclear,
         })
+    }
+}
+
+thread_local! {
+    /// Whether the button was released over a window of this process in the current drag.
+    static IS_BACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sees the messages of this thread during a drag. Only when the button is released it is known
+/// what is below the pointer, which can be somewhere else when a program is done with what it got.
+unsafe extern "system" fn watch_release(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let message = &*(lparam.0 as *const MSG);
+        if code >= 0 && message.message == WM_LBUTTONUP {
+            IS_BACK.set(is_over_this_process());
+        }
+        CallNextHookEx(None, code, wparam, lparam)
     }
 }
 
@@ -1198,6 +1228,32 @@ pub mod tests {
             assert!(is_ours());
             read().unwrap()
         })
+    }
+
+    #[test]
+    fn a_drag_over_nothing_leaves_it_unclear_who_took_it() {
+        use windows::Win32::System::StationsAndDesktops::{
+            GetThreadDesktop, HDESK, SetThreadDesktop,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        win::with_private_clipboard(|window| unsafe {
+            let text = Content {
+                text: Some("a".to_owned()),
+                ..Default::default()
+            };
+            // The mouse is not on the desktop of the test.
+            let target = window.0 as isize;
+            let desktop = GetThreadDesktop(GetCurrentThreadId()).unwrap().0 as isize;
+            std::thread::spawn(move || {
+                SetThreadDesktop(HDESK(desktop as *mut _)).unwrap();
+                for _ in 0..100 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let target = Some(HWND(target as *mut _));
+                    let _ = PostMessageW(target, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+                }
+            });
+            assert_eq!(drag_for_real(window, &text).unwrap(), Dropped::Unclear);
+        });
     }
 
     #[test]

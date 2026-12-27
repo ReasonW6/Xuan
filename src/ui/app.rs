@@ -1765,7 +1765,13 @@ impl App {
             Ok(Dropped::Unclear | Dropped::Cancelled) => unsafe {
                 let _ = SetForegroundWindow(self.window);
             },
-            Ok(Dropped::Failed(reason)) => self.notify(format!("对方应用没有接收成功：{reason}")),
+            Ok(Dropped::Failed(reason)) => {
+                // Otherwise the panel closes before anybody can read this.
+                unsafe {
+                    let _ = SetForegroundWindow(self.window);
+                }
+                self.notify(format!("对方应用没有接收成功：{reason}"));
+            }
             Err(error) => self.notify(error.to_string()),
         }
     }
