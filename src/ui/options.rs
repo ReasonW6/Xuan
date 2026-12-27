@@ -1227,11 +1227,16 @@ impl App {
     /// here nor in the background process.
     fn make_room_for(&mut self, backup: &Store) -> Result<()> {
         let (here, there) = (self.store.usage()?, backup.usage()?);
-        self.options.limit = Some(self.settings.limit());
+        let limit = self.settings.limit();
         let settings = &mut self.settings;
-        settings.max_count = settings.max_count.max(here.count + there.count);
-        settings.max_bytes = settings.max_bytes.max(here.bytes + there.bytes);
-        self.store_settings()?;
+        // What is copied meanwhile needs some room as well.
+        settings.max_count = limit.count.max(here.count + there.count + 1000);
+        settings.max_bytes = limit.bytes.max(here.bytes + there.bytes + 4 * GIGABYTE);
+        if let Err(error) = self.store_settings() {
+            (self.settings.max_count, self.settings.max_bytes) = (limit.count, limit.bytes);
+            return Err(error);
+        }
+        self.options.limit = Some(limit);
         system::reload_daemon();
         Ok(())
     }

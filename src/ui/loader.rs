@@ -161,8 +161,8 @@ pub enum Done {
     /// What is in there can be restored now.
     BackupOpened(PathBuf, Result<Store>),
     Restored(Result<Restored>),
-    /// What is dragged with this entry is ready.
-    Gathered(i64, Result<Content>),
+    /// What is dragged is ready, with the number of that request.
+    Gathered(u64, Result<Content>),
 }
 
 pub enum PictureFile {

@@ -87,6 +87,7 @@ fn start(arguments: Arguments) -> Result<()> {
 
 fn uninstall(arguments: &Arguments) -> Result<()> {
     system::stop();
+    lend::delete_all();
     let data = arguments.home().data();
     // Opening the store would create one.
     let settings = if store::exists(&data) {

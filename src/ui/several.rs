@@ -85,14 +85,13 @@ fn files_of(store: &Store, id: i64, time: i64) -> Result<Vec<PathBuf>> {
         "{PICTURE} {}-{:02}-{:02} {:02}.{:02}.{:02}",
         time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
     );
-    Ok(vec![lend::write(&name, &picture)?])
-}
-
-/// Lets the background process look for files that were lent, if there can be some.
-pub fn tell_lent(content: &Content) {
-    if !content.files.is_empty() {
+    let file = lend::write(&name, &picture)?;
+    // At once, because it has to be deleted also if nothing comes of the rest. A test must not tell
+    // the Xuan of the user, which another thread would find.
+    if !cfg!(test) {
         system::tell_daemon(system::LENT, 0, 0);
     }
+    Ok(vec![file])
 }
 
 impl App {
@@ -271,7 +270,6 @@ impl App {
         system::complete_last_copy();
         match bundle.load(&self.store) {
             Ok(content) => {
-                tell_lent(&content);
                 if self.paste_content(&content, None) {
                     self.marked.clear();
                 }
@@ -327,6 +325,7 @@ impl App {
             |entry| entry.pinned,
             |app, id, on| app.store.set_pinned(id, on, win::now_ms()),
         );
+        self.reveal_selection = true;
     }
 
     pub fn group_marked(&mut self, group: i64) {

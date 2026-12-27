@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, IsWindowVisible, KillTimer, SW_HIDE, SW_SHOW, SetForegroundWindow,
-    SetTimer, ShowWindow,
+    GetForegroundWindow, GetSystemMetrics, IsWindowVisible, KillTimer, SM_SWAPBUTTON, SW_HIDE,
+    SW_SHOW, SetForegroundWindow, SetTimer, ShowWindow,
 };
 
 use super::canvas::{Align, Backdrop, Bitmap, Canvas, Rect, rect};
@@ -32,7 +32,6 @@ use super::recent::Recent;
 use super::sample::Samples;
 use super::scene::{Begun, Place, Scene};
 use super::search::{self, Hit, Searcher};
-use super::several::tell_lent;
 use super::sites::{self, Emblem, Interest};
 use super::tags::{clean_name, tag_terms};
 use super::theme::Theme;
@@ -334,8 +333,11 @@ pub struct App {
     /// Where it was before it left the panel, and where a button was pressed last.
     pub last_mouse: Option<(f32, f32)>,
     pub pressed_at: (f32, f32),
-    /// The entry that is dragged out as soon as it is loaded, if the button is still held then.
-    pulled: Option<i64>,
+    /// The entry that is dragged out as soon as it is loaded, if the button is still held then, with
+    /// the number of that request.
+    pulled: Option<(u64, i64)>,
+    /// A key that was for all that were chosen. While it is held, it is not for a single entry.
+    spent_key: Option<VIRTUAL_KEY>,
     /// What the pieces of glass are doing, by their names.
     pub touches: HashMap<u64, Touch>,
     /// How far the page scrolls when its scrollbar moves by one pixel, as it was drawn last.
@@ -472,6 +474,7 @@ impl App {
             last_mouse: None,
             pressed_at: (0.0, 0.0),
             pulled: None,
+            spent_key: None,
             touches: HashMap::new(),
             scroll_ratio: 1.0,
             scroll_ratio_across: 1.0,
@@ -881,7 +884,7 @@ impl App {
                 let word = word.and_then(|term| {
                     // The list shows the name of a file, so it should be found there before the
                     // folders.
-                    let files = preview.lines().filter(|_| entry.kind == Kind::Files);
+                    let files = preview.lines().filter(|_| has_files(entry));
                     let mut files = files.map(|file| super::list::file_name(Path::new(file)));
                     let found = files.find_map(|name| pinyin::find(&name, term).map(str::to_owned));
                     let found = found.or_else(|| pinyin::find(preview, term).map(str::to_owned));
@@ -1430,7 +1433,9 @@ impl App {
                 if let Some(action) =
                     pressed.filter(|action| self.action_at(x, y).as_ref() == Some(action))
                 {
-                    let action = self.meaning_of(action, is_down(VK_CONTROL), is_down(VK_SHIFT));
+                    let (control, shift) = (is_down(VK_CONTROL), is_down(VK_SHIFT));
+                    let action = self.meaning_at((x, y), action, control || shift);
+                    let action = self.meaning_of(action, control, shift);
                     self.perform(action);
                 }
             }
@@ -1716,7 +1721,8 @@ impl App {
             Ok(bundle) => bundle,
             Err(error) => return self.notify(error.to_string()),
         };
-        self.pulled = Some(id);
+        let ticket = self.ticket();
+        self.pulled = Some((ticket, id));
         let archive = self.loader.archive.clone();
         self.loader.request(Request::Task(Box::new(move || {
             // This may be the last copy, of which the history has only the text so far. A test must
@@ -1724,19 +1730,21 @@ impl App {
             if !cfg!(test) {
                 system::complete_last_copy();
             }
-            Done::Gathered(id, archive.read(|store| bundle.load(store)))
+            Done::Gathered(ticket, archive.read(|store| bundle.load(store)))
         })));
     }
 
     /// Lets the user drop what was loaded on another program.
-    fn drop_elsewhere(&mut self, id: i64, content: win::Result<Content>) {
-        if let Ok(content) = &content {
-            tell_lent(content);
-        }
-        if self.pulled != Some(id) {
+    fn drop_elsewhere(&mut self, ticket: u64, content: win::Result<Content>) {
+        let Some((_, id)) = self.pulled.filter(|(awaited, _)| *awaited == ticket) else {
+            return;
+        };
+        self.pulled = None;
+        // The message about that can still be on its way.
+        if !is_button_held() {
             return;
         }
-        (self.pulled, self.mouse) = (None, None);
+        self.mouse = None;
         match content.and_then(|content| clipboard::drag(self.window, &content)) {
             Ok(true) if !self.is_pinned => self.close(),
             // Another one can be dragged while some are chosen.
@@ -1806,6 +1814,7 @@ impl App {
         if let Some((tag, entry)) = tag {
             return self.turn_menu(Contents::Tag(tag, entry));
         }
+        let action = action.map(|action| self.meaning_at((x, y), action, true));
         self.close_menu();
         // The mouse pointer itself takes some room.
         let pointer = rect(x - 2.0, y - 4.0, 4.0, 8.0);
@@ -1846,6 +1855,18 @@ impl App {
             Action::Paste(id) if area.contains((x, y)) => Some(*id),
             _ => None,
         })
+    }
+
+    /// The icon of a program is a button of its own, but it lies on an entry, which is meant by all
+    /// but a simple click.
+    fn meaning_at(&self, (x, y): (f32, f32), action: Action, is_for_entry: bool) -> Action {
+        let is_icon = matches!(action, Action::OnlySource(_)) && self.menu.is_none();
+        let entry = self.entry_at(x, y);
+        let is_for_entry = is_for_entry && self.view == View::List;
+        match entry.filter(|_| is_icon && is_for_entry) {
+            Some(id) => Action::Paste(id),
+            None => action,
+        }
     }
 
     fn wheel(&mut self, notches: f32) {
@@ -2091,7 +2112,18 @@ impl App {
         }
         let selected = self.selected_entry().map(|entry| entry.id);
         let composing = !self.search.composition.is_empty();
-        if self.is_marking() && !composing && self.marked_key(press) {
+        if repeated && self.spent_key == Some(key) {
+            return true;
+        }
+        self.spent_key = None;
+        let is_spent = if key == VK_ESCAPE && self.pulled.is_some() {
+            self.pulled = None;
+            true
+        } else {
+            self.is_marking() && !composing && self.marked_key(press)
+        };
+        if is_spent {
+            self.spent_key = Some(key);
             return true;
         }
         match key {
@@ -2199,7 +2231,9 @@ impl App {
             VK_APPS => Action::MarkedMenu,
             VK_F10 if shift => Action::MarkedMenu,
             VK_P if control => {
-                self.pin_marked();
+                if !repeated {
+                    self.pin_marked();
+                }
                 return true;
             }
             // They have the numbers of their order.
@@ -2679,9 +2713,11 @@ impl App {
             let show = MenuItem::new("打开所在位置", Action::ShowInFolder(id));
             items.push(show.icon(Icon::Folder));
         }
-        // Only the menu of one that is not chosen has this.
-        let mark = MenuItem::new("多选", Action::Mark(id));
-        items.push(mark.icon(Icon::Check).hint("Ctrl+单击"));
+        // In the preview it can be the menu of one that is chosen already.
+        if self.mark_of(id).is_none() {
+            let mark = MenuItem::new("多选", Action::Mark(id));
+            items.push(mark.icon(Icon::Check).hint("Ctrl+单击"));
+        }
         if self.is_narrowed() {
             let locate = MenuItem::new("查看前后的条目", Action::Locate(id));
             items.push(locate.icon(Icon::Search).hint("Ctrl+G"));
@@ -2910,7 +2946,7 @@ impl App {
             Loaded::Task(Done::BackedUp(file, result)) => self.backed_up(&file, result),
             Loaded::Task(Done::BackupOpened(file, backup)) => self.backup_opened(file, backup),
             Loaded::Task(Done::Restored(result)) => self.restored(result),
-            Loaded::Task(Done::Gathered(id, content)) => self.drop_elsewhere(id, content),
+            Loaded::Task(Done::Gathered(ticket, content)) => self.drop_elsewhere(ticket, content),
         }
     }
 
@@ -3116,6 +3152,15 @@ impl App {
 
 pub fn is_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(key.0 as i32) < 0 }
+}
+
+/// Whether the mouse button for clicks is held right now, whatever messages still wait.
+fn is_button_held() -> bool {
+    unsafe {
+        let is_swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let button = if is_swapped { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(button.0 as i32) < 0
+    }
 }
 
 #[cfg(test)]
@@ -4666,6 +4711,14 @@ pub mod tests {
             assert!(find(&mut app, "gz").contains(&file));
             assert_eq!(app.terms_in(file), ["工作"]);
             assert_eq!(app.found_files[&file], files[1]);
+            app.terms = vec!["gz".to_owned()];
+            let picture = app.entries.iter_mut().find(|entry| entry.id == file);
+            let picture = picture.unwrap();
+            (picture.kind, picture.length) = (Kind::Image, 1);
+            picture.preview = "D:\\公众\\工作计划.png".to_owned();
+            app.lowered.clear();
+            app.choose_shown();
+            assert_eq!(app.terms_in(file), ["工作"]);
             app.store.delete(&[file]).unwrap();
             app.load().unwrap();
             assert_eq!(find(&mut app, "#gongzuo"), [tagged]);
@@ -4690,6 +4743,21 @@ pub mod tests {
                 app.action_at(middle.0, middle.1),
                 Some(Action::OnlySource(word))
             );
+            // All but a simple click is for the entry.
+            app.handle(Event::RightClick(middle.0, middle.1));
+            let contents = app.menu.as_ref().and_then(|menu| menu.contents);
+            assert_eq!(contents, Some(Contents::Entry(first)));
+            app.close_menu();
+            let icon = || Action::OnlySource(word);
+            assert_eq!(app.meaning_at(middle, icon(), true), Action::Paste(first));
+            assert_eq!(app.meaning_at(middle, icon(), false), icon());
+            app.perform(Action::Mark(last));
+            app.draw(&mut canvas).unwrap();
+            assert_eq!(
+                app.action_at(middle.0, middle.1),
+                Some(Action::Paste(first))
+            );
+            app.perform(Action::UnmarkAll);
 
             app.perform(Action::OnlySource(word));
             assert_eq!(shown(&app), [last, first]);
@@ -4847,9 +4915,19 @@ pub mod tests {
             assert!(!is_favorite(&app, first) && !is_favorite(&app, second));
             // The keys stay where they were, wherever that is now.
             app.select_entry(other);
-            for _ in 0..2 {
+            for is_pinned in [true, false] {
+                app.reveal_selection = false;
                 app.handle(press(VK_P, true));
+                app.handle(Event::Key(KeyPress {
+                    key: VK_P,
+                    repeated: true,
+                    shift: false,
+                    control: true,
+                    alt: false,
+                }));
+                assert_eq!(app.entry(first).unwrap().pinned, is_pinned);
                 assert_eq!(app.selected_entry().unwrap().id, other);
+                assert!(app.reveal_selection);
             }
             app.draw(&mut canvas).unwrap();
             app.handle(press(VK_T, true));
@@ -4876,15 +4954,25 @@ pub mod tests {
             app.handle(Event::RightClick(paste.x + 5.0, paste.y + 5.0));
             let contents = |app: &App| app.menu.as_ref().and_then(|menu| menu.contents);
             assert_eq!(contents(&app), Some(Contents::Entry(first)));
+            // It is chosen already.
+            let menu = app.entry_menu(first);
+            assert!(!menu.iter().any(|item| item.does(&Action::Mark(first))));
             app.close_menu();
             app.perform(Action::Back);
 
             app.handle(press(VK_DELETE, false));
+            // Those that are left were not meant, however long the key is held.
+            app.handle(held(VK_DELETE));
             assert_eq!(shown(&app).len(), 2);
             assert_eq!(app.toast.as_ref().unwrap().text, "已删除 2 条");
             app.handle(press(VK_Z, true));
             assert_eq!(shown(&app).len(), 4);
             assert!(!app.is_marking());
+
+            app.perform(Action::Mark(first));
+            app.handle(press(VK_ESCAPE, false));
+            app.handle(held(VK_ESCAPE));
+            assert!(!app.is_marking() && !app.closing);
 
             // Those that are cleaned up while their menu is open are not pasted as nothing.
             app.perform(Action::Mark(first));
@@ -4972,7 +5060,7 @@ pub mod tests {
             assert_eq!(app.pulled_out(x + 3.0, y), None);
             assert_eq!(app.pulled_out(x, y + 7.0), Some(id));
             app.handle(Event::MouseMove(x, y + 7.0));
-            assert_eq!(app.pulled, Some(id));
+            assert_eq!(app.pulled.map(|(_, id)| id), Some(id));
             wait_until(&mut app, |app| app.pulled.is_none());
             // It is not dragged when it is ready only after the button was released.
             app.handle(Event::MouseDown(x, y));
@@ -4981,6 +5069,13 @@ pub mod tests {
             assert_eq!(app.pulled, None);
             app.handle(Event::MouseDown(x, y));
             app.handle(Event::MouseMove(x, y + 7.0));
+            // What an earlier try was about does not count any more.
+            let (ticket, _) = app.pulled.unwrap();
+            app.drop_elsewhere(ticket - 1, Ok(Content::default()));
+            assert!(app.pulled.is_some());
+            app.handle(press(VK_ESCAPE, false));
+            app.handle(held(VK_ESCAPE));
+            assert!(app.pulled.is_none() && !app.closing);
             // Releasing the button is not a click any more.
             assert_eq!(app.pressed, None);
             app.handle(Event::MouseUp(x, y + 7.0));

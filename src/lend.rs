@@ -30,16 +30,20 @@ fn write_in(folder: &Path, name: &str, picture: &[u8]) -> Result<PathBuf> {
             1 => format!("{name}.{ending}"),
             _ => format!("{name} ({number}).{ending}"),
         });
-        let is_there = file.exists();
-        if is_there && std::fs::read(&file).is_ok_and(|there| there != picture) {
-            continue;
-        }
-        // The same picture is often used again. It is written once more, so that it stays as long as
-        // a new one. That is not possible while a program reads it.
-        match std::fs::write(&file, picture) {
-            Ok(()) => return Ok(file),
-            Err(_) if is_there => {}
-            Err(error) => return Err(error.into()),
+        let Ok(there) = file.metadata() else {
+            let result = std::fs::write(&file, picture);
+            if result.is_err() {
+                // A part of it would be of no use.
+                let _ = std::fs::remove_file(&file);
+            }
+            return result.map(|()| file).map_err(Into::into);
+        };
+        // The same picture is often used again. A program may still need the file, so it is never
+        // changed, but one that is about to be deleted is not lent again.
+        let age = there.modified().map(|written| written.elapsed());
+        let stays = age.is_ok_and(|age| age.is_ok_and(|age| age < TIME / 2));
+        if stays && std::fs::read(&file).is_ok_and(|there| there == picture) {
+            return Ok(file);
         }
     }
     unreachable!()
@@ -92,6 +96,11 @@ pub fn clean() -> bool {
     clean_in(&folder(), TIME)
 }
 
+/// Deletes all of them, because nobody will do that later.
+pub fn delete_all() {
+    clean_in(&folder(), Duration::ZERO);
+}
+
 fn clean_in(folder: &Path, time: Duration) -> bool {
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let mut are_left = false;
@@ -125,13 +134,21 @@ mod tests {
         assert_eq!(write(b"\0\0\0\x18ftypheic"), folder.join("图片.heic"));
         assert_eq!(write(b"\0\0\0\x18ftypavif"), folder.join("图片.avif"));
         assert_eq!(write(b"\0\0\x01\0\x01"), folder.join("图片.ico"));
-        // A program that still reads one keeps it from being written.
+        // A program that still reads one is not disturbed when it is lent again.
+        let time = |file: &Path| file.metadata().unwrap().modified().unwrap();
+        let written = time(&one);
         {
             const READ: u32 = 1;
             let mut options = std::fs::OpenOptions::new();
             let _reader = options.read(true).share_mode(READ).open(&one).unwrap();
-            assert_eq!(write(b"\x89PNG one"), folder.join("图片 (3).png"));
+            assert_eq!(write(b"\x89PNG one"), one);
         }
+        assert_eq!(time(&one), written);
+        // The next one should not lose its file soon.
+        let old = std::fs::OpenOptions::new().write(true).open(&one).unwrap();
+        old.set_modified(written - TIME * 2 / 3).unwrap();
+        drop(old);
+        assert_eq!(write(b"\x89PNG one"), folder.join("图片 (3).png"));
         assert!(clean_in(&folder, TIME));
         assert_eq!(std::fs::read(&one).unwrap(), b"\x89PNG one");
         assert!(!clean_in(&folder, Duration::ZERO));

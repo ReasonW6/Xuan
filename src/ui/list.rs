@@ -1542,8 +1542,13 @@ impl App {
     pub fn offer_source(&mut self, canvas: &Canvas, entry: &Entry, area: Rect) {
         let Some(id) = entry.source else { return };
         let name = self.source_name(id);
-        // On the page where an entry is changed, a click would leave that.
-        if !matches!(self.view, View::List | View::Preview) {
+        // On the page where an entry is changed, a click would leave that. While several are being
+        // chosen, it means the entry.
+        let is_button = match self.view {
+            View::List => !self.is_marking(),
+            view => view == View::Preview,
+        };
+        if !is_button {
             return self.explain(canvas, area, name);
         }
         let is_only = self.filter == Filter::Source(id);
