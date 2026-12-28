@@ -574,6 +574,8 @@ impl App {
             let area = rect(x, middle - height / 2.0, width, height);
             let radius = height * 0.22;
             if theme.fluent {
+                // The letter is in the middle of what is seen.
+                let area = canvas.snap(area);
                 fluent::draw_key(canvas, &theme, area);
                 canvas.text(key, style, area, Align::Center, theme.text);
                 x -= height * KEY_GAP;

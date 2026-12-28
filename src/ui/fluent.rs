@@ -264,7 +264,6 @@ pub fn draw_pill(canvas: &Canvas, area: Rect, color: Color) {
 
 /// A key, which looks like a button that nobody can press.
 pub fn draw_key(canvas: &mut Canvas, theme: &Theme, area: Rect) {
-    let area = canvas.snap(area);
     let round = CONTROL.min(area.height * 0.22);
     canvas.fill(area, round, theme.control);
     draw_edge(canvas, area, round, &theme.edge_of_control());
