@@ -64,4 +64,8 @@ cargo test
 
 方案见 [docs/spec.md](docs/spec.md)，术语见 [GLOSSARY.md](GLOSSARY.md)，技术决策见 [docs/adr](docs/adr)。
 
+## 许可
+
+Xuan 使用 [MIT 许可证](LICENSE)。
+
 液态玻璃的着色器和动效移植自 [Liquid Glass UI](https://github.com/bilalgursen/liquid-glass)，许可见 [LICENSES.md](LICENSES.md)。拼音数据来自 [pinyin-data](https://github.com/mozillazg/pinyin-data)，许可在同一文件中。
