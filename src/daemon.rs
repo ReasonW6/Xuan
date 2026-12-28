@@ -25,7 +25,7 @@ use crate::settings::{Settings, Shortcut};
 use crate::store::Store;
 use crate::system::*;
 use crate::trail::{Marks, Place};
-use crate::win::{self, Lock, Result, is_same_path, process_id, process_path};
+use crate::win::{self, Lock, Process, Result, is_same_path, process_id, process_path};
 
 const TRAY: u32 = WM_APP + 20;
 const TRAY_ID: u32 = 1;
@@ -460,11 +460,12 @@ fn source_program() -> Option<Program> {
     };
     let owner = unsafe { GetClipboardOwner() }.ok();
     let owner = owner.filter(|window| !window.is_invalid()).map(process_id);
-    let writer = owner.and_then(|id| Some((id, process_path(id)?)));
-    let writer = writer.filter(|(_, path)| !is_one_of(&REMOTE, path));
+    // Some helpers end right after this, so it is held on to from here on.
+    let writer = owner.and_then(Process::open);
+    let writer = writer.filter(|writer| !is_one_of(&REMOTE, &writer.path));
     let is_known = writer.is_some();
     let foreground = foreground_program();
-    let Some((id, path)) = writer.filter(|(_, path)| !is_one_of(&HELPERS, path)) else {
+    let Some(writer) = writer.filter(|writer| !is_one_of(&HELPERS, &writer.path)) else {
         // Many programs that have no window for the clipboard are tools, but not all.
         let place = if is_known {
             Place::Front
@@ -477,16 +478,16 @@ fn source_program() -> Option<Program> {
             place,
         });
     };
-    if foreground.is_some_and(|foreground| is_same_path(&foreground, &path)) {
+    if foreground.is_some_and(|foreground| is_same_path(&foreground, &writer.path)) {
         return Some(Program {
-            path,
+            path: writer.path,
             app: None,
             place: Place::Front,
         });
     }
     Some(Program {
-        app: win::app_of(id, &path),
-        path,
+        app: writer.app(),
+        path: writer.path,
         place: Place::Behind,
     })
 }

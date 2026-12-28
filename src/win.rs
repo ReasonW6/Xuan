@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Globalization::{CP_UTF8, MultiByteToWideChar, WideCharToMultiByte};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -11,9 +12,6 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
-};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -60,17 +58,52 @@ pub fn process_id(window: HWND) -> u32 {
     id
 }
 
-pub fn process_path(id: u32) -> Option<PathBuf> {
-    unsafe {
-        let process = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?);
-        let mut buffer = [0u16; 1024];
-        let mut length = buffer.len() as u32;
-        let output = PWSTR(buffer.as_mut_ptr());
-        QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, output, &mut length).ok()?;
-        Some(PathBuf::from(String::from_utf16_lossy(
-            &buffer[..length as usize],
-        )))
+/// A program that was running when this was made. It may have ended since.
+pub struct Process {
+    handle: Handle,
+    pub path: PathBuf,
+}
+
+impl Process {
+    pub fn open(id: u32) -> Option<Self> {
+        unsafe {
+            let handle = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?);
+            let mut buffer = [0u16; 1024];
+            let mut length = buffer.len() as u32;
+            let output = PWSTR(buffer.as_mut_ptr());
+            QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, output, &mut length).ok()?;
+            let path = PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize]));
+            Some(Self { handle, path })
+        }
     }
+
+    /// The process that has started this one. It may have ended, too.
+    fn parent_id(&self) -> Option<u32> {
+        let mut facts = PROCESS_BASIC_INFORMATION::default();
+        let size = size_of_val(&facts) as u32;
+        let target = (&raw mut facts).cast();
+        // A list of all processes would not have this one any more when it has ended.
+        let result = unsafe {
+            NtQueryInformationProcess(self.handle.0, ProcessBasicInformation, target, size, &mut 0)
+        };
+        result
+            .is_ok()
+            .then_some(facts.InheritedFromUniqueProcessId as u32)
+    }
+
+    /// The app that this is a part of, if it is another program. Such a part has no icon, is
+    /// installed with the app and was started by it.
+    pub fn app(&self) -> Option<PathBuf> {
+        if has_icon(&self.path) {
+            return None;
+        }
+        let app = process_path(self.parent_id()?)?;
+        (is_part(&self.path, &app) && has_icon(&app)).then_some(app)
+    }
+}
+
+pub fn process_path(id: u32) -> Option<PathBuf> {
+    Some(Process::open(id)?.path)
 }
 
 /// Windows does not care about the case of a path, and may report either.
@@ -82,16 +115,6 @@ fn lowercase(path: &Path) -> PathBuf {
     path.to_string_lossy().to_lowercase().into()
 }
 
-/// The app that a running program is a part of, if it is another program. Such a part has no icon,
-/// is installed with the app and was started by it.
-pub fn app_of(id: u32, program: &Path) -> Option<PathBuf> {
-    if has_icon(program) {
-        return None;
-    }
-    let app = process_path(parent_id(id)?)?;
-    (is_part(program, &app) && has_icon(&app)).then_some(app)
-}
-
 fn is_part(program: &Path, app: &Path) -> bool {
     let folder = app.parent().map(lowercase);
     folder.is_some_and(|folder| lowercase(program).starts_with(folder))
@@ -100,25 +123,6 @@ fn is_part(program: &Path, app: &Path) -> bool {
 fn has_icon(program: &Path) -> bool {
     const COUNT: i32 = -1;
     unsafe { ExtractIconExW(&HSTRING::from(program.as_os_str()), COUNT, None, None, 0) > 0 }
-}
-
-/// The process that has started another one. It may have ended since.
-fn parent_id(id: u32) -> Option<u32> {
-    unsafe {
-        let processes = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
-        let mut process = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut found = Process32FirstW(processes.0, &mut process);
-        while found.is_ok() {
-            if process.th32ProcessID == id {
-                return Some(process.th32ParentProcessID);
-            }
-            found = Process32NextW(processes.0, &mut process);
-        }
-        None
-    }
 }
 
 unsafe fn token_is_elevated(process: HANDLE) -> Option<bool> {
@@ -487,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn the_process_that_started_another_one_is_found() {
+    fn the_process_that_started_another_one_is_found_even_after_that_has_ended() {
         use std::process::{Command, Stdio};
         // It takes a minute, unless it is ended.
         let mut child = Command::new("ping.exe")
@@ -495,9 +499,11 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let parent = parent_id(child.id());
+        let process = Process::open(child.id()).unwrap();
+        let before = process.parent_id();
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(parent, Some(std::process::id()));
+        let ours = Some(std::process::id());
+        assert_eq!((before, process.parent_id()), (ours, ours));
     }
 }
