@@ -5220,6 +5220,26 @@ pub mod tests {
     }
 
     #[test]
+    fn the_name_of_the_program_ends_the_last_page() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-nameplate", window);
+            let mut canvas = hidden_canvas();
+            app.perform(Action::OpenSettings);
+            app.options.page = Page::System;
+            // Settles the animation in which the page appears.
+            while app.needs_frame() {
+                app.draw(&mut canvas).unwrap();
+            }
+            let plate = app.anchor_of(&Action::Option(Choice::OpenProject));
+            let end = app.frame.height - plate.bottom();
+            assert!((0.0..20.0).contains(&end), "{end}");
+            let last = app.anchor_of(&Action::Option(Choice::Restore));
+            assert!(plate.y > last.bottom());
+            assert!(app.options.height <= app.frame.list().height + 0.01);
+        });
+    }
+
+    #[test]
     fn a_backup_is_restored_whole_even_if_the_history_is_full() {
         with_private_clipboard(|window| {
             let mut app = plain_app("app-backup", window);

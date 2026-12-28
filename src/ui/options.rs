@@ -16,6 +16,7 @@ use super::app::{Action, App, Focus, View};
 use super::canvas::{Align, BOTTOM_FADE, Canvas, Color, Edge, Rect, Style, TOP_FADE, rect};
 use super::field::Field;
 use super::icons::Icon;
+use super::liquid::Glass;
 use super::list::local_time;
 use super::loader::{Done, Request};
 use super::motion::SMOOTH;
@@ -39,6 +40,10 @@ const CARD: f32 = sample::HEIGHT;
 const KEY_ROW: f32 = 26.0;
 /// Buttons within a row.
 const SMALL: f32 = 32.0;
+/// Height of the name of the program at the end of the last page.
+const NAMEPLATE: f32 = 34.0;
+/// The page of the project.
+const PROJECT: &str = env!("CARGO_PKG_REPOSITORY");
 
 /// Parts of the settings, one tab each.
 #[derive(Clone, Copy, Debug, PartialEq, Hash)]
@@ -98,6 +103,7 @@ pub enum Choice {
     OpenData,
     Backup,
     Restore,
+    OpenProject,
     Welcome(bool),
 }
 
@@ -461,15 +467,14 @@ impl App {
     fn draw_shortcuts(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
         let theme = self.theme;
         let sheet = self.sheet(canvas, y, 3.0 * ROW);
-        let details = "代替系统自带的剪贴板";
-        let row = self.row(canvas, sheet, 0, "用 Win+V 打开面板", details);
+        let row = self.row(canvas, sheet, 0, "用 Win+V 打开面板", "");
         let action = Action::Option(Choice::WinV);
         self.draw_switch(canvas, "win v", row, self.settings.take_win_v, action);
         for (index, label, details, recording, shortcut) in [
             (
                 1,
                 "打开面板",
-                "再按一次就关闭",
+                "",
                 Recording::Panel,
                 self.settings.panel_shortcut,
             ),
@@ -608,13 +613,7 @@ impl App {
                 "条",
             ),
             (1, "最多占用", "两个上限，先到先算", Focus::MaxSpace, "GB"),
-            (
-                2,
-                "图标最多占用",
-                "超出后从最旧的开始清理",
-                Focus::MaxIcons,
-                "MB",
-            ),
+            (2, "图标最多占用", "", Focus::MaxIcons, "MB"),
         ] {
             let row = self.row(canvas, sheet, index, label, details);
             const FIELD: f32 = 82.0;
@@ -631,8 +630,7 @@ impl App {
         }
 
         let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW);
-        let details = "暂停期间复制的内容不会留下";
-        let row = self.row(canvas, sheet, 0, "暂停记录", details);
+        let row = self.row(canvas, sheet, 0, "暂停记录", "");
         let action = Action::Option(Choice::Pause);
         self.draw_switch(canvas, "pause", row, self.settings.paused, action);
 
@@ -647,12 +645,7 @@ impl App {
         let height = ROW + PROGRAM * excluded.len() as f32;
         let height = height + if excluded.is_empty() { 0.0 } else { 6.0 };
         let sheet = self.sheet(canvas, sheet.bottom() + GAP, height);
-        let details = if excluded.is_empty() {
-            "现在记录所有应用"
-        } else {
-            "这些应用里复制的内容不会留下"
-        };
-        self.row(canvas, sheet, 0, "不记录的应用", details);
+        self.row(canvas, sheet, 0, "不记录的应用", "");
         let add = rect(
             inner.right() - 60.0,
             sheet.y + (ROW - SMALL) / 2.0,
@@ -676,10 +669,8 @@ impl App {
     }
 
     fn draw_system(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
-        let theme = self.theme;
         let sheet = self.sheet(canvas, y, 3.0 * ROW);
-        let details = "登录后在后台运行，约占 3 MB 内存";
-        let row = self.row(canvas, sheet, 0, "开机自启动", details);
+        let row = self.row(canvas, sheet, 0, "开机自启动", "");
         let action = Action::Option(Choice::Autostart);
         self.draw_switch(canvas, "autostart", row, self.settings.autostart, action);
         let details = "这样才能粘贴到管理员权限的窗口";
@@ -727,23 +718,55 @@ impl App {
             self.draw_button(canvas, area, label, kind, Action::Option(choice));
         }
 
-        let online = if self.settings.site_icons {
-            "只为网站图标联网"
-        } else {
-            "不联网"
+        // At the bottom of the panel if there is room, otherwise below everything else.
+        let bottom = y + self.frame.list().height - 2.0 - MARGIN;
+        let top = (sheet.bottom() + 14.0).max(bottom - NAMEPLATE);
+        self.draw_nameplate(canvas, top);
+        top + NAMEPLATE
+    }
+
+    /// The name and version of the program. A click opens the page of the project.
+    fn draw_nameplate(&mut self, canvas: &mut Canvas, y: f32) {
+        const ICON: f32 = 18.0;
+        const OPEN: f32 = 14.0;
+        let theme = self.theme;
+        let (name, version) = ("Xuan", env!("CARGO_PKG_VERSION"));
+        let name_width = canvas.layout(name, Style::LabelMedium, 100.0, 1).width;
+        let version_width = canvas.layout(version, Style::Label, 100.0, 1).width;
+        let width = 12.0 + ICON + 8.0 + name_width + 6.0 + version_width + 8.0 + OPEN + 12.0;
+        let area = rect((self.frame.width - width) / 2.0, y, width, NAMEPLATE);
+        let area = canvas.snap(area);
+        let action = Action::Option(Choice::OpenProject);
+        let hover = self.hover(canvas, "nameplate", area);
+        self.explain(canvas, area, "在 GitHub 上查看");
+        let part = |x: f32, width: f32| rect(x, area.y, width, area.height);
+        let icon = part(area.x + 12.0, ICON);
+        let name_area = part(icon.right() + 8.0, name_width + 1.0);
+        let version_area = part(name_area.x + name_width + 6.0, version_width + 1.0);
+        let open = part(version_area.x + version_width + 8.0, OPEN);
+        let picture = rect(icon.x, area.y + (area.height - ICON) / 2.0, ICON, ICON);
+        let program = std::env::current_exe().unwrap_or_default();
+        let draw = |app: &mut Self, canvas: &mut Canvas| {
+            app.draw_file_icon(canvas, &program, picture);
+            let color = theme.text.mix(theme.accent, hover);
+            canvas.text(name, Style::LabelMedium, name_area, Align::Start, color);
+            let color = theme.tertiary.mix(theme.accent, hover);
+            canvas.text(version, Style::Label, version_area, Align::Start, color);
+            let color = theme.icon.mix(theme.accent, hover);
+            canvas.icon(Icon::Open, OPEN, open, color);
         };
-        let text = format!(
-            "Xuan {}，历史加密保存在本机，{online}",
-            env!("CARGO_PKG_VERSION")
-        );
-        let line = rect(
-            MARGIN + PADDING,
-            sheet.bottom() + 12.0,
-            self.frame.width - 2.0 * (MARGIN + PADDING),
-            16.0,
-        );
-        canvas.text(&text, Style::Label, line, Align::Start, theme.tertiary);
-        line.bottom()
+        if theme.glass {
+            let glass = Glass::Clear(0.6);
+            let pose = self.glass_button(canvas, "nameplate", (area, true), glass, &action);
+            pose.draw(canvas, |canvas| draw(self, canvas));
+        } else {
+            let round = NAMEPLATE / 2.0;
+            canvas.fill(area, round, theme.sheet);
+            canvas.fill(area, round, theme.tinted.fade(hover));
+            canvas.stroke(area, round, theme.edge, 1.0);
+            draw(self, canvas);
+        }
+        self.on_click(canvas, area, action);
     }
 
     // ---- changes ----
@@ -916,6 +939,7 @@ impl App {
                 self.settings.hide_tray_icon = !self.settings.hide_tray_icon;
                 self.save_settings();
             }
+            Choice::OpenProject => system::open(PROJECT),
             Choice::OpenData => system::open(&self.arguments.home().data().to_string_lossy()),
             Choice::Backup => {
                 let day = local_time(win::now_ms());
