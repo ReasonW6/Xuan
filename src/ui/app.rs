@@ -360,7 +360,7 @@ pub struct App {
     pub caret: Option<Rect>,
     pub caret_visible: bool,
     /// Whether the caret does so, and whether the timer for that runs.
-    blinks: bool,
+    pub blinks: bool,
     timer_runs: bool,
     /// Area that can be seen and clicked, in window coordinates.
     pub clip: Rect,

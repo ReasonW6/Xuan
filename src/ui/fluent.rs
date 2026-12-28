@@ -5,7 +5,7 @@
 //! has chosen in the settings of Windows. Edges of controls have a stronger line at one end, as if
 //! light fell on them from above.
 
-use super::app::{Action, App, Focus};
+use super::app::{Action, App, Drag, Focus};
 use super::canvas::{Canvas, Color, Rect, Style, rect};
 use super::icons::Icon;
 use super::motion::{FAST, SMOOTH};
@@ -264,6 +264,7 @@ pub fn draw_pill(canvas: &Canvas, area: Rect, color: Color) {
 
 /// A key, which looks like a button that nobody can press.
 pub fn draw_key(canvas: &mut Canvas, theme: &Theme, area: Rect) {
+    let area = canvas.snap(area);
     let round = CONTROL.min(area.height * 0.22);
     canvas.fill(area, round, theme.control);
     draw_edge(canvas, area, round, &theme.edge_of_control());
@@ -354,7 +355,10 @@ impl App {
         let press = self.motion.toggle(("press", label), is_pressed, FAST);
         let colored = |fill: Color, text: Color| {
             let fill = fill.fade(1.0 - 0.1 * hover.max(press) - 0.1 * press);
-            (fill, text.fade(1.0 - 0.3 * press), theme.edge_on_color())
+            // Black on a bright color can be fainter than white on a dark one.
+            let pressed = if text == BLACK { 0.5 } else { 0.7 };
+            let text = text.fade(1.0 - (1.0 - pressed) * press);
+            (fill, text, theme.edge_on_color())
         };
         let (fill, color, edge) = match kind {
             Button::Primary => colored(theme.primary, theme.on_primary),
@@ -452,9 +456,8 @@ impl App {
     /// `at` is where the middle of the knob is.
     pub fn draw_fluent_slider(&mut self, canvas: &mut Canvas, track: Rect, hover: f32, at: f32) {
         let theme = self.theme;
-        let is_pressed =
-            self.pressed.as_ref() == Some(&Action::Option(super::options::Choice::Tint));
-        let press = self.motion.toggle("press slider", is_pressed, FAST);
+        let is_held = matches!(self.drag, Some(Drag::Tint));
+        let press = self.motion.toggle("press slider", is_held, FAST);
         canvas.fill(track, 2.0, theme.strong());
         let filled = rect(track.x, track.y, at - track.x, track.height);
         canvas.fill(filled, 2.0, theme.primary);

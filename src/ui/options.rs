@@ -761,11 +761,11 @@ impl App {
         let program = std::env::current_exe().unwrap_or_default();
         let draw = |app: &mut Self, canvas: &mut Canvas| {
             app.draw_file_icon(canvas, &program, picture);
-            let color = theme.text.mix(theme.accent, hover);
+            let color = theme.text.mix(theme.lit, hover);
             canvas.text(name, Style::LabelMedium, name_area, Align::Start, color);
-            let color = theme.tertiary.mix(theme.accent, hover);
+            let color = theme.tertiary.mix(theme.lit, hover);
             canvas.text(version, Style::Label, version_area, Align::Start, color);
-            let color = theme.icon.mix(theme.accent, hover);
+            let color = theme.icon.mix(theme.lit, hover);
             canvas.icon(Icon::Open, OPEN, open, color);
         };
         if theme.glass {

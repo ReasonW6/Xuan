@@ -1656,7 +1656,7 @@ impl App {
             let mut color = theme.secondary;
             if can_click {
                 let hover = self.hover(canvas, ("tags", entry), area);
-                color = color.mix(theme.accent, hover);
+                color = color.mix(theme.lit, hover);
                 self.explain(canvas, area, names.join("  "));
                 self.on_click(canvas, area, Action::TagsMenu(entry));
             }

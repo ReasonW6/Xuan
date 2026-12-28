@@ -72,7 +72,9 @@ impl App {
             let has_text = !self.search.display().is_empty();
             self.glass_field(canvas, "search", area, has_text);
         } else if theme.fluent {
-            self.draw_fluent_field(canvas, focus, area, (hover, focused));
+            // In a pinned panel beside the window that is used, nothing can be typed.
+            let is_typing = focused && self.blinks;
+            self.draw_fluent_field(canvas, focus, area, (hover, is_typing));
         } else if focus == Focus::Search {
             canvas.fill(area, round, theme.sheet.mix(theme.sheet_hover, hover * 0.5));
             canvas.stroke(area, round, resting, 1.0);

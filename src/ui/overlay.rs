@@ -1364,7 +1364,7 @@ impl App {
             let width = keys_width(canvas, keys, 32.0);
             self.draw_keys(canvas, keys, inner.x + width, middle, 32.0);
             let arrow = rect(card.right() - 34.0, middle - 9.0, 18.0, 18.0);
-            let color = theme.icon.mix(theme.accent, hover);
+            let color = theme.icon.mix(theme.lit, hover);
             canvas.icon(Icon::Next, 18.0, arrow, color);
             if take {
                 let mark = rect(inner.x + width + 10.0, middle - 10.0, 40.0, 20.0);
