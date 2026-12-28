@@ -74,6 +74,7 @@ pub struct Settings {
     pub panel_size: PanelSize,
     pub autostart: bool,
     pub run_as_admin: bool,
+    pub hide_tray_icon: bool,
     /// The first-run question about Win+V has been answered.
     pub welcomed: bool,
 }
@@ -105,6 +106,7 @@ impl Default for Settings {
             panel_size: PanelSize::default(),
             autostart: true,
             run_as_admin: false,
+            hide_tray_icon: false,
             welcomed: false,
         }
     }
@@ -198,6 +200,7 @@ impl Settings {
         visit("panel_size", &mut self.panel_size)?;
         visit("autostart", &mut self.autostart)?;
         visit("run_as_admin", &mut self.run_as_admin)?;
+        visit("hide_tray_icon", &mut self.hide_tray_icon)?;
         visit("welcomed", &mut self.welcomed)
     }
 }
@@ -405,6 +408,7 @@ mod tests {
                 key: 0x51,
             },
             take_win_v: true,
+            hide_tray_icon: true,
             ..Default::default()
         };
         changed.save_changes(&Settings::default(), &store).unwrap();

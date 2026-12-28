@@ -5200,6 +5200,26 @@ pub mod tests {
     }
 
     #[test]
+    fn hiding_the_tray_icon_is_remembered_and_can_be_undone() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-tray-icon", window);
+            let mut canvas = hidden_canvas();
+            app.perform(Action::OpenSettings);
+            app.options.page = Page::System;
+            for hidden in [true, false] {
+                app.draw(&mut canvas).unwrap();
+                let switch = app.anchor_of(&Action::Option(Choice::TrayIcon));
+                let (x, y) = (switch.x + 4.0, switch.y + 4.0);
+                app.handle(Event::MouseDown(x, y));
+                app.handle(Event::MouseUp(x, y));
+                assert_eq!(app.settings.hide_tray_icon, hidden);
+                let stored = Settings::load(&app.store).unwrap();
+                assert_eq!(stored.hide_tray_icon, hidden);
+            }
+        });
+    }
+
+    #[test]
     fn a_backup_is_restored_whole_even_if_the_history_is_full() {
         with_private_clipboard(|window| {
             let mut app = plain_app("app-backup", window);

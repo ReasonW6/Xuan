@@ -93,6 +93,7 @@ pub enum Choice {
     ClearSiteIcons,
     Autostart,
     Admin,
+    TrayIcon,
     MoveData,
     OpenData,
     Backup,
@@ -676,7 +677,7 @@ impl App {
 
     fn draw_system(&mut self, canvas: &mut Canvas, y: f32) -> f32 {
         let theme = self.theme;
-        let sheet = self.sheet(canvas, y, 2.0 * ROW);
+        let sheet = self.sheet(canvas, y, 3.0 * ROW);
         let details = "登录后在后台运行，约占 3 MB 内存";
         let row = self.row(canvas, sheet, 0, "开机自启动", details);
         let action = Action::Option(Choice::Autostart);
@@ -685,6 +686,11 @@ impl App {
         let row = self.row(canvas, sheet, 1, "以管理员身份运行", details);
         let action = Action::Option(Choice::Admin);
         self.draw_switch(canvas, "admin", row, self.settings.run_as_admin, action);
+        let details = "再次运行 Xuan 也能打开面板";
+        let row = self.row(canvas, sheet, 2, "隐藏托盘图标", details);
+        let action = Action::Option(Choice::TrayIcon);
+        let hidden = self.settings.hide_tray_icon;
+        self.draw_switch(canvas, "tray icon", row, hidden, action);
 
         let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW + SMALL + PADDING);
         let width = self.frame.width - 2.0 * (MARGIN + PADDING);
@@ -906,6 +912,10 @@ impl App {
             }
             Choice::Autostart => self.switch_autostart(),
             Choice::Admin => self.switch_admin_mode(),
+            Choice::TrayIcon => {
+                self.settings.hide_tray_icon = !self.settings.hide_tray_icon;
+                self.save_settings();
+            }
             Choice::OpenData => system::open(&self.arguments.home().data().to_string_lossy()),
             Choice::Backup => {
                 let day = local_time(win::now_ms());

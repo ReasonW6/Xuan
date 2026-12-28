@@ -115,7 +115,7 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
         allow_dark_menus();
         with(|daemon| {
             daemon.register_shortcuts();
-            daemon.update_tray(NIM_ADD);
+            daemon.update_tray();
         });
         AddClipboardFormatListener(window)?;
         with(|daemon| daemon.recorder.send(Job::Found(Origin::now())));
@@ -204,7 +204,7 @@ extern "system" fn window_proc(
             with(|daemon| daemon.recorder.await_last_copy());
         }
         WM_DESTROY => {
-            with(|daemon| daemon.update_tray(NIM_DELETE));
+            with(|daemon| daemon.change_tray(NIM_DELETE));
             // A pinned one would stay.
             close_panel();
             unsafe {
@@ -216,7 +216,7 @@ extern "system" fn window_proc(
             // Explorer started again: the tray icon is gone and Win+V may have become available.
             if with(|daemon| daemon.taskbar_created) == Some(message) {
                 with(|daemon| {
-                    daemon.update_tray(NIM_ADD);
+                    daemon.update_tray();
                     daemon.register_shortcuts();
                 });
             }
@@ -275,7 +275,7 @@ impl Daemon {
         if let Ok(settings) = settings {
             self.settings = settings;
             self.recorder.send(Job::Settings(self.settings.clone()));
-            self.update_tray(NIM_MODIFY);
+            self.update_tray();
         }
         self.register_shortcuts()
     }
@@ -322,7 +322,17 @@ impl Daemon {
         }
     }
 
-    fn update_tray(&self, action: NOTIFY_ICON_MESSAGE) {
+    /// Shows the tray icon as the settings say, whether or not it is there already.
+    fn update_tray(&self) {
+        if self.settings.hide_tray_icon {
+            self.change_tray(NIM_DELETE);
+        } else if !self.change_tray(NIM_MODIFY) {
+            self.change_tray(NIM_ADD);
+        }
+    }
+
+    /// Returns whether it worked. Only an icon that is there can be modified.
+    fn change_tray(&self, action: NOTIFY_ICON_MESSAGE) -> bool {
         let paused = self.settings.paused;
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -354,7 +364,7 @@ impl Daemon {
             {
                 data.hIcon = HICON(icon.0);
             }
-            let _ = Shell_NotifyIconW(action, &data);
+            Shell_NotifyIconW(action, &data).as_bool()
         }
     }
 
@@ -365,7 +375,7 @@ impl Daemon {
         self.settings.save_changes(&before, &store)?;
         refresh_panel();
         self.recorder.send(Job::Settings(self.settings.clone()));
-        self.update_tray(NIM_MODIFY);
+        self.update_tray();
         Ok(())
     }
 }

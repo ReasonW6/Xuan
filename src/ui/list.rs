@@ -703,7 +703,14 @@ impl App {
             ("没有找到", advice)
         } else {
             match self.filter {
-                Filter::All if self.settings.paused => ("已暂停记录", "可以在托盘图标或设置里继续"),
+                Filter::All if self.settings.paused => {
+                    let advice = if self.settings.hide_tray_icon {
+                        "可以在设置里继续"
+                    } else {
+                        "可以在托盘图标或设置里继续"
+                    };
+                    ("已暂停记录", advice)
+                }
                 Filter::All => ("还没有内容", "复制文字、图片或文件，就会出现在这里"),
                 Filter::Text => ("还没有文本", "复制的文字会出现在这里"),
                 Filter::Links => ("还没有链接", "复制的网址会出现在这里"),
