@@ -1,6 +1,7 @@
 //! Small pictures that show what each material does with the desktop behind the panel.
 
 use super::canvas::{Bitmap, Canvas, Color, Rect, rect};
+use super::fluent;
 use super::theme::Theme;
 use crate::image::Pixels;
 use crate::settings::{Material, Settings};
@@ -16,7 +17,7 @@ pub struct Samples {
     dark: bool,
     scale: f32,
     desktop: Bitmap,
-    materials: [Bitmap; 4],
+    materials: [Bitmap; 5],
 }
 
 impl Samples {
@@ -33,6 +34,7 @@ impl Samples {
                 material(Material::MicaAlt)?,
                 material(Material::Acrylic)?,
                 material(Material::Glass)?,
+                material(Material::Fluent)?,
             ],
         })
     }
@@ -81,6 +83,9 @@ pub fn draw(
         canvas.stroke(panel, round, theme.outline.fade(1.4), 1.0);
     }
 
+    if material == Material::Fluent {
+        return fluent::draw_sample(canvas, panel, theme.dark);
+    }
     let (x, width) = (panel.x + 5.0, panel.width - 10.0);
     let slip = theme.sheet;
     canvas.fill(rect(x, panel.y + 5.0, width, 7.0), 2.0, slip);
@@ -107,10 +112,15 @@ fn paint_material(material: Material, dark: bool, scale: f32) -> Pixels {
         (Material::MicaAlt, true) => (14.0, 0x121418, 0.5),
         (Material::Acrylic, false) => (2.4, 0xfcfcfc, 0.2),
         (Material::Acrylic, true) => (2.4, 0x242424, 0.32),
+        (Material::Fluent, false) => (5.0, 0xf6f6f6, 0.62),
+        (Material::Fluent, true) => (5.0, 0x2c2c2c, 0.68),
         (Material::Glass, false) => (1.3, 0xffffff, 0.0),
         (Material::Glass, true) => (1.3, 0x141519, 0.1),
     };
-    let shows_window = matches!(material, Material::Acrylic | Material::Glass);
+    let shows_window = matches!(
+        material,
+        Material::Acrylic | Material::Glass | Material::Fluent
+    );
     let mut picture = Picture::desktop(scale, shows_window);
     picture.blur(blur * scale);
     if material == Material::Glass {

@@ -12,7 +12,13 @@ pub enum Material {
     Acrylic = 2,
     /// Drawn by the panel itself, together with controls that look and move like glass.
     Glass = 3,
+    /// Acrylic with the controls, icons and accent color of Windows itself.
+    Fluent = 4,
 }
+
+/// What everyone had who never chose a material, before new users got [`Material::Fluent`]. Only
+/// what was changed is stored, so they are known by having no material at all.
+const MATERIAL_BEFORE: Material = Material::Mica;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
@@ -68,6 +74,7 @@ pub struct Settings {
     pub mica_tint: f32,
     pub acrylic_tint: f32,
     pub glass_tint: f32,
+    pub fluent_tint: f32,
     pub theme: Theme,
     /// Links have the icons of their sites, for which the sites are asked.
     pub site_icons: bool,
@@ -97,10 +104,12 @@ impl Default for Settings {
                 modifiers: 1,
                 key: 0x56,
             },
-            material: Material::Mica,
+            material: Material::Fluent,
             mica_tint: 0.0,
             acrylic_tint: 0.55,
             glass_tint: 0.6,
+            // Windows has tinted its acrylic already.
+            fluent_tint: 0.0,
             theme: Theme::System,
             site_icons: true,
             panel_size: PanelSize::default(),
@@ -121,6 +130,9 @@ impl Settings {
             }
             Ok(())
         })?;
+        if settings.welcomed && store.setting("material")?.is_none() {
+            settings.material = MATERIAL_BEFORE;
+        }
         settings.max_count = settings.max_count.max(1);
         settings.max_bytes = settings.max_bytes.max(1 << 20);
         settings.max_icon_bytes = settings.max_icon_bytes.max(1);
@@ -138,7 +150,10 @@ impl Settings {
         let mut known = known.into_iter();
         self.clone().each_field(|name, field| {
             let text = field.format();
-            if known.next().as_ref() == Some(&text) {
+            let is_known = known.next().as_ref() == Some(&text);
+            // From then on, a material that is not stored means the one from before.
+            let is_first = name == "material" && self.welcomed && !before.welcomed;
+            if is_known && !is_first {
                 return Ok(());
             }
             store.set_setting(name, &text)
@@ -158,6 +173,7 @@ impl Settings {
             Material::Mica | Material::MicaAlt => self.mica_tint,
             Material::Acrylic => self.acrylic_tint,
             Material::Glass => self.glass_tint,
+            Material::Fluent => self.fluent_tint,
         }
     }
 
@@ -166,6 +182,7 @@ impl Settings {
             Material::Mica | Material::MicaAlt => &mut self.mica_tint,
             Material::Acrylic => &mut self.acrylic_tint,
             Material::Glass => &mut self.glass_tint,
+            Material::Fluent => &mut self.fluent_tint,
         };
         *value = tint;
     }
@@ -195,6 +212,7 @@ impl Settings {
         visit("mica_tint", &mut self.mica_tint)?;
         visit("acrylic_tint", &mut self.acrylic_tint)?;
         visit("glass_tint", &mut self.glass_tint)?;
+        visit("fluent_tint", &mut self.fluent_tint)?;
         visit("theme", &mut self.theme)?;
         visit("site_icons", &mut self.site_icons)?;
         visit("panel_size", &mut self.panel_size)?;
@@ -282,6 +300,7 @@ impl Field for Material {
             "1" => Self::MicaAlt,
             "2" => Self::Acrylic,
             "3" => Self::Glass,
+            "4" => Self::Fluent,
             _ => Self::Mica,
         };
     }
@@ -403,6 +422,7 @@ mod tests {
             },
             acrylic_tint: 0.25,
             glass_tint: 0.75,
+            fluent_tint: 0.5,
             sequence_shortcut: Shortcut {
                 modifiers: 6,
                 key: 0x51,
@@ -439,6 +459,32 @@ mod tests {
         let loaded = Settings::load(&store).unwrap();
         assert!(loaded.paused);
         assert_eq!(loaded.panel_size, resized.panel_size);
+    }
+
+    #[test]
+    fn only_new_users_get_the_material_of_windows() {
+        let store = Store::open(&test_dir("settings-material")).unwrap();
+        let new = Settings::load(&store).unwrap();
+        assert_eq!(new.material, Material::Fluent);
+        let welcomed = Settings {
+            welcomed: true,
+            ..new.clone()
+        };
+        welcomed.save_changes(&new, &store).unwrap();
+        assert_eq!(Settings::load(&store).unwrap(), welcomed);
+
+        // An earlier version has stored nothing but this.
+        let store = Store::open(&test_dir("settings-material-before")).unwrap();
+        store.set_setting("welcomed", "1").unwrap();
+        let old = Settings::load(&store).unwrap();
+        assert_eq!(old.material, Material::Mica);
+        // It stays like that when something else is changed.
+        let paused = Settings {
+            paused: true,
+            ..old.clone()
+        };
+        paused.save_changes(&old, &store).unwrap();
+        assert_eq!(Settings::load(&store).unwrap(), paused);
     }
 
     #[test]

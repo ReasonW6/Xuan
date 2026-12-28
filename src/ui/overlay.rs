@@ -6,6 +6,7 @@ use super::KeyPress;
 use super::app::{Action, App, Focus, View};
 use super::canvas::{Align, Canvas, Color, Layout, Rect, Style, rect};
 use super::field::Field;
+use super::fluent;
 use super::glass::{Lean, Lens};
 use super::icons::Icon;
 use super::liquid::{mix, smooth};
@@ -438,7 +439,7 @@ impl App {
                 area.height - 10.0,
             );
             let hover = self.hover(canvas, "undo", undo);
-            let round = if self.theme.glass { undo.height } else { 6.0 };
+            let round = self.theme.round_icon(false);
             canvas.fill(undo, round, ink.alpha(0.12 * hover));
             let line = rect(undo.x + 12.0, undo.y, undo.width - 24.0, undo.height);
             canvas.text("撤销", Style::LabelMedium, line, Align::Start, accent);
@@ -903,7 +904,13 @@ impl App {
             middle(menu.button.x, menu.button.width).clamp(area.x, area.right()),
             middle(menu.button.y, menu.button.height).clamp(area.y, area.bottom()),
         );
-        canvas.zoom(0.9 + 0.1 * shown, origin, |canvas| {
+        // Those of Windows slide instead.
+        let (size, slide) = if theme.fluent {
+            (1.0, fluent::slide_in(area, menu.button, shown))
+        } else {
+            (0.9 + 0.1 * shown, 0.0)
+        };
+        canvas.deform((size, size), origin, (0.0, slide), |canvas| {
             canvas.shadow(area.offset(0.0, 8.0), MENU_ROUND, 24.0, theme.shade * 1.15);
             canvas.fill(area, MENU_ROUND, theme.surface);
             canvas.stroke(area, MENU_ROUND, theme.rim, 1.0);
@@ -963,9 +970,13 @@ impl App {
             let color = if item.danger {
                 theme.danger.alpha(0.12)
             } else {
-                theme.tinted
+                theme.subtle
             };
-            let round = if theme.glass { 13.0 } else { 6.0 };
+            let round = if theme.glass {
+                13.0
+            } else {
+                theme.round.min(6.0)
+            };
             canvas.fill(highlight, round, color.fade(light));
         }
 
@@ -1032,9 +1043,13 @@ impl App {
             if let Some(more) = more {
                 let button = rect(row.right() - 29.0, row.y + 3.0, 26.0, 26.0);
                 let hover = self.hover(canvas, ("menu more", menu.serial, index), button);
-                let round = if theme.glass { 13.0 } else { 5.0 };
-                canvas.fill(button, round, theme.tinted.fade(hover));
-                let color = theme.icon.mix(theme.accent, hover);
+                let round = if theme.glass {
+                    13.0
+                } else {
+                    theme.round_icon(true)
+                };
+                canvas.fill(button, round, theme.subtle.fade(hover));
+                let color = theme.icon.mix(theme.lit, hover);
                 canvas.icon(Icon::More, 16.0, button, color);
                 self.explain(canvas, button, "颜色和名称\t→");
                 self.on_click(canvas, button, more.clone());
@@ -1075,6 +1090,9 @@ impl App {
         let theme = self.theme;
         if theme.glass {
             return self.draw_glass_checkbox(canvas, area, on, cap);
+        }
+        if theme.fluent {
+            return self.draw_fluent_checkbox(canvas, area, on);
         }
         canvas.stroke(area, 4.5, theme.tertiary.fade(1.0 - on), 1.4);
         canvas.fill(area, 4.5, theme.primary.fade(on));
@@ -1218,7 +1236,9 @@ impl App {
             text.height + 12.0
         };
         let body = if has_field { above + 38.0 } else { text.height };
-        let height = PADDING + heading.height + 8.0 + body + 20.0 + BUTTON + PADDING;
+        // On a part of their own, the buttons have the same space above them as below.
+        let above_buttons = if theme.fluent { 2.0 * PADDING } else { 20.0 };
+        let height = PADDING + heading.height + 8.0 + body + above_buttons + BUTTON + PADDING;
         let area = rect(
             (self.frame.width - width) / 2.0,
             (self.frame.height - height) / 2.0 - 14.0,
@@ -1242,6 +1262,9 @@ impl App {
             if theme.glass {
                 theme.float_shadow(canvas, area, rounding, 1.4);
                 canvas.glass(&theme.floating(area, rounding, page));
+            } else if theme.fluent {
+                let buttons = area.bottom() - 2.0 * PADDING - BUTTON;
+                fluent::draw_dialog_surface(canvas, &theme, area, buttons);
             } else {
                 canvas.shadow(area.offset(0.0, 12.0), rounding, 32.0, theme.shade * 1.5);
                 canvas.fill(area, rounding, theme.surface);

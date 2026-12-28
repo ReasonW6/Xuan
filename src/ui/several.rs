@@ -475,7 +475,12 @@ impl App {
         } else {
             (theme.tinted, theme.accent)
         };
-        canvas.fill(row, row.height / 2.0, fill);
+        let round = if theme.fluent {
+            theme.round
+        } else {
+            row.height / 2.0
+        };
+        canvas.fill(row, round, fill);
         let text = format!("已选 {} 项", self.marked.len());
         let line = rect(row.x + 14.0, row.y, 160.0, row.height);
         canvas.text(&text, Style::LabelMedium, line, Align::Start, color);

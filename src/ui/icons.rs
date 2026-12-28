@@ -2,8 +2,9 @@
 
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::IDWriteFontFace;
 use windows::core::Result;
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub const GRID: f32 = 24.0;
 
@@ -129,6 +130,48 @@ impl Icon {
         }
     }
 
+    /// The same in the font with the icons of Windows, and when it is filled. The two do not differ
+    /// for most of them.
+    pub fn symbols(self) -> Option<(u32, u32)> {
+        let symbol = match self {
+            Self::Star => return Some((0xe734, 0xe735)),
+            Self::Pin => return Some((0xe718, 0xe841)),
+            Self::Search => 0xe721,
+            Self::Settings => 0xe713,
+            Self::Down => 0xe70d,
+            Self::Up => 0xe70e,
+            Self::Back => 0xe72b,
+            Self::Next => 0xe76c,
+            Self::Close => 0xe711,
+            Self::Preview => 0xe890,
+            Self::More => 0xe712,
+            Self::Check => 0xe73e,
+            Self::Image => 0xeb9f,
+            Self::File => 0xe8a5,
+            Self::Link => 0xe71b,
+            Self::Delete => 0xe74d,
+            Self::Change => 0xe70f,
+            Self::Undo => 0xe7a7,
+            Self::Redo => 0xe7a6,
+            Self::Paste => 0xe77f,
+            Self::Copy => 0xe8c8,
+            Self::PlainText => 0xe8d2,
+            Self::Open => 0xe8a7,
+            Self::Folder => 0xe8b7,
+            Self::Tag => 0xe8ec,
+            Self::Add => 0xe710,
+            Self::Pause => 0xe769,
+            Self::Crop => 0xe7a8,
+            Self::Turn => 0xe7ad,
+            Self::Pen => 0xe76d,
+            Self::Arrow => 0xe8ad,
+            Self::Frame => 0xe739,
+            // Windows has nothing like it.
+            Self::Mosaic => return None,
+        };
+        Some((symbol, symbol))
+    }
+
     /// How far it leans to the right while it is off, in degrees.
     pub fn tilt(self) -> f32 {
         if self == Self::Pin { 45.0 } else { 0.0 }
@@ -137,6 +180,50 @@ impl Icon {
     /// Whether it is a filled shape instead of a line.
     pub fn is_solid(self) -> bool {
         matches!(self, Self::More | Self::Mosaic)
+    }
+}
+
+/// The size for an icon of Windows in the place of one of these, which leave more space around them.
+pub fn symbol_size(size: f32) -> f32 {
+    match size {
+        ..15.0 => (size * 0.86).round(),
+        ..17.5 => 14.0,
+        ..22.0 => 16.0,
+        _ => (size * 0.86).round(),
+    }
+}
+
+/// The outline of a character, as large as the grid. `None` if the font does not have it.
+pub fn glyph(
+    factory: &ID2D1Factory,
+    face: &IDWriteFontFace,
+    symbol: u32,
+) -> Result<Option<ID2D1PathGeometry>> {
+    unsafe {
+        let mut index = 0u16;
+        face.GetGlyphIndices(&symbol, 1, &mut index)?;
+        if index == 0 {
+            return Ok(None);
+        }
+        let outline = factory.CreatePathGeometry()?;
+        let sink = outline.Open()?;
+        face.GetGlyphRunOutline(GRID, &index, None, None, 1, false, false, &sink)?;
+        sink.Close()?;
+        // Characters stand on a line, and in this font all of them reach from there to the top.
+        let down = Matrix3x2 {
+            m32: GRID,
+            ..Matrix3x2::identity()
+        };
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        outline.Simplify(
+            D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES,
+            Some(&down),
+            D2D1_DEFAULT_FLATTENING_TOLERANCE,
+            &sink,
+        )?;
+        sink.Close()?;
+        Ok(Some(geometry))
     }
 }
 

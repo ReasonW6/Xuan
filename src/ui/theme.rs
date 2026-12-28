@@ -5,6 +5,7 @@
 //! have colors of their own, all of them equally bright and pale, so that none is louder than another.
 
 use super::canvas::{Color, INKS};
+use super::fluent::Accent;
 use crate::settings::{Material, Settings, Theme as Choice};
 use crate::store::Hue;
 use crate::win::read_registry_bytes;
@@ -41,6 +42,9 @@ pub struct Theme {
     pub ink_rim: Color,
     /// Below the mouse.
     pub hover: Color,
+    /// Buttons that are only an icon, and items of menus, below the mouse, and such an icon.
+    pub subtle: Color,
+    pub lit: Color,
     /// Fields and buttons, at rest and below the mouse.
     pub control: Color,
     pub control_hover: Color,
@@ -84,7 +88,11 @@ pub struct Theme {
     pub corner: f32,
     pub slip: f32,
     pub inner: f32,
+    /// Icons of files and sites in the list.
+    pub tile: f32,
     pub round: f32,
+    /// Everything looks like it does in Windows itself, see [`fluent`](super::fluent).
+    pub fluent: bool,
 }
 
 /// The colors of a tag.
@@ -123,10 +131,19 @@ impl Theme {
 
     pub fn new(settings: &Settings) -> Self {
         let theme = Self::plain(settings);
-        if settings.material == Material::Glass {
-            theme.into_glass()
-        } else {
-            theme
+        match settings.material {
+            Material::Glass => theme.into_glass(),
+            Material::Fluent => theme.into_fluent(settings.tint(), &Accent::of_windows()),
+            _ => theme,
+        }
+    }
+
+    /// How round buttons that are only an icon are.
+    pub fn round_icon(&self, is_small: bool) -> f32 {
+        match (self.glass || self.fluent, is_small) {
+            (true, _) => self.round,
+            (_, true) => 5.0,
+            _ => 6.0,
         }
     }
 
@@ -160,6 +177,8 @@ impl Theme {
                 primary: blue,
                 on_primary: white,
                 tinted: white.alpha(0.13),
+                subtle: white.alpha(0.13),
+                lit: accent,
                 found: blue.alpha(0.46),
                 chosen: Color::hex(0x2c4a6b),
                 ring: accent.alpha(0.5),
@@ -190,6 +209,8 @@ impl Theme {
                 primary: blue,
                 on_primary: white,
                 tinted: black.alpha(0.07),
+                subtle: black.alpha(0.07),
+                lit: accent,
                 found: blue.alpha(0.3),
                 chosen: Color::hex(0xd6e9ff),
                 ring: blue.alpha(0.5),
@@ -240,6 +261,8 @@ impl Theme {
                 ink_accent: blue,
                 ink_rim: white.alpha(0.18),
                 hover: white.alpha(0.06),
+                subtle: blue.alpha(0.18),
+                lit: blue,
                 control: white.alpha(0.12),
                 control_hover: white.alpha(0.18),
                 sheet: white.alpha(0.085),
@@ -265,7 +288,9 @@ impl Theme {
                 corner: 0.0,
                 slip: 8.0,
                 inner: 4.0,
+                tile: 7.0,
                 round: 8.0,
+                fluent: false,
             }
         } else {
             let text = Color::hex(0x1d232b);
@@ -289,6 +314,8 @@ impl Theme {
                 ink_accent: Color::hex(0xa9cbf3),
                 ink_rim: white.alpha(0.0),
                 hover: text.alpha(0.05),
+                subtle: Color::hex(0x5b97e0).alpha(0.18),
+                lit: blue,
                 control: text.alpha(0.085),
                 control_hover: text.alpha(0.14),
                 sheet: white.alpha(0.74),
@@ -314,7 +341,9 @@ impl Theme {
                 corner: 0.0,
                 slip: 8.0,
                 inner: 4.0,
+                tile: 7.0,
                 round: 8.0,
+                fluent: false,
             }
         }
     }

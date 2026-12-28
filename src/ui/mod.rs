@@ -9,6 +9,7 @@ mod desktop;
 mod edit;
 mod field;
 mod flow;
+mod fluent;
 mod frame;
 mod glass;
 mod html;
@@ -183,6 +184,9 @@ fn show_panel(arguments: Arguments) -> Result<()> {
     );
     let _ = tell_size.send(size);
     let look = theme::Theme::new(&settings);
+    if look.fluent {
+        std::thread::spawn(Canvas::load_fluent_fonts);
+    }
     let begun = (look.glass && Scene::is_possible()).then(|| {
         let lens = look.panel(whole, settings.glass_tint);
         // Before the panel covers it.
@@ -372,7 +376,7 @@ pub fn apply_material(window: HWND, settings: &Settings, dark: bool) {
     let backdrop = match settings.material {
         Material::Mica => DWMSBT_MAINWINDOW,
         Material::MicaAlt => DWMSBT_TABBEDWINDOW,
-        Material::Acrylic => DWMSBT_TRANSIENTWINDOW,
+        Material::Acrylic | Material::Fluent => DWMSBT_TRANSIENTWINDOW,
         Material::Glass => DWMSBT_NONE,
     };
     // Glass has its own corners and its own shadow, for which it must not have a frame.

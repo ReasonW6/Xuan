@@ -915,12 +915,12 @@ impl App {
                 let line = rect(inner.x, row.y - 1.0, inner.width, 1.0);
                 canvas.fill(line, 0.0, theme.divider);
             }
-            canvas.fill(row, 4.0, theme.tinted.fade(hover));
+            canvas.fill(row, 4.0, theme.subtle.fade(hover));
             let label = row.offset(inner.x - row.x, 0.0);
             let color = theme.tertiary.mix(theme.text, hover);
             canvas.text(name, Style::Label, label, Align::Start, color);
             let icon = rect(inner.right() - 16.0, row.y, 16.0, row.height);
-            canvas.icon(Icon::Copy, 16.0, icon, theme.icon.mix(theme.accent, hover));
+            canvas.icon(Icon::Copy, 16.0, icon, theme.icon.mix(theme.lit, hover));
             let space = rect(inner.x, row.y, inner.width - 26.0, row.height);
             canvas.text(value, Style::Body, space, Align::End, theme.text);
             self.on_click(canvas, row, Action::Copy(value.clone()));

@@ -1073,6 +1073,7 @@ impl App {
         self.clip = self.frame.full();
         let tip = self.tip.take();
         canvas.set_inks(&self.theme);
+        canvas.set_fluent(self.theme.fluent)?;
         self.make_glass(canvas)?;
         let backdrop = if self.theme.glass {
             Backdrop::Glass(self.theme.corner)
@@ -3200,6 +3201,7 @@ pub mod tests {
         let mut store = Store::open(&test_dir(name)).unwrap();
         let settings = Settings {
             welcomed: true,
+            material: Material::Mica,
             ..Default::default()
         };
         let pixels = Pixels {
@@ -3219,6 +3221,13 @@ pub mod tests {
     /// One that stays open next to other windows.
     pub fn plain_app(name: &str, window: HWND) -> App {
         app(name, window, Some("NUL".to_owned()))
+    }
+
+    pub fn fluent_app(name: &str, window: HWND) -> App {
+        let mut app = plain_app(name, window);
+        app.settings.material = Material::Fluent;
+        app.theme = Theme::new(&app.settings);
+        app
     }
 
     pub fn glass_app(name: &str, window: HWND) -> App {

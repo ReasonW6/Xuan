@@ -1300,9 +1300,10 @@ impl App {
                     let hover = self.hover(canvas, ("tool", icon), cell);
                     self.explain(canvas, cell, tip);
                     let hover_fill = theme.control_hover.fade(hover * (1.0 - chosen));
-                    canvas.fill(cell, 6.0, hover_fill);
-                    canvas.fill(cell, 6.0, theme.tinted.fade(chosen));
-                    let color = theme.icon.mix(theme.accent, hover.max(chosen));
+                    let round = theme.round_icon(false);
+                    canvas.fill(cell, round, hover_fill);
+                    canvas.fill(cell, round, theme.tinted.fade(chosen));
+                    let color = theme.icon.mix(theme.lit, hover).mix(theme.accent, chosen);
                     canvas.icon(icon, 18.0, cell, color);
                     self.on_click(canvas, cell, Action::Editor(command));
                 }

@@ -349,10 +349,13 @@ impl App {
         let y = title(canvas, y + 6.0, "主题");
         let sheet = self.sheet(canvas, y, 110.0);
         let inner = rect(sheet.x + PADDING, sheet.y, sheet.width - 2.0 * PADDING, 0.0);
-        // Choices side by side, each with a picture of it.
-        let card = |count: usize, index: usize, y: f32| {
-            let width = (inner.width - 10.0 * (count - 1) as f32) / count as f32;
-            rect(inner.x + (width + 10.0) * index as f32, y, width, CARD)
+        // Three choices side by side, each with a picture of it, and the others below them.
+        const BESIDE: usize = 3;
+        const BELOW: f32 = CARD + 40.0;
+        let card = |index: usize, y: f32| {
+            let width = (inner.width - 10.0 * (BESIDE - 1) as f32) / BESIDE as f32;
+            let x = inner.x + (width + 10.0) * (index % BESIDE) as f32;
+            rect(x, y + BELOW * (index / BESIDE) as f32, width, CARD)
         };
         for (index, (label, choice)) in [
             ("浅色", Theme::Light),
@@ -362,7 +365,7 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let area = card(3, index, sheet.y + 14.0);
+            let area = card(index, sheet.y + 14.0);
             // The third one is half light and half dark.
             let half = (area.width / 2.0).round();
             let (left, right) = match choice {
@@ -379,8 +382,9 @@ impl App {
         }
 
         let y = title(canvas, sheet.bottom() + 14.0, "背景材质");
-        let sheet = self.sheet(canvas, y, 204.0);
+        let sheet = self.sheet(canvas, y, BELOW + 204.0);
         for (index, (label, choice)) in [
+            ("WinUI", Material::Fluent),
             ("云母", Material::Mica),
             ("云母 Alt", Material::MicaAlt),
             ("亚克力", Material::Acrylic),
@@ -389,14 +393,14 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let area = card(4, index, sheet.y + 14.0);
+            let area = card(index, sheet.y + 14.0);
             let samples = &mut self.samples;
             sample::draw(canvas, samples, area, choice, &self.settings, &theme);
             let chosen = self.settings.material == choice;
             self.draw_card(canvas, area, label, chosen, Choice::Material(choice));
         }
 
-        let y = sheet.y + 116.0;
+        let y = sheet.y + BELOW + 116.0;
         canvas.fill(rect(inner.x, y, inner.width, 1.0), 0.0, theme.divider);
         let y = y + 10.0;
         let tint = self.settings.tint();
@@ -505,8 +509,12 @@ impl App {
                 let width = keys_width(canvas, &keys, 20.0) + 14.0;
                 let area = rect(right - width, middle - 16.0, width, 32.0);
                 let line = theme.outline.fade(1.5).mix(theme.primary, hover);
-                canvas.fill(area, theme.round, theme.field);
-                canvas.stroke(area, theme.round, line, 1.0);
+                if theme.fluent {
+                    self.draw_fluent_place(canvas, area, hover);
+                } else {
+                    canvas.fill(area, theme.round, theme.field);
+                    canvas.stroke(area, theme.round, line, 1.0);
+                }
                 self.draw_keys(canvas, &keys, area.right() - 7.0, middle, 20.0);
                 self.explain(canvas, row, "单击更换");
             }
@@ -760,9 +768,13 @@ impl App {
             let pose = self.glass_button(canvas, "nameplate", (area, true), glass, &action);
             pose.draw(canvas, |canvas| draw(self, canvas));
         } else {
-            let round = NAMEPLATE / 2.0;
+            let round = if theme.fluent {
+                theme.round
+            } else {
+                NAMEPLATE / 2.0
+            };
             canvas.fill(area, round, theme.sheet);
-            canvas.fill(area, round, theme.tinted.fade(hover));
+            canvas.fill(area, round, theme.subtle.fade(hover));
             canvas.stroke(area, round, theme.edge, 1.0);
             draw(self, canvas);
         }

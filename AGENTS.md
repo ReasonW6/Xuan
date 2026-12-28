@@ -74,6 +74,8 @@ cargo fmt
 - 面板下面的画面从自己的面板读回（`Painter::look_through`）：屏幕上看到的减去画上去的。因此提交新内容或移动面板之前要用 `Watch::forget_page` 告诉它，之后再用 `show_page`；面板隐藏或缩小之前要用 `Watch::stop`，否则没有面板的画面会被当成面板透出来的。这个线程的优先级较低，界面线程不能等它：像素在它看的时候借给它（`live::Page`），锁里不做费时的事。
 - 合成器会模糊面板背后的一切，读回时也看得到，所以阴影（`desktop.rs` 的 `Shadow`）不能伸到面板下面，面板打开和关闭时按它当时的大小挖去。
 - 条目看起来像什么（代码、表格、颜色、链接、图片等）由 `look.rs` 判断，比 `Kind` 更细。表格的识别和绘制在 `table.rs`，从 HTML 取出单元格在 `html.rs`。
+- WinUI 材质（`Material::Fluent`）的颜色和控件在 `fluent.rs`，数值取自 WinUI 3 的 `Common_themeresources_any.xaml`，主题色从注册表读取。它的图标来自系统字体，由 `Canvas::set_fluent` 切换，`icons.rs` 的 `symbols` 是对照表：新增图标时两边都要给出，没有合适的就返回 `None`，用自己画的。`Theme::subtle` 和 `Theme::lit` 是鼠标所在处的底色和图标颜色，不要用 `tinted` 和 `accent` 代替。
+- 设置只存改动过的项，所以改变默认值会影响没有改过它的老用户。材质的默认值只给初次使用的人，做法见 `Settings::load` 和 `save_changes`。
 - 只有 `sites.rs` 联网，只为获取网站图标，约束见 [ADR 0006](docs/adr/0006-site-icons-from-the-sites.md)。测试中不联网。只有面板用得到的系统库在 `build.rs` 中设为延迟加载。
 
 ## 约定

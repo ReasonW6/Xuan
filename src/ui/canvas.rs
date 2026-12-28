@@ -359,6 +359,12 @@ pub struct Canvas {
     upright: Option<Upright>,
     write: IDWriteFactory,
     formats: HashMap<Style, IDWriteTextFormat>,
+    /// Texts and icons look like those of Windows.
+    is_fluent: bool,
+    /// The font with the icons of Windows, once it was needed. There may be none.
+    symbols: Option<Option<IDWriteFontFace>>,
+    /// Icons from there, some of them filled.
+    glyphs: HashMap<(Icon, bool), Option<ID2D1PathGeometry>>,
     brush: ID2D1SolidColorBrush,
     /// Brushes for each [`Ink`], in its order.
     inks: Vec<ID2D1SolidColorBrush>,
@@ -487,10 +493,27 @@ impl Canvas {
         unsafe {
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             // The panel is most likely on a screen like the main one.
-            let family = Family::new(&write, GetDpiForSystem() as f32 / 96.0);
+            let family = Family::new(&write, GetDpiForSystem() as f32 / 96.0, false);
+            Self::load_family(&write, family)
+        }
+    }
+
+    /// The same for those that look like Windows.
+    pub fn load_fluent_fonts() -> Result<()> {
+        unsafe {
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            if let Some(face) = symbol_face(&write) {
+                let _ = face.GetGlyphCount();
+            }
+            Self::load_family(&write, Family::YaHei)
+        }
+    }
+
+    fn load_family(write: &IDWriteFactory, family: Family) -> Result<()> {
+        unsafe {
             for style in [Style::Body, Style::Medium, Style::Code] {
                 let text: Vec<u16> = "字a".encode_utf16().collect();
-                let format = text_format(&write, family, style)?;
+                let format = text_format(write, family, style)?;
                 let layout = write.CreateTextLayout(&text, &format, 100.0, 100.0)?;
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 layout.GetMetrics(&mut metrics)?;
@@ -523,7 +546,7 @@ impl Canvas {
             composition.Commit()?;
 
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let formats = text_formats(&write, scale)?;
+            let formats = text_formats(&write, scale, false)?;
             let copier = device.cast::<ID3D11Device>()?.GetImmediateContext()?;
             Ok(Self {
                 device,
@@ -542,6 +565,9 @@ impl Canvas {
                 upright: None,
                 write,
                 formats,
+                is_fluent: false,
+                symbols: None,
+                glyphs: HashMap::new(),
                 brush,
                 inks,
                 ink_colors: [Color::hex(0); INKS],
@@ -603,7 +629,7 @@ impl Canvas {
             if scale != self.scale {
                 self.scale = scale;
                 self.context.SetDpi(96.0 * scale, 96.0 * scale);
-                self.formats = text_formats(&self.write, scale)?;
+                self.formats = text_formats(&self.write, scale, self.is_fluent)?;
                 self.layouts.clear();
                 self.shadows.clear();
                 self.fades.clear();
@@ -1616,6 +1642,16 @@ impl Canvas {
         )
     }
 
+    /// Changes to the fonts and icons of Windows, or back.
+    pub fn set_fluent(&mut self, is_fluent: bool) -> Result<()> {
+        if self.is_fluent != is_fluent {
+            self.formats = text_formats(&self.write, self.scale, is_fluent)?;
+            self.layouts.clear();
+            (self.is_fluent, self.is_stale) = (is_fluent, true);
+        }
+        Ok(())
+    }
+
     pub fn set_inks(&mut self, theme: &Theme) {
         if self.ink_colors == theme.inks {
             return;
@@ -1766,7 +1802,8 @@ impl Canvas {
         let units: Vec<u16> = text.encode_utf16().collect();
         // Next to normal Chinese, stronger Latin letters would make the end of a name stand out.
         let is_chinese = |character| ('\u{2e80}'..='\u{9fff}').contains(&character);
-        let is_mixed = Family::is_yahei(self.scale) && text.contains(is_chinese);
+        let is_yahei = self.is_fluent || Family::is_yahei(self.scale);
+        let is_mixed = is_yahei && text.contains(is_chinese);
         let style = match style {
             Style::Medium if is_mixed => Style::Body,
             Style::LabelMedium if is_mixed => Style::Label,
@@ -1985,6 +2022,12 @@ impl Canvas {
         [line, fill]: [Color; 2],
         on: f32,
     ) {
+        // Those of Windows do not turn, and one replaces the other.
+        if self.is_fluent && icon.symbols().is_some() {
+            self.draw_icon(icon, size, area, line.fade(1.0 - on), (false, 0.0));
+            self.draw_icon(icon, size, area, fill.fade(on), (true, 0.0));
+            return;
+        }
         let angle = icon.tilt() * (1.0 - on);
         self.draw_icon(icon, size, area, line, (false, angle));
         if on > 0.0 {
@@ -2001,6 +2044,14 @@ impl Canvas {
         color: Color,
         (filled, angle): (bool, f32),
     ) {
+        if color.a == 0.0 {
+            return;
+        }
+        if self.is_fluent
+            && let Some(geometry) = self.glyph(icon, filled)
+        {
+            return self.draw_glyph(geometry, icons::symbol_size(size), area, color);
+        }
         if !self.icons.contains_key(&icon) {
             let geometry = unsafe {
                 self.context
@@ -2043,6 +2094,41 @@ impl Canvas {
             // Lines get thicker more slowly than icons get larger.
             add(Some((1.0 + size * 0.03) / factor));
         }
+    }
+
+    /// An icon from the font of Windows, on the same grid as the others.
+    fn glyph(&mut self, icon: Icon, filled: bool) -> Option<ID2D1PathGeometry> {
+        if let Some(glyph) = self.glyphs.get(&(icon, filled)) {
+            return glyph.clone();
+        }
+        let write = &self.write;
+        let face = self.symbols.get_or_insert_with(|| symbol_face(write));
+        let glyph = face.as_ref().zip(icon.symbols());
+        let glyph = glyph.and_then(|(face, symbols)| unsafe {
+            let factory = self.context.GetFactory().ok()?;
+            let symbol = if filled { symbols.1 } else { symbols.0 };
+            icons::glyph(&factory, face, symbol).ok()?
+        });
+        self.glyphs.insert((icon, filled), glyph.clone());
+        glyph
+    }
+
+    fn draw_glyph(&self, geometry: ID2D1PathGeometry, size: f32, area: Rect, color: Color) {
+        let factor = size / icons::GRID;
+        let snap = |value: f32| (value * self.scale).round() / self.scale;
+        let before = self.transform;
+        let x = snap(area.x + (area.width - size) / 2.0);
+        let y = snap(area.y + (area.height - size) / 2.0);
+        let transform = Matrix3x2 {
+            m11: before.m11 * factor,
+            m22: before.m22 * factor,
+            m31: before.m11 * x + before.m31,
+            m32: before.m22 * y + before.m32,
+            ..before
+        };
+        let covered = self.covered(rect(x, y, size, size), 2.0);
+        let shape = Shape::Icon(geometry, color, None);
+        self.add_within(shape, transform, self.clip_now(), covered, None);
     }
 
     pub fn create_bitmap(&self, pixels: &Pixels) -> Result<Bitmap> {
@@ -2443,8 +2529,9 @@ enum Family {
 impl Family {
     /// With few pixels, the strokes of dense Chinese characters run together in Noto, while YaHei
     /// is made for that.
-    fn new(write: &IDWriteFactory, scale: f32) -> Self {
-        if Self::is_yahei(scale) {
+    /// Windows itself always uses YaHei.
+    fn new(write: &IDWriteFactory, scale: f32, is_fluent: bool) -> Self {
+        if is_fluent || Self::is_yahei(scale) {
             return Self::YaHei;
         }
         let (mut fonts, mut index, mut found) = (None, 0, BOOL(0));
@@ -2473,8 +2560,30 @@ impl Family {
     }
 }
 
-fn text_formats(write: &IDWriteFactory, scale: f32) -> Result<HashMap<Style, IDWriteTextFormat>> {
-    let family = Family::new(write, scale);
+/// The font that the icons of Windows 11 come from.
+fn symbol_face(write: &IDWriteFactory) -> Option<IDWriteFontFace> {
+    let (mut fonts, mut index, mut found) = (None, 0, BOOL(0));
+    unsafe {
+        write.GetSystemFontCollection(&mut fonts, false).ok()?;
+        let fonts = fonts?;
+        let name = w!("Segoe Fluent Icons");
+        fonts.FindFamilyName(name, &mut index, &mut found).ok()?;
+        if !found.as_bool() {
+            return None;
+        }
+        let (weight, stretch) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
+        let family = fonts.GetFontFamily(index).ok()?;
+        let font = family.GetFirstMatchingFont(weight, stretch, DWRITE_FONT_STYLE_NORMAL);
+        font.ok()?.CreateFontFace().ok()
+    }
+}
+
+fn text_formats(
+    write: &IDWriteFactory,
+    scale: f32,
+    is_fluent: bool,
+) -> Result<HashMap<Style, IDWriteTextFormat>> {
+    let family = Family::new(write, scale, is_fluent);
     let format = |style| Ok((style, text_format(write, family, style)?));
     STYLES.into_iter().map(format).collect()
 }

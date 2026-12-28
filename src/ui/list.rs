@@ -11,6 +11,7 @@ use super::app::{Action, App, Filter, Focus, Match, View, is_down};
 use super::canvas::{Align, Bitmap, Canvas, Color, Edge, Rect, Style, rect};
 use super::canvas::{BOTTOM_FADE, MESSAGE_FADE, TOP_FADE};
 use super::edit::can_change;
+use super::fluent;
 use super::icons::Icon;
 use super::liquid::{Rest, Slide, smooth};
 use super::loader::{Original, Request};
@@ -32,8 +33,6 @@ const SHORT_SEARCH: Duration = Duration::from_millis(300);
 const PADDING: f32 = 8.0;
 pub const SIDE: f32 = 14.0;
 const LEFT: f32 = MARGIN + SIDE;
-/// How round tiles are.
-const INNER: f32 = 7.0;
 /// Pictures almost reach the edge of the slip, and their corners follow its corners.
 const INSET: f32 = 5.0;
 /// Space between entries.
@@ -848,8 +847,13 @@ impl App {
                 .motion
                 .toggle("marking list", self.is_marking(), SMOOTH);
             canvas.fill(surface, theme.slip, theme.chosen.fade(1.0 - marking));
-            let line = canvas.crisp(1.4 + 0.6 * marking);
-            canvas.stroke(surface, theme.slip, theme.ring, line);
+            if theme.fluent {
+                canvas.stroke(surface, theme.slip, theme.outline.fade(1.5), 1.0);
+                fluent::draw_pill(canvas, surface, theme.primary);
+            } else {
+                let line = canvas.crisp(1.4 + 0.6 * marking);
+                canvas.stroke(surface, theme.slip, theme.ring, line);
+            }
         }
         // Glass lies below the entry that it rests on, and above those that it passes.
         let slide = self.slide_selection(canvas, list.y - scroll + 10.0 * (1.0 - settled));
@@ -1005,13 +1009,13 @@ impl App {
                 };
             }
             Look::Color(color, text) => {
-                canvas.fill(tile, INNER, color);
-                canvas.stroke(tile, INNER, theme.outline.fade(1.6), 1.0);
+                canvas.fill(tile, theme.tile, color);
+                canvas.stroke(tile, theme.tile, theme.outline.fade(1.6), 1.0);
                 self.draw_found(canvas, &terms, &text, Style::Body, name, theme.text);
                 line = beside_tile(details);
             }
             Look::Link(site, rest) => {
-                self.draw_site(canvas, &entry.preview, tile, (INNER, Style::Heading));
+                self.draw_site(canvas, &entry.preview, tile, (theme.tile, Style::Heading));
                 // What was found behind a long site stays visible.
                 let room = match found_word(&rest, &terms) {
                     Some(word) if find_terms(&site, &terms).is_empty() => {
@@ -1124,7 +1128,7 @@ impl App {
         let theme = self.theme;
         let framing = Framing::new(entry, self.picture_width(), self.scale);
         let corner = if framing.is_tile {
-            INNER
+            self.theme.tile
         } else {
             self.theme.inner
         };
@@ -1351,7 +1355,7 @@ impl App {
         tile: Rect,
         missing: bool,
     ) {
-        canvas.fill(tile, INNER, self.theme.well);
+        canvas.fill(tile, self.theme.tile, self.theme.well);
         let opacity = canvas.opacity;
         canvas.opacity *= if missing { 0.45 } else { 1.0 };
         match files {

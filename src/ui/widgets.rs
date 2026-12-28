@@ -5,6 +5,7 @@ use std::hash::Hash;
 
 use super::app::{Action, App, Drag, Focus, View};
 use super::canvas::{Align, Canvas, Color, Rect, Style, rect};
+use super::fluent;
 use super::frame::BORDER;
 use super::icons::Icon;
 use super::liquid::{Glass, Rest, TabRow, smooth};
@@ -70,6 +71,8 @@ impl App {
         if focus == Focus::Search && theme.glass {
             let has_text = !self.search.display().is_empty();
             self.glass_field(canvas, "search", area, has_text);
+        } else if theme.fluent {
+            self.draw_fluent_field(canvas, focus, area, (hover, focused));
         } else if focus == Focus::Search {
             canvas.fill(area, round, theme.sheet.mix(theme.sheet_hover, hover * 0.5));
             canvas.stroke(area, round, resting, 1.0);
@@ -154,6 +157,9 @@ impl App {
         let theme = self.theme;
         if theme.glass {
             return self.draw_glass_button(canvas, area, label, kind, action);
+        }
+        if theme.fluent {
+            return self.draw_fluent_button(canvas, area, label, kind, action);
         }
         let hover = self.hover(canvas, ("button", label), area);
         let pressed = self.pressed.as_ref() == Some(&action);
@@ -245,20 +251,15 @@ impl App {
         let is_open = owner.is_some_and(|id| action == Action::EntryMenu(id));
         let hover = if is_open { 1.0 } else { hover };
         self.explain(canvas, area, tip);
-        let (fill, color) = if icon == Icon::Delete {
+        let (fill, color) = if icon == Icon::Delete && !theme.fluent {
             (theme.danger.alpha(0.12), theme.danger)
         } else {
-            (theme.tinted, theme.accent)
+            (theme.subtle, theme.lit)
         };
         // Small ones are close together and to the text above them.
         let is_small = area.width < 30.0;
         let lit = area.inset(if is_small { 1.5 } else { 0.0 });
-        let round = match (theme.glass, is_small) {
-            (true, _) => theme.round,
-            (_, true) => 5.0,
-            _ => 6.0,
-        };
-        canvas.fill(lit, round, fill.fade(hover));
+        canvas.fill(lit, theme.round_icon(is_small), fill.fade(hover));
         canvas.icon(icon, 16.0, area, theme.icon.mix(color, hover));
         self.on_click(canvas, area, action);
     }
@@ -298,7 +299,7 @@ impl App {
         let filled = self.motion.toggle(("header on", icon), on, SMOOTH);
         self.explain(canvas, area, tip);
         let lit = hover.max(filled);
-        let color = theme.icon.mix(theme.accent, lit);
+        let color = theme.icon.mix(theme.lit, lit);
         let draw = |canvas: &mut Canvas| {
             canvas.switch_icon(icon, size, area, [color, theme.accent], filled);
         };
@@ -308,7 +309,7 @@ impl App {
             let pose = self.glass_button(canvas, ("header", icon), place, glass, &action);
             pose.draw(canvas, draw);
         } else {
-            canvas.fill(area, theme.round, theme.tinted.fade(lit));
+            canvas.fill(area, theme.round, theme.subtle.fade(lit));
             draw(canvas);
         }
         self.on_click(canvas, area, action);
@@ -360,13 +361,8 @@ impl App {
         self.explain(canvas, area, if has_key { tip } else { name });
         let is_small = area.width < 30.0;
         let lit = area.inset(if is_small { 1.5 } else { 0.0 });
-        let radius = match (theme.glass, is_small) {
-            (true, _) => theme.round,
-            (_, true) => 5.0,
-            _ => 6.0,
-        };
-        canvas.fill(lit, radius, theme.tinted.fade(hover));
-        let line = theme.icon.mix(theme.accent, hover).mix(color, filled);
+        canvas.fill(lit, theme.round_icon(is_small), theme.subtle.fade(hover));
+        let line = theme.icon.mix(theme.lit, hover).mix(color, filled);
         canvas.switch_icon(icon, 16.0, area, [line, color], filled);
         self.on_click(canvas, area, action);
     }
@@ -381,6 +377,9 @@ impl App {
     ) {
         if self.theme.glass {
             return self.draw_glass_tabs(canvas, name, tabs, chosen);
+        }
+        if self.theme.fluent {
+            return self.draw_fluent_tabs(canvas, name, tabs, chosen);
         }
         let theme = self.theme;
         let target = tabs[chosen].area;
@@ -507,6 +506,10 @@ impl App {
             self.draw_glass_switch(canvas, name, row, on, &action);
             return self.on_click(canvas, row, action);
         }
+        if self.theme.fluent {
+            self.draw_fluent_switch(canvas, name, row, on, &action);
+            return self.on_click(canvas, row, action);
+        }
         let theme = self.theme;
         let area = rect(
             row.right() - 14.0 - 36.0,
@@ -537,6 +540,10 @@ impl App {
             return self.on_click(canvas, around, action);
         }
         let hover = self.hover(canvas, "slider", around);
+        if theme.fluent {
+            self.draw_fluent_slider(canvas, track, hover, at);
+            return self.on_click(canvas, around, action);
+        }
         canvas.fill(track, 2.0, theme.text.alpha(0.14));
         let filled = rect(track.x, track.y, at - track.x, track.height);
         canvas.fill(filled, 2.0, theme.primary);
@@ -564,6 +571,12 @@ impl App {
             x -= width;
             let area = rect(x, middle - height / 2.0, width, height);
             let radius = height * 0.22;
+            if theme.fluent {
+                fluent::draw_key(canvas, &theme, area);
+                canvas.text(key, style, area, Align::Center, theme.text);
+                x -= height * KEY_GAP;
+                continue;
+            }
             // The edge below makes them look like keys.
             if theme.dark {
                 let edge = Color::hex(0).alpha(0.35);
@@ -656,9 +669,10 @@ impl App {
             canvas.glass(&theme.floating(area, theme.round, self.frame.full()));
             (theme.text, theme.secondary)
         } else {
-            canvas.shadow(area.offset(0.0, 2.0), 6.0, 8.0, theme.shade * 0.6);
-            canvas.fill(area, 6.0, theme.tip);
-            canvas.stroke(area, 6.0, theme.ink_rim, 1.0);
+            let round = theme.round.min(6.0);
+            canvas.shadow(area.offset(0.0, 2.0), round, 8.0, theme.shade * 0.6);
+            canvas.fill(area, round, theme.tip);
+            canvas.stroke(area, round, theme.ink_rim, 1.0);
             (theme.on_ink, theme.on_ink.alpha(0.78))
         };
         let line = rect(area.x + 9.0, area.y, area.width - 18.0, area.height);
@@ -669,7 +683,7 @@ impl App {
 }
 
 /// The text of a tab and the arrow of one that opens a menu.
-fn draw_tab_label(canvas: &mut Canvas, tab: &Tab, style: Style, is_open: bool, color: Color) {
+pub fn draw_tab_label(canvas: &mut Canvas, tab: &Tab, style: Style, is_open: bool, color: Color) {
     let area = tab.area;
     let mut text = area;
     if tab.opens {
@@ -708,7 +722,7 @@ pub fn draw_dot(canvas: &Canvas, x: f32, middle: f32, color: Color) {
 }
 
 /// The text of a button and, less strong, the key that does the same.
-fn draw_button_label(canvas: &mut Canvas, label: &str, style: Style, area: Rect, color: Color) {
+pub fn draw_button_label(canvas: &mut Canvas, label: &str, style: Style, area: Rect, color: Color) {
     if let Some((label, key)) = label.split_once('\t') {
         const SPACE: f32 = 7.0;
         let width = canvas.layout(label, style, area.width, 1).width;
