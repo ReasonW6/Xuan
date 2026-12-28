@@ -551,7 +551,12 @@ impl App {
             true => 38.0,
             false => 14.0,
         };
-        let hint = "搜索内容、标签或应用";
+        // Otherwise nothing would tell it while the tray icon is hidden.
+        let hint = if self.settings.paused {
+            "搜索（已暂停记录）"
+        } else {
+            "搜索内容、标签或应用"
+        };
         self.draw_field(canvas, Focus::Search, search, hint, (37.0, right));
         let glass = rect(search.x + 12.0, search.y, 17.0, search.height);
         canvas.icon(Icon::Search, 17.0, glass, theme.icon);

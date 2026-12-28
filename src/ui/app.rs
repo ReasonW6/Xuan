@@ -1591,7 +1591,7 @@ impl App {
     }
 
     /// The user goes on somewhere else.
-    fn leave(&mut self) {
+    pub fn leave(&mut self) {
         if !self.is_pinned {
             self.close();
         }

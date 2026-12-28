@@ -939,7 +939,10 @@ impl App {
                 self.settings.hide_tray_icon = !self.settings.hide_tray_icon;
                 self.save_settings();
             }
-            Choice::OpenProject => system::open(PROJECT),
+            Choice::OpenProject => {
+                system::open(PROJECT);
+                self.leave();
+            }
             Choice::OpenData => system::open(&self.arguments.home().data().to_string_lossy()),
             Choice::Backup => {
                 let day = local_time(win::now_ms());

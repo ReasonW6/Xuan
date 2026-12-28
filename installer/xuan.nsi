@@ -65,6 +65,7 @@ Section
     ExecWait '"$INSTDIR\xuan.exe" --quit'
   ${EndIf}
   File "..\target\release\xuan.exe"
+  File "..\LICENSE"
   File "..\LICENSES.md"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Xuan.lnk" "$INSTDIR\xuan.exe"
@@ -107,6 +108,7 @@ Section Uninstall
   Delete "$SMPROGRAMS\Xuan.lnk"
   Delete "$INSTDIR\xuan.exe"
   Delete "$INSTDIR\uninstall.exe"
+  Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\LICENSES.md"
   ; Stays when the history is still in it.
   RMDir "$INSTDIR"
