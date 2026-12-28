@@ -94,6 +94,7 @@ pub enum Choice {
     Tint,
     Theme(Theme),
     ResetSize,
+    AtCaret,
     SiteIcons,
     ClearSiteIcons,
     Autostart,
@@ -422,7 +423,7 @@ impl App {
             canvas.text(text, Style::Caption, line, align, theme.tertiary);
         }
 
-        let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW);
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 2.0 * ROW);
         let row = self.row(canvas, sheet, 0, "窗口大小", "拖动窗口的边或角来调整");
         let area = rect(
             inner.right() - 84.0,
@@ -438,6 +439,10 @@ impl App {
             let action = Action::Option(Choice::ResetSize);
             self.draw_button(canvas, area, "恢复默认", Button::Plain, action);
         }
+        let details = "否则在鼠标旁打开";
+        let row = self.row(canvas, sheet, 1, "在输入光标旁打开", details);
+        let action = Action::Option(Choice::AtCaret);
+        self.draw_switch(canvas, "at caret", row, self.settings.at_caret, action);
         sheet.bottom()
     }
 
@@ -931,6 +936,10 @@ impl App {
                 self.save_settings();
             }
             Choice::ResetSize => self.reset_size(),
+            Choice::AtCaret => {
+                self.settings.at_caret = !self.settings.at_caret;
+                self.save_settings();
+            }
             Choice::SiteIcons => {
                 self.settings.site_icons = !self.settings.site_icons;
                 // Sites are asked again that did not answer before.

@@ -79,6 +79,8 @@ pub struct Settings {
     /// Links have the icons of their sites, for which the sites are asked.
     pub site_icons: bool,
     pub panel_size: PanelSize,
+    /// The panel opens beside the caret if there is one, and not beside the mouse.
+    pub at_caret: bool,
     pub autostart: bool,
     pub run_as_admin: bool,
     pub hide_tray_icon: bool,
@@ -113,6 +115,7 @@ impl Default for Settings {
             theme: Theme::System,
             site_icons: true,
             panel_size: PanelSize::default(),
+            at_caret: false,
             autostart: true,
             run_as_admin: false,
             hide_tray_icon: false,
@@ -216,6 +219,7 @@ impl Settings {
         visit("theme", &mut self.theme)?;
         visit("site_icons", &mut self.site_icons)?;
         visit("panel_size", &mut self.panel_size)?;
+        visit("at_caret", &mut self.at_caret)?;
         visit("autostart", &mut self.autostart)?;
         visit("run_as_admin", &mut self.run_as_admin)?;
         visit("hide_tray_icon", &mut self.hide_tray_icon)?;
@@ -428,6 +432,7 @@ mod tests {
                 key: 0x51,
             },
             take_win_v: true,
+            at_caret: true,
             hide_tray_icon: true,
             ..Default::default()
         };

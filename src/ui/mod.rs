@@ -170,7 +170,7 @@ fn show_panel(arguments: Arguments) -> Result<()> {
     } else {
         PanelSize::default()
     };
-    let (area, scale) = placement(&arguments, size, centered);
+    let (area, scale) = placement(&arguments, size, centered, settings.at_caret);
     SCALE.set(scale);
     let whole = rect(
         0.0,
@@ -416,12 +416,18 @@ pub fn apply_material(window: HWND, settings: &Settings, dark: bool) {
     }
 }
 
-/// Screen area for the panel: at the caret, at the mouse, or in the middle of the screen.
-fn placement(arguments: &Arguments, size: PanelSize, centered: bool) -> (RECT, f32) {
+/// Screen area for the panel: at the mouse, at the caret if that is wanted, or in the middle of the
+/// screen.
+fn placement(
+    arguments: &Arguments,
+    size: PanelSize,
+    centered: bool,
+    at_caret: bool,
+) -> (RECT, f32) {
     unsafe {
         let mut mouse = POINT::default();
         let _ = GetCursorPos(&mut mouse);
-        let caret = (!arguments.at_cursor && !centered)
+        let caret = (at_caret && !arguments.at_cursor && !centered)
             .then(|| paste::accessible_caret(arguments.target()))
             .flatten();
         let anchor = caret.unwrap_or(RECT {
