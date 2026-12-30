@@ -1473,6 +1473,10 @@ impl App {
                 });
             }
             Event::Deactivated => {
+                // Keys go somewhere else now, where the shortcuts have to work.
+                if self.options.recording.is_some() {
+                    self.stop_recording();
+                }
                 if self.is_left() && matches!(self.view, View::List | View::Preview) {
                     self.close();
                 }
@@ -1587,6 +1591,8 @@ impl App {
         if self.view == View::Edit {
             self.leave_editor(true);
         } else {
+            // What was typed there counts.
+            self.set_focus(None);
             self.close();
         }
     }
@@ -1621,24 +1627,51 @@ impl App {
                 let _ = SetForegroundWindow(self.window);
             }
         }
+        // The last frame may have been the end of fading out.
+        self.dirty = true;
         self.notify(text);
     }
 
-    /// Last work before the process ends.
-    pub fn finish(&mut self) {
+    /// Last work before the process ends. Returns `false` if the panel has to stay, to tell that
+    /// something did not work.
+    pub fn finish(&mut self) -> bool {
         self.hide();
-        self.delete_for_good();
         if self.options.recording.is_some() {
-            system::reload_daemon();
+            self.stop_recording();
         }
+        if let Err(error) = self.delete_now() {
+            (self.closing, self.finished) = (false, false);
+            // What was open when the panel was closed is open again.
+            match &self.dialog {
+                Some(dialog) => self.set_focus(dialog.field.is_some().then_some(Focus::Dialog)),
+                None => {
+                    self.set_focus(self.page_focus());
+                    self.focus_menu();
+                }
+            }
+            self.stay(format!("没有删除：{error}"));
+            return false;
+        }
+        true
     }
 
-    pub fn delete_for_good(&mut self) {
-        let deleted = std::mem::take(&mut self.deleted);
-        if !deleted.is_empty() {
-            let _ = self.store.delete_unless_copied(&deleted);
-            let _ = self.load();
+    /// Returns whether everything is gone that was deleted. What is not is in the list again.
+    pub fn delete_for_good(&mut self) -> bool {
+        let result = self.delete_now();
+        if let Err(error) = &result {
+            self.notify(format!("没有删除：{error}"));
         }
+        result.is_ok()
+    }
+
+    fn delete_now(&mut self) -> win::Result<()> {
+        let deleted = std::mem::take(&mut self.deleted);
+        if deleted.is_empty() {
+            return Ok(());
+        }
+        let result = self.store.delete_unless_copied(&deleted);
+        let _ = self.load();
+        result
     }
 
     /// Which clickable areas the mouse is in.
@@ -2174,7 +2207,7 @@ impl App {
                     self.perform(Action::Change(id));
                 }
             }
-            VK_D if control => {
+            VK_D if control && !repeated => {
                 if let Some(id) = selected {
                     self.perform(Action::ToggleFavorite(id));
                 }
@@ -2192,7 +2225,9 @@ impl App {
                 }
             }
             VK_DELETE if !self.search.can_delete_forward() => {
-                if let Some(id) = selected {
+                // Held for too long, it would delete one entry after another, also after it has
+                // emptied the search.
+                if let Some(id) = selected.filter(|_| !repeated) {
                     self.perform(Action::Delete(id));
                 }
             }
@@ -2412,8 +2447,9 @@ impl App {
                 self.open_entry_menu(id, (self.up_to_margin(button), button), Align::End);
             }
             Action::Delete(id) => {
-                self.marked.retain(|marked| *marked != id);
-                self.delete(&[id], "已删除".to_owned());
+                if self.delete(&[id], "已删除".to_owned()) {
+                    self.marked.retain(|marked| *marked != id);
+                }
             }
             Action::Undo => {
                 self.deleted.clear();
@@ -2500,18 +2536,13 @@ impl App {
                 self.open_dialog(dialog.danger());
             }
             Action::ToggleTag(tag, entry) => self.toggle_tag(tag, entry),
-            Action::OpenLink(id) => {
-                if let Some(entry) = self.entry(id) {
-                    let link = entry.preview.trim();
-                    let has_scheme = link.contains("://");
-                    system::open(&if has_scheme {
-                        link.to_owned()
-                    } else {
-                        format!("https://{link}")
-                    });
+            Action::OpenLink(id) => match self.whole_link(id) {
+                Ok(link) => {
+                    system::open(&link);
                     self.leave();
                 }
-            }
+                Err(error) => self.notify(error.to_string()),
+            },
             Action::ShowInFolder(id) => {
                 let file = self
                     .entry(id)
@@ -2548,9 +2579,18 @@ impl App {
         }
     }
 
-    /// Takes entries out of the list. They are gone for good a little later.
-    pub fn delete(&mut self, entries: &[i64], message: String) {
-        self.delete_for_good();
+    /// The address that a link leads to. The list only has the beginning of a long one.
+    fn whole_link(&self, id: i64) -> win::Result<String> {
+        let text = self.store.payload(id, Format::Text)?.ok_or(LOST)?;
+        Ok(clipboard::complete_link(&String::from_utf8_lossy(&text)))
+    }
+
+    /// Takes entries out of the list. They are gone for good a little later. Returns `false` if nothing
+    /// was done, because those from before could not be deleted, which the user has to know.
+    pub fn delete(&mut self, entries: &[i64], message: String) -> bool {
+        if !self.delete_for_good() {
+            return false;
+        }
         let times = self.entries_of(entries).into_iter();
         let times: Vec<_> = times.map(|entry| (entry.id, entry.time)).collect();
         self.deleted.extend(times);
@@ -2563,6 +2603,7 @@ impl App {
             undo: true,
             until,
         });
+        true
     }
 
     /// Writes to the clipboard, and tells the background process what that is. It has to know when a
@@ -2848,15 +2889,17 @@ impl App {
         }
         self.close_dialog();
         let result = match kind {
-            DialogKind::NewGroup(entry) => {
-                self.store.add_group(&name).and_then(|group| match entry {
-                    Some(entry) => self.store.set_member(group, entry, true),
-                    None => {
-                        self.filter = Filter::Group(group);
-                        Ok(())
-                    }
-                })
-            }
+            DialogKind::NewGroup(None) => self.store.add_group(&name).map(|group| {
+                self.filter = Filter::Group(group);
+            }),
+            DialogKind::NewGroup(Some(entry)) => self.store.together(|| {
+                // It may have been cleaned up while the name was typed.
+                if !self.store.has_entry(entry)? {
+                    return Err(LOST.into());
+                }
+                let group = self.store.add_group(&name)?;
+                self.store.set_member(group, entry, true)
+            }),
             DialogKind::NewGroupOfMarked => self.store.together(|| {
                 let group = self.store.add_group(&name)?;
                 let mut marked = self.marked.iter();
@@ -3185,7 +3228,7 @@ pub mod tests {
     use crate::clipboard::picture_from_pixels;
     use crate::settings::Material;
     use crate::ui::canvas::Tools;
-    use crate::ui::options::Page;
+    use crate::ui::options::{Page, Recording};
     use crate::ui::{create_window, html};
     use crate::win::{test_dir, with_private_clipboard};
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -5205,6 +5248,154 @@ pub mod tests {
                 (text(other), text(id)),
                 ("other".into(), "third\r\ntext".into())
             );
+        });
+    }
+
+    #[test]
+    fn holding_delete_does_not_go_on_to_other_entries() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-held-delete", window);
+            for (index, text) in ["one", "two", "three"].into_iter().enumerate() {
+                add_text(&mut app, text, 1000 + index as i64);
+            }
+            let count = app.shown.len();
+            app.handle(Event::Committed("o".to_owned()));
+            app.handle(press(VK_A, true));
+            app.handle(press(VK_DELETE, false));
+            for _ in 0..3 {
+                app.handle(held(VK_DELETE));
+            }
+            assert!(app.search.is_empty() && app.deleted.is_empty());
+            assert_eq!(app.shown.len(), count);
+
+            app.handle(press(VK_DELETE, false));
+            for _ in 0..3 {
+                app.handle(held(VK_DELETE));
+            }
+            assert_eq!(app.shown.len(), count - 1);
+            app.handle(press(VK_Z, true));
+            assert_eq!(app.shown.len(), count);
+        });
+    }
+
+    #[test]
+    fn what_cannot_be_deleted_is_there_again_and_the_user_is_told() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-undeletable", window);
+            let id = add_text(&mut app, "secret", 1000);
+            let file = app.store.directory().join("history.db");
+            let other = rusqlite::Connection::open(file).unwrap();
+            other
+                .execute_batch(
+                    "CREATE TRIGGER full BEFORE DELETE ON entry
+                     BEGIN SELECT RAISE(ABORT, 'no space'); END",
+                )
+                .unwrap();
+            let count = app.shown.len();
+            app.perform(Action::Delete(id));
+            assert_eq!(app.shown.len(), count - 1);
+            assert!(!app.delete_for_good());
+            assert_eq!(app.shown.len(), count);
+            assert!(app.toast.as_ref().unwrap().text.starts_with("没有删除"));
+
+            // The message about it is not replaced by one about something else.
+            let other_entry = app.entries.iter().find(|entry| entry.id != id).unwrap().id;
+            app.perform(Action::Delete(id));
+            app.perform(Action::Delete(other_entry));
+            assert_eq!(app.shown.len(), count);
+            assert!(app.toast.as_ref().unwrap().text.starts_with("没有删除"));
+
+            // The panel stays to tell it, but only once, and can be used.
+            app.perform(Action::Delete(id));
+            app.perform(Action::Close);
+            (app.finished, app.dirty) = (true, false);
+            app.motion = Motion::never();
+            assert!(!app.finish());
+            assert!(app.needs_frame());
+            assert!(!app.closing && !app.is_finished());
+            assert_eq!(app.focus, Some(Focus::Search));
+            assert_eq!(app.shown.len(), count);
+            assert!(app.toast.as_ref().unwrap().text.starts_with("没有删除"));
+            assert!(app.finish());
+
+            // The name of a group can still be typed.
+            app.perform(Action::Delete(id));
+            app.perform(Action::NewGroup(None));
+            app.handle(Event::Close);
+            assert!(!app.finish());
+            assert_eq!(app.focus, Some(Focus::Dialog));
+            app.close_dialog();
+
+            other.execute_batch("DROP TRIGGER full").unwrap();
+            app.perform(Action::Delete(id));
+            assert!(app.finish());
+            assert!(!app.store.has_entry(id).unwrap());
+        });
+    }
+
+    #[test]
+    fn a_limit_counts_however_the_settings_are_closed() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-typed-limit", window);
+            app.perform(Action::OpenSettings);
+            app.set_focus(Some(Focus::MaxCount));
+            app.handle(press(VK_A, true));
+            app.handle(Event::Committed("5000".to_owned()));
+            app.handle(Event::Close);
+            assert!(app.closing);
+            assert_eq!(Settings::load(&app.store).unwrap().max_count, 5000);
+        });
+    }
+
+    #[test]
+    fn shortcuts_work_again_when_the_user_goes_on_while_one_is_recorded() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-recording", window);
+            app.perform(Action::OpenSettings);
+            app.options.page = Page::Shortcuts;
+            app.perform(Action::Option(Choice::Record(Recording::Sequence)));
+            assert!(app.options.recording.is_some());
+            app.handle(Event::Deactivated);
+            assert!(app.options.recording.is_none());
+            assert!(!app.closing && app.view == View::Settings);
+
+            // This is what Xuan presses to paste.
+            let before = app.settings.clone();
+            app.perform(Action::Option(Choice::Record(Recording::Sequence)));
+            app.handle(press(VK_V, true));
+            assert!(app.options.recording.is_some() && app.toast.is_some());
+            assert_eq!(app.settings, before);
+        });
+    }
+
+    #[test]
+    fn a_long_link_is_opened_as_a_whole() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-long-link", window);
+            let link = format!("www.example.com/?to=https://b.com/{}", "a".repeat(1000));
+            let id = add_text(&mut app, &link, 1000);
+            assert_eq!(app.entry(id).unwrap().kind, Kind::Link);
+            assert_eq!(app.whole_link(id).unwrap(), format!("https://{link}"));
+        });
+    }
+
+    #[test]
+    fn no_group_is_made_for_an_entry_that_is_gone() {
+        with_private_clipboard(|window| {
+            let mut app = plain_app("app-group-of-nothing", window);
+            let id = add_text(&mut app, "gone", 1000);
+            app.perform(Action::NewGroup(Some(id)));
+            app.store.delete(&[id]).unwrap();
+            app.handle(Event::Refresh);
+            name_it(&mut app, "工作");
+            assert_eq!(app.toast.as_ref().unwrap().text, LOST);
+            assert!(app.store.groups().unwrap().is_empty());
+
+            let id = add_text(&mut app, "there", 2000);
+            app.perform(Action::NewGroup(Some(id)));
+            name_it(&mut app, "工作");
+            let group = app.groups[0].id;
+            assert_eq!(app.entry(id).unwrap().groups, [group]);
         });
     }
 

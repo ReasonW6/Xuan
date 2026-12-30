@@ -42,7 +42,9 @@ cargo fmt
 - **面板进程**（`--panel`，`ui/`）每次唤出时新建，关闭即退出，用 WARP 软件渲染。原因和实测数据见 [ADR 0002](docs/adr/0002-panel-process-software-rendering.md)。启动速度是主要目标：`ui::run` 把慢的步骤并行（与窗口无关的绘图对象在 `canvas::Tools` 中，由单独的线程创建，界面线程同时打开历史并准备首帧的图片），并在取得焦点之前先显示首帧。
 - 管理员模式下，后台进程是 `C:\Program Files\Xuan Admin` 中的副本，由计划任务启动，`--install` 指回安装目录。因此程序所在的文件夹和安装目录不一定相同，查找数据要用 `Arguments::home()`，见 [ADR 0003](docs/adr/0003-protected-copy-for-admin-mode.md)。
 
-进程之间没有共享状态，只通过数据库和窗口消息（`system.rs` 顶部的常量）配合：后台写入历史后向面板发 `REFRESH`，面板保存设置后向后台发 `RELOAD`，出现之后用 `READ_FORMATS` 让后台读取上一次复制还缺的格式，读写剪贴板前等它读完（`system::complete_last_copy`）。读取时来源应用可能忙几秒，所以不能更早，否则面板取光标位置时要等它。后台读写历史、新建历史和搬动数据文件夹时持有 `STORE_LOCK`。后台写入很大的内容时会持有很久，所以面板打开已有的历史不等这个锁，`Store::open` 也就不能对已有的历史写入任何东西，否则会等 SQLite 的写锁。
+管理员模式下，Windows 会拦下普通权限的程序发给 Xuan 窗口的消息，包括资源管理器和系统设置的广播（`TaskbarCreated`、`WM_SETTINGCHANGE`）。要接收的消息都要用 `ChangeWindowMessageFilterEx` 放行，见 `daemon.rs` 的 `open_to_messages` 和 `ui/mod.rs` 的 `create_window`。
+
+进程之间没有共享状态，只通过数据库和窗口消息（`system.rs` 顶部的常量）配合：后台写入历史后向面板发 `REFRESH`，面板保存设置后向后台发 `RELOAD`，出现之后用 `READ_FORMATS` 让后台读取上一次复制还缺的格式，读写剪贴板前等它读完（`system::complete_last_copy`）。读取时来源应用可能忙几秒，所以不能更早，否则面板取光标位置时要等它。后台读写历史、新建历史和搬动数据文件夹时持有 `STORE_LOCK`；不能丢失的工作用 `Lock::wait` 一直等，有人在等结果的用 `Lock::acquire`，等不到就报错。后台写入很大的内容时会持有很久，所以面板打开已有的历史不等这个锁，`Store::open` 也就不能对已有的历史写入任何东西，否则会等 SQLite 的写锁。
 
 ### 历史
 

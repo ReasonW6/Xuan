@@ -17,6 +17,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use super::canvas::{Bitmap, Canvas};
 use super::html;
+use crate::clipboard::complete_link;
 use crate::image;
 use crate::store::SiteIcon;
 use crate::win::{Result, from_wide, now_ms};
@@ -189,12 +190,7 @@ struct Address {
 
 impl Address {
     fn of_link(link: &str) -> Option<Self> {
-        let link = link.trim();
-        if link.contains("://") {
-            Self::parse(link)
-        } else {
-            Self::parse(&format!("https://{link}"))
-        }
+        Self::parse(&complete_link(link))
     }
 
     fn parse(address: &str) -> Option<Self> {

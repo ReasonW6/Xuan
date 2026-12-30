@@ -30,6 +30,10 @@ const RESTORE_DELAY: Duration = Duration::from_millis(700);
 pub const STORE_LOCK: &str = "Local\\XuanStore";
 /// How long the user has to rest after a copy before a program is asked for what takes it long.
 const REST: Duration = Duration::from_secs(2);
+/// How long after the shortcut a paste does not come as a surprise.
+const SUDDEN: Duration = Duration::from_secs(1);
+/// How long another program may keep the clipboard open before a copy is given up.
+const PATIENCE: Duration = Duration::from_secs(10);
 /// How long a program gets to hand over its last copy when Xuan ends.
 const ENDING: Duration = Duration::from_secs(2);
 
@@ -71,8 +75,11 @@ pub enum Job {
     /// The user has turned away from the program that copied. What it still has to provide can be
     /// asked for now, and may soon be gone.
     TurnedAway,
-    PasteNext,
+    /// The shortcut was pressed at that time.
+    PasteNext(Instant),
     Settings(Settings),
+    /// Whether recording is paused, which also has to be stored.
+    Pause(bool),
     Stop,
 }
 
@@ -101,7 +108,10 @@ enum Task {
     Complete(u64),
     Written(Marks),
     PasteNext,
+    /// Nothing is pasted, because the clipboard was in use for too long.
+    PasteTooLate,
     Settings(Settings),
+    Pause(bool),
     Stop,
 }
 
@@ -111,6 +121,8 @@ pub struct Recorder {
     incomplete: Arc<AtomicU64>,
     /// Whether the worker writes to the history.
     records: Arc<AtomicBool>,
+    /// How often recording was paused or continued without being stored yet.
+    unsaved: Arc<AtomicU64>,
     /// The listener and the worker.
     threads: [JoinHandle<()>; 2],
 }
@@ -128,6 +140,8 @@ impl Recorder {
         let is_incomplete = incomplete.clone();
         let records = Arc::new(AtomicBool::new(false));
         let is_recording = records.clone();
+        let unsaved = Arc::new(AtomicU64::new(0));
+        let is_unsaved = unsaved.clone();
         let worker = std::thread::spawn(move || {
             win::initialize_com();
             let window = HWND(window as *mut _);
@@ -143,6 +157,7 @@ impl Recorder {
                 taken,
                 incomplete: is_incomplete,
                 records: is_recording,
+                unsaved: is_unsaved,
             }
             .run(&work);
         });
@@ -150,12 +165,25 @@ impl Recorder {
             jobs,
             incomplete,
             records,
+            unsaved,
             threads: [listener, worker],
         }
     }
 
     pub fn send(&self, job: Job) {
         let _ = self.jobs.send(job);
+    }
+
+    /// Pauses or continues recording at once. That is stored when the history can be written, which
+    /// may have to wait until something large is stored or until the history was moved.
+    pub fn pause(&self, paused: bool) {
+        self.unsaved.fetch_add(1, Ordering::AcqRel);
+        self.send(Job::Pause(paused));
+    }
+
+    /// Whether the stored settings do not tell yet if recording is paused.
+    pub fn has_unsaved_pause(&self) -> bool {
+        self.unsaved.load(Ordering::Acquire) != 0
     }
 
     /// Whether the history does not have all formats of the last copy yet. Then somebody waits for
@@ -227,6 +255,10 @@ struct Listener {
     last: Option<Origin>,
     /// For how long the user has not touched mouse and keyboard.
     rest: fn() -> Duration,
+    /// How long to wait for a copy that another program is still reading.
+    patience: Duration,
+    /// When the last such wait has ended.
+    held_until: Option<Instant>,
 }
 
 impl Listener {
@@ -240,6 +272,8 @@ impl Listener {
             incomplete,
             last: None,
             rest: win::time_since_input,
+            patience: PATIENCE,
+            held_until: None,
         }
     }
 
@@ -266,7 +300,9 @@ impl Listener {
                     self.read_all_later(tasks);
                     continue;
                 }
-                Ok(Job::PasteNext) => {
+                // By now the user may be somewhere else.
+                Ok(Job::PasteNext(pressed)) if self.was_held_up(pressed) => Task::PasteTooLate,
+                Ok(Job::PasteNext(_)) => {
                     // The paste takes the place of what is on the clipboard.
                     self.read_all_later(tasks);
                     Task::PasteNext
@@ -274,6 +310,10 @@ impl Listener {
                 Ok(Job::Settings(settings)) => {
                     self.settings = settings.clone();
                     Task::Settings(settings)
+                }
+                Ok(Job::Pause(paused)) => {
+                    self.settings.paused = paused;
+                    Task::Pause(paused)
                 }
                 Ok(Job::Stop) => {
                     // Nobody can read them later.
@@ -373,6 +413,30 @@ impl Listener {
         }
     }
 
+    /// Reads a copy, however long another program reads it before. The clipboard history of Windows
+    /// asks for all formats at once and keeps the clipboard open until they are made, which takes
+    /// seconds for a large table. Nobody can copy anything else meanwhile.
+    fn read_patiently(&mut self, origin: Origin) -> Option<clipboard::Copied> {
+        let start = Instant::now();
+        loop {
+            let copy = clipboard::read_copy(origin);
+            if copy.is_err() {
+                self.held_until = Some(Instant::now());
+                if start.elapsed() < self.patience && !origin.is_over() {
+                    continue;
+                }
+            }
+            return copy.ok().flatten();
+        }
+    }
+
+    /// Whether a paste had to wait for so long until another program was done with the clipboard that
+    /// the user does not expect it any more.
+    fn was_held_up(&self, pressed: Instant) -> bool {
+        let is_held = self.held_until.is_some_and(|end| end > pressed);
+        is_held && pressed.elapsed() > SUDDEN
+    }
+
     /// What was copied, if there is something new that Xuan has not written.
     fn take(&mut self, source: Source, time: i64) -> Option<Copied> {
         let Source { program, origin } = source;
@@ -402,7 +466,7 @@ impl Listener {
         }
         self.end_later();
         clipboard::wait_for_owner();
-        let copy = clipboard::read_copy(origin).ok().flatten();
+        let copy = self.read_patiently(origin);
         let state = copy.as_ref().map_or(state, |copy| copy.state);
         self.taken.store(state, Ordering::Release);
         let Some(copy) = copy else {
@@ -472,6 +536,7 @@ struct Worker {
     /// The same as in the [`Recorder`].
     incomplete: Arc<AtomicU64>,
     records: Arc<AtomicBool>,
+    unsaved: Arc<AtomicU64>,
 }
 
 /// How much may stay in the history. New settings can wait behind something that takes long, and with
@@ -501,7 +566,8 @@ impl Worker {
                     Err(_) => return,
                 },
             };
-            let records = matches!(task, Task::Record(_) | Task::Attach(..));
+            // What waits behind a pause that is being stored has to be recorded as well.
+            let records = matches!(task, Task::Record(_) | Task::Attach(..) | Task::Pause(_));
             self.records.store(records, Ordering::Release);
             // A failed copy or paste must not stop later ones.
             let _ = match task {
@@ -519,7 +585,16 @@ impl Worker {
                     Ok(())
                 }
                 Task::PasteNext => self.paste_next(),
+                Task::PasteTooLate => {
+                    self.hint(Hint::Busy);
+                    Ok(())
+                }
                 Task::Settings(settings) => self.apply(settings),
+                Task::Pause(paused) => {
+                    let result = self.store_pause(paused);
+                    self.unsaved.fetch_sub(1, Ordering::AcqRel);
+                    result
+                }
                 Task::Stop => {
                     self.restore();
                     return;
@@ -532,8 +607,10 @@ impl Worker {
         }
     }
 
+    /// Waits while the panel moves the history. What is written before that is over would be lost
+    /// together with the old files.
     fn open(&self) -> Result<(Lock, Store)> {
-        let lock = Lock::acquire(STORE_LOCK)?;
+        let lock = Lock::wait(STORE_LOCK)?;
         Ok((lock, Store::open(&self.home.data())?))
     }
 
@@ -541,6 +618,19 @@ impl Worker {
         self.settings = settings;
         let (_lock, mut store) = self.open()?;
         store.enforce(limit_of(&store)?)
+    }
+
+    fn store_pause(&mut self, paused: bool) -> Result<()> {
+        self.settings.paused = paused;
+        let (_lock, store) = self.open()?;
+        let before = Settings::load(&store)?;
+        let now = Settings {
+            paused,
+            ..before.clone()
+        };
+        now.save_changes(&before, &store)?;
+        refresh_panel();
+        Ok(())
     }
 
     fn record(&mut self, copy: Copied) -> Result<()> {
@@ -640,7 +730,7 @@ impl Worker {
             return Ok(None);
         };
         let key = {
-            let _lock = Lock::acquire(STORE_LOCK)?;
+            let _lock = Lock::wait(STORE_LOCK)?;
             Store::key_of(&self.home.data())?
         };
         if !content.files.is_empty() {
@@ -706,10 +796,13 @@ impl Worker {
 
     /// The next entry of the round that can still be pasted, with its position.
     fn next_content(&mut self) -> Result<Option<(Content, Marks, Hint)>> {
-        let (_lock, store) = self.open()?;
+        // Much later, the user would not expect the paste any more.
+        let _lock = Lock::acquire(STORE_LOCK)?;
+        let store = Store::open(&self.home.data())?;
         let mut files_missing = false;
         while let Some(step) = self.round.advance(now_ms()) {
-            match Content::load(&store, step.entry, false)? {
+            // One that is damaged is as good as gone, and must not hold up the others.
+            match Content::load(&store, step.entry, false).unwrap_or(None) {
                 Some(content) if !content.has_missing_files() => {
                     let fingerprint = store.fingerprint(step.entry)?;
                     let marks = Marks::of(&content, fingerprint, store.key())?;
@@ -729,6 +822,17 @@ impl Worker {
     }
 
     fn paste_next(&mut self) -> Result<()> {
+        let round = self.round.clone();
+        let result = self.paste_step();
+        if result.is_err() {
+            // Nothing was pasted, so it is still the turn of the same entry.
+            self.round = round;
+            self.hint(Hint::Busy);
+        }
+        result
+    }
+
+    fn paste_step(&mut self) -> Result<()> {
         let Some((content, marks, progress)) = self.next_content()? else {
             return Ok(());
         };
@@ -818,11 +922,15 @@ mod tests {
             taken: Arc::default(),
             incomplete: Arc::default(),
             records: Arc::default(),
+            unsaved: Arc::default(),
         }
     }
 
     fn listener() -> Listener {
-        Listener::new(Settings::default(), Arc::default(), Arc::default())
+        Listener {
+            patience: Duration::ZERO,
+            ..Listener::new(Settings::default(), Arc::default(), Arc::default())
+        }
     }
 
     /// A program that is not known.
@@ -1335,27 +1443,120 @@ mod tests {
 
     /// Keeps the clipboard open for longer than Xuan tries to read it.
     fn while_nobody_can_read<T>(action: impl FnOnce() -> T) -> T {
+        let (done, is_done) = channel::<()>();
+        let holder = keep_open(move || {
+            let _ = is_done.recv();
+        });
+        let result = action();
+        drop(done);
+        holder.join().unwrap();
+        result
+    }
+
+    /// Another program that has the clipboard open until `wait` returns.
+    fn keep_open(wait: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
         use windows::Win32::System::StationsAndDesktops::{
             GetThreadDesktop, HDESK, SetThreadDesktop,
         };
         use windows::Win32::System::Threading::GetCurrentThreadId;
         let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()).unwrap() }.0 as isize;
         let (opened, is_open) = channel();
-        let (done, is_done) = channel::<()>();
         let holder = std::thread::spawn(move || unsafe {
             SetThreadDesktop(HDESK(desktop as *mut _)).unwrap();
             let window = new_window();
             OpenClipboard(Some(window)).unwrap();
             opened.send(()).unwrap();
-            let _ = is_done.recv();
+            wait();
             CloseClipboard().unwrap();
             DestroyWindow(window).unwrap();
         });
         is_open.recv().unwrap();
-        let result = action();
-        drop(done);
-        holder.join().unwrap();
-        result
+        holder
+    }
+
+    #[test]
+    fn a_copy_is_recorded_however_long_another_program_reads_it_first() {
+        with_private_clipboard(|window| {
+            let (mut listener, mut worker) = (listener(), worker("recorder-patient", window));
+            listener.patience = PATIENCE;
+            copy_from(window, "table");
+            // Longer than one try to open the clipboard takes.
+            let reader = keep_open(|| std::thread::sleep(Duration::from_millis(1200)));
+            let source = by_user("C:\\sheets.exe");
+            note(&mut listener, &mut worker, source, 1000);
+            reader.join().unwrap();
+            assert_eq!(recorded(&worker), [entry("table", "sheets", 1000)]);
+        });
+    }
+
+    #[test]
+    fn a_paste_that_had_to_wait_for_the_clipboard_does_not_come_as_a_surprise() {
+        with_private_clipboard(|window| {
+            let mut listener = listener();
+            listener.patience = PATIENCE;
+            let pressed = Instant::now();
+            copy_from(window, "table");
+            let wait = SUDDEN + Duration::from_millis(300);
+            let reader = keep_open(move || std::thread::sleep(wait));
+            assert!(listener.take(nobody(), 1000).unwrap().content.is_some());
+            reader.join().unwrap();
+            assert!(listener.was_held_up(pressed));
+            assert!(!listener.was_held_up(Instant::now()));
+        });
+    }
+
+    #[test]
+    fn an_entry_that_could_not_be_pasted_is_the_next_one_again() {
+        with_private_clipboard(|window| {
+            let (mut listener, mut worker) = (listener(), worker("recorder-turn", window));
+            for (text, time) in [("first", 1), ("second", 2)] {
+                copy(text);
+                let time = now_ms() + time;
+                note(&mut listener, &mut worker, nobody(), time);
+            }
+            assert!(while_nobody_can_read(|| worker.paste_next()).is_err());
+            // Another copy still belongs to the same round.
+            copy("third");
+            note(&mut listener, &mut worker, nobody(), now_ms() + 3);
+            for (index, text) in ["first", "second", "third"].into_iter().enumerate() {
+                let (content, _, progress) = worker.next_content().unwrap().unwrap();
+                assert_eq!(content.text.as_deref(), Some(text));
+                assert_eq!(progress, Hint::Progress(index + 1, 3));
+            }
+        });
+    }
+
+    #[test]
+    fn what_happens_while_the_history_is_moved_is_in_the_new_place() {
+        with_private_clipboard(|window| {
+            initialize_com();
+            let home = Home::new(&test_dir("recorder-moved"));
+            let target = test_dir("recorder-moved-to").join("new");
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
+            let store = Store::open(&home.data()).unwrap();
+            let lock = Lock::wait(STORE_LOCK).unwrap();
+            store.copy_to(&home.data(), &target).unwrap();
+            copy("meanwhile");
+            recorder.send(Job::Copied(nobody()));
+            recorder.pause(true);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(recorder.has_unsaved_pause());
+            let old = home.data();
+            home.set_data(&target).unwrap();
+            drop(store);
+            crate::store::remove_files(&old);
+            drop(lock);
+            let start = Instant::now();
+            while recorder.has_unsaved_pause() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            recorder.stop();
+            let store = Store::open(&target).unwrap();
+            assert_eq!(store.entries().unwrap()[0].preview, "meanwhile");
+            assert!(Settings::load(&store).unwrap().paused);
+            assert!(!crate::store::exists(&old));
+        });
     }
 
     #[test]
@@ -1843,7 +2044,8 @@ mod tests {
             copy_with_formatting(&"long".repeat(100_000), "<b>1</b>", "{1}");
             let (jobs, queue) = channel();
             let (tasks, work) = channel();
-            for job in [Job::Copied(nobody()), Job::PasteNext, Job::Stop] {
+            let paste = Job::PasteNext(Instant::now());
+            for job in [Job::Copied(nobody()), paste, Job::Stop] {
                 jobs.send(job).unwrap();
             }
             listener.run(&queue, &tasks);
@@ -1855,7 +2057,9 @@ mod tests {
                     Task::Complete(_) => "complete",
                     Task::Written(_) => "written",
                     Task::PasteNext => "paste",
+                    Task::PasteTooLate => "too late",
                     Task::Settings(_) => "settings",
+                    Task::Pause(_) => "pause",
                     Task::Stop => "stop",
                 })
                 .collect();

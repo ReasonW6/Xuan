@@ -297,7 +297,9 @@ impl Request {
                 Original::File(path) => slice::from_ref(path),
                 _ => &[],
             },
-            Self::PictureFile(_, _, path, _) | Self::FileIcon(_, path) => slice::from_ref(path),
+            Self::PictureFile(_, _, path, _)
+            | Self::FileIcon(_, path)
+            | Self::SourceIcon(_, path) => slice::from_ref(path),
             Self::MissingFiles(_, _, files) | Self::Files(_, files) => files,
             _ => &[],
         };
@@ -538,6 +540,9 @@ mod tests {
         // A film does not hold up what is asked about other files.
         assert_eq!(Request::FileIcon(1, local()).lane(), Lane::Icons);
         assert_eq!(Request::FileIcon(1, share()).lane(), Lane::Separate);
+        // Programs can be there as well.
+        assert_eq!(Request::SourceIcon(1, share()).lane(), Lane::Separate);
+        assert_eq!(Request::SourceIcon(1, local()).lane(), Lane::Quick);
         let pixels = Pixels {
             width: 1,
             height: 1,

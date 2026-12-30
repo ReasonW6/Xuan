@@ -366,7 +366,9 @@ impl App {
             return;
         }
         let count = marked.len();
-        self.delete(&marked, format!("已删除 {count} 条"));
+        if !self.delete(&marked, format!("已删除 {count} 条")) {
+            self.marked = marked;
+        }
     }
 
     /// Does something to all of them, or undoes it if that was done to all of them already.

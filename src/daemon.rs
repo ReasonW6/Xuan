@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::{
@@ -30,6 +30,11 @@ use crate::win::{self, Lock, Process, Result, is_same_path, process_id, process_
 const TRAY: u32 = WM_APP + 20;
 const TRAY_ID: u32 = 1;
 const TIMER_LENT: usize = 1;
+const TIMER_TRAY: usize = 2;
+/// When to try again if the taskbar is there but too busy to take the icon, as after logging on. Each
+/// time takes twice as long as the one before, because some taskbars never take any.
+const TRAY_RETRY: Duration = Duration::from_secs(5);
+const TRAY_RETRY_LAST: Duration = Duration::from_secs(60 * 60);
 const ICON: u16 = 1;
 const ICON_PAUSED: u16 = 2;
 
@@ -48,6 +53,7 @@ struct Daemon {
     settings: Settings,
     recorder: Recorder,
     taskbar_created: u32,
+    tray_retry: Duration,
     restart: bool,
 }
 
@@ -87,21 +93,7 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
             None,
         )?;
         drop(starting);
-        // Lets Xuan without administrator rights talk to Xuan with them.
-        let messages = [
-            SHOW_PANEL,
-            RELOAD,
-            QUIT,
-            RESTART,
-            HINT,
-            SUSPEND,
-            READ_FORMATS,
-            WRITTEN,
-            LENT,
-        ];
-        for message in messages {
-            let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
-        }
+        let taskbar_created = open_to_messages(window);
         let first_run = !settings.welcomed;
         let recorder = Recorder::start(arguments.home(), settings.clone(), window);
         DAEMON.set(Some(Daemon {
@@ -109,7 +101,8 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
             window,
             settings,
             recorder,
-            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            taskbar_created,
+            tray_retry: TRAY_RETRY,
             restart: false,
         }));
         allow_dark_menus();
@@ -142,6 +135,32 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
     Ok(())
 }
 
+/// Lets programs without administrator rights talk to Xuan with them. Returns the message with which
+/// one of them, Explorer, tells that the taskbar was created.
+fn open_to_messages(window: HWND) -> u32 {
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let messages = [
+        SHOW_PANEL,
+        RELOAD,
+        QUIT,
+        RESTART,
+        HINT,
+        SUSPEND,
+        READ_FORMATS,
+        WRITTEN,
+        LENT,
+        // Windows lets it through by itself, but only once there is a tray icon. After logging on,
+        // Xuan is often faster than the taskbar and has to hear of it to add the icon at all.
+        taskbar_created,
+    ];
+    for message in messages {
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
+        }
+    }
+    taskbar_created
+}
+
 extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -151,7 +170,7 @@ extern "system" fn window_proc(
     match message {
         WM_HOTKEY => {
             with(|daemon| match wparam.0 as i32 {
-                KEY_SEQUENCE => daemon.recorder.send(Job::PasteNext),
+                KEY_SEQUENCE => daemon.recorder.send(Job::PasteNext(Instant::now())),
                 _ => daemon.toggle_panel(),
             });
         }
@@ -180,6 +199,9 @@ extern "system" fn window_proc(
         }
         LENT => clean_lent_files(window),
         WM_TIMER if wparam.0 == TIMER_LENT => clean_lent_files(window),
+        WM_TIMER if wparam.0 == TIMER_TRAY => {
+            with(|daemon| daemon.update_tray());
+        }
         HINT => hint::show(Hint::decode(wparam.0, lparam.0)),
         TRAY => match lparam.0 as u32 {
             WM_LBUTTONUP => {
@@ -213,7 +235,8 @@ extern "system" fn window_proc(
             }
         }
         _ => {
-            // Explorer started again: the tray icon is gone and Win+V may have become available.
+            // Explorer started, maybe not for the first time: there is no tray icon yet, and Win+V may
+            // have become available.
             if with(|daemon| daemon.taskbar_created) == Some(message) {
                 with(|daemon| {
                     daemon.update_tray();
@@ -270,10 +293,16 @@ impl Daemon {
     }
 
     fn reload(&mut self) -> usize {
+        // Asked first: once it is stored, the settings that are read after that have it.
+        let is_unsaved = self.recorder.has_unsaved_pause();
         let settings =
             Store::open(&self.arguments.home().data()).and_then(|store| Settings::load(&store));
         if let Ok(settings) = settings {
+            let paused = self.settings.paused;
             self.settings = settings;
+            if is_unsaved {
+                self.settings.paused = paused;
+            }
             self.recorder.send(Job::Settings(self.settings.clone()));
             self.update_tray();
         }
@@ -323,11 +352,23 @@ impl Daemon {
     }
 
     /// Shows the tray icon as the settings say, whether or not it is there already.
-    fn update_tray(&self) {
-        if self.settings.hide_tray_icon {
+    fn update_tray(&mut self) {
+        let is_done = if self.settings.hide_tray_icon {
             self.change_tray(NIM_DELETE);
-        } else if !self.change_tray(NIM_MODIFY) {
-            self.change_tray(NIM_ADD);
+            true
+        } else {
+            self.change_tray(NIM_MODIFY) || self.change_tray(NIM_ADD)
+        };
+        unsafe {
+            // A taskbar that is not there yet tells when it is.
+            if !is_done && FindWindowW(w!("Shell_TrayWnd"), None).is_ok() {
+                let time = self.tray_retry.as_millis() as u32;
+                SetTimer(Some(self.window), TIMER_TRAY, time, None);
+                self.tray_retry = TRAY_RETRY_LAST.min(self.tray_retry * 2);
+            } else {
+                let _ = KillTimer(Some(self.window), TIMER_TRAY);
+                self.tray_retry = TRAY_RETRY;
+            }
         }
     }
 
@@ -338,10 +379,13 @@ impl Daemon {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.window,
             uID: TRAY_ID,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY,
             ..Default::default()
         };
+        if action != NIM_DELETE {
+            // With an icon that has a message, Windows also takes back what `open_to_messages` allows.
+            data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        }
         let tip = if paused {
             "Xuan（已暂停记录）"
         } else {
@@ -368,15 +412,10 @@ impl Daemon {
         }
     }
 
-    fn toggle_pause(&mut self) -> Result<()> {
-        let store = Store::open(&self.arguments.home().data())?;
-        let before = self.settings.clone();
+    fn toggle_pause(&mut self) {
         self.settings.paused = !self.settings.paused;
-        self.settings.save_changes(&before, &store)?;
-        refresh_panel();
-        self.recorder.send(Job::Settings(self.settings.clone()));
+        self.recorder.pause(self.settings.paused);
         self.update_tray();
-        Ok(())
     }
 }
 
@@ -504,5 +543,28 @@ fn foreground_program() -> Option<PathBuf> {
             None,
         );
         process_path(process_id(content.unwrap_or(foreground)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_with_administrator_rights_hears_of_the_taskbar_before_it_has_an_icon() {
+        win::with_private_clipboard(|window| {
+            let taskbar_created = open_to_messages(window);
+            for message in [taskbar_created, SHOW_PANEL, LENT] {
+                let mut before = CHANGEFILTERSTRUCT {
+                    cbSize: size_of::<CHANGEFILTERSTRUCT>() as u32,
+                    ..Default::default()
+                };
+                unsafe {
+                    ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, Some(&mut before))
+                        .unwrap();
+                }
+                assert_eq!(before.ExtStatus, MSGFLTINFO_ALREADYALLOWED_FORWND);
+            }
+        });
     }
 }

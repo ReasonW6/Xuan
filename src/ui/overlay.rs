@@ -606,7 +606,7 @@ impl App {
     }
 
     /// The field of a menu has the focus as long as it is there.
-    fn focus_menu(&mut self) {
+    pub fn focus_menu(&mut self) {
         if self.menu.as_ref().is_some_and(Menu::has_field) {
             self.set_focus(Some(Focus::Tag));
         } else if self.focus == Some(Focus::Tag) {

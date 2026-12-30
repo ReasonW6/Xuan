@@ -240,10 +240,7 @@ fn show_panel(arguments: Arguments) -> Result<()> {
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(Some(window));
         app.arguments.trace("accepts input");
-        // Activation messages from showing the window say nothing about the user.
-        EVENTS.with_borrow_mut(|events| {
-            events.retain(|event| !matches!(event, Event::Deactivated | Event::Activated))
-        });
+        forget_activation();
         app.appear();
         // What is pasted takes the place of what is on the clipboard. The program that has copied
         // it may be busy with that for long, and could not tell where its caret is before.
@@ -264,7 +261,14 @@ fn show_panel(arguments: Arguments) -> Result<()> {
             app.take_pictures();
             app.show_rim(&mut canvas)?;
             if app.is_finished() {
-                app.finish();
+                if !app.finish() {
+                    // It is there again to tell something, and must not close because it was hidden.
+                    if !process_messages() {
+                        return Ok(());
+                    }
+                    forget_activation();
+                    continue;
+                }
                 // The threads of the panel may take a moment to end. Until its window is gone, the
                 // background process takes this one for the panel, and does not open another one.
                 drop(canvas);
@@ -288,6 +292,14 @@ fn show_panel(arguments: Arguments) -> Result<()> {
             }
         }
     }
+}
+
+/// Messages about the activation that come from showing or hiding the window say nothing about the
+/// user.
+fn forget_activation() {
+    EVENTS.with_borrow_mut(|events| {
+        events.retain(|event| !matches!(event, Event::Deactivated | Event::Activated))
+    });
 }
 
 /// Lets Windows call back with everything that is waiting for this thread. Returns whether the panel
@@ -356,7 +368,9 @@ fn create_window(area: RECT) -> Result<HWND> {
         // Creation computes the frame before WM_NCCALCSIZE can remove it; ask for a second pass.
         let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         SetWindowPos(window, None, 0, 0, 0, 0, flags)?;
-        for message in [REFRESH, OPEN_SETTINGS, WM_CLOSE] {
+        // From programs without administrator rights, if this one has them. The settings of Windows,
+        // which tell of another theme, are one of these.
+        for message in [REFRESH, OPEN_SETTINGS, WM_CLOSE, WM_SETTINGCHANGE] {
             let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
         }
         Ok(window)
@@ -777,6 +791,23 @@ extern "system" fn window_proc(
 mod tests {
     use super::*;
     use crate::win::with_private_clipboard;
+
+    #[test]
+    fn a_panel_with_administrator_rights_hears_of_another_theme() {
+        with_private_clipboard(|_| {
+            let window = create_window(RECT::default()).unwrap();
+            let mut before = CHANGEFILTERSTRUCT {
+                cbSize: size_of::<CHANGEFILTERSTRUCT>() as u32,
+                ..Default::default()
+            };
+            let (message, allow) = (WM_SETTINGCHANGE, MSGFLT_ALLOW);
+            unsafe {
+                ChangeWindowMessageFilterEx(window, message, allow, Some(&mut before)).unwrap();
+                DestroyWindow(window).unwrap();
+            }
+            assert_eq!(before.ExtStatus, MSGFLTINFO_ALREADYALLOWED_FORWND);
+        });
+    }
 
     const WORK: RECT = RECT {
         left: 0,

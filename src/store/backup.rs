@@ -24,8 +24,6 @@ const MOST_ROUNDS: u64 = 20_000_000;
 /// Later versions that write something else count on.
 const VERSION: i64 = 1;
 
-/// Takes the place of a name that cannot be read. What is in the group should still stay together.
-const NAMELESS: &str = "名称已损坏";
 const WRONG_FILE: &str = "这不是 Xuan 的备份文件";
 pub const WRONG_PASSWORD: &str = "密码不正确";
 
@@ -151,7 +149,7 @@ pub fn restore(
     }
     let named = |sql: &str| -> Result<Vec<(i64, String, i64)>> {
         read_all(backup, sql, |row| {
-            let name = backup.text(row, 1).unwrap_or_else(|_| NAMELESS.to_owned());
+            let name = backup.name(row, 1);
             Ok((row.get(0)?, name, row.get(2)?))
         })
     };
@@ -352,7 +350,7 @@ mod tests {
     use super::*;
     use crate::clipboard::picture_from_pixels;
     use crate::image::Pixels;
-    use crate::store::{Hue, Limit, NewEntry};
+    use crate::store::{Hue, Limit, NAMELESS, NewEntry};
     use crate::win::test_dir;
 
     const LIMIT: Limit = Limit {

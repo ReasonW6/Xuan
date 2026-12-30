@@ -104,6 +104,10 @@ Section Uninstall
     MessageBox MB_YESNO|MB_ICONEXCLAMATION "没能恢复所有系统设置（例如 Win+V 或开机自启动）。仍然卸载吗？" /SD IDYES IDYES continue
     Abort
     continue:
+    ; It was kept so far, in case the answer is no.
+    ${If} $0 != ""
+      ExecWait '"$INSTDIR\xuan.exe" --delete-history'
+    ${EndIf}
   ${EndIf}
   Delete "$SMPROGRAMS\Xuan.lnk"
   Delete "$INSTDIR\xuan.exe"

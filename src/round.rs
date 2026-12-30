@@ -5,7 +5,7 @@ const EXPIRY: i64 = 60 * 60 * 1000;
 /// Some programs announce one copy several times in a row.
 const REPEAT: i64 = 400;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Round {
     entries: Vec<i64>,
     next: usize,

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Globalization::{CP_UTF8, MultiByteToWideChar, WideCharToMultiByte};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
@@ -366,15 +366,44 @@ pub fn write_registry_string(key: &str, name: &str, value: Option<&str>) -> Resu
     }
 }
 
+/// Tries again for a moment. Programs for backups or security can keep a file to themselves that long,
+/// and Windows may not be ready right after logging on.
+pub fn persist<T, E>(
+    mut action: impl FnMut() -> std::result::Result<T, E>,
+    may_pass: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    const TRIES: usize = 10;
+    for _ in 1..TRIES {
+        match action() {
+            Err(error) if may_pass(&error) => std::thread::sleep(Duration::from_millis(100)),
+            result => return result,
+        }
+    }
+    action()
+}
+
 /// A named lock shared by the background process and the panel.
 pub struct Lock(Handle);
 
 impl Lock {
+    /// Fails if another process keeps the lock for long, for somebody who waits for the result.
     pub fn acquire(name: &str) -> Result<Self> {
+        Self::within(name, 10_000)
+    }
+
+    /// Waits as long as it takes, for what must not get lost.
+    pub fn wait(name: &str) -> Result<Self> {
+        Self::within(name, INFINITE)
+    }
+
+    fn within(name: &str, time: u32) -> Result<Self> {
         unsafe {
             let mutex = Handle(CreateMutexW(None, false, &HSTRING::from(name))?);
-            WaitForSingleObject(mutex.0, 10_000);
-            Ok(Self(mutex))
+            // A process that has ended without giving it back does not need it any more.
+            match WaitForSingleObject(mutex.0, time) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(mutex)),
+                _ => Err("历史正忙，请稍后再试".into()),
+            }
         }
     }
 }
@@ -421,7 +450,7 @@ pub fn with_private_clipboard<T: Send + 'static>(
     // those of other processes.
     static STATION: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     let mut created = STATION.lock().unwrap_or_else(|error| error.into_inner());
-    let _lock = Lock::acquire("Local\\XuanTestClipboard").unwrap();
+    let _lock = Lock::wait("Local\\XuanTestClipboard").unwrap();
     unsafe {
         if !*created {
             const ALL_ACCESS: u32 = 0x37f;
@@ -480,6 +509,17 @@ mod tests {
         ] {
             assert_eq!(is_part(Path::new(program), app), expected, "{program}");
         }
+    }
+
+    #[test]
+    fn a_lock_that_somebody_has_is_not_given_out_again() {
+        const NAME: &str = "Local\\XuanTestLock";
+        let lock = Lock::wait(NAME).unwrap();
+        // A thread can have the same lock twice.
+        let other = || std::thread::spawn(|| Lock::within(NAME, 50).is_ok());
+        assert!(!other().join().unwrap());
+        drop(lock);
+        assert!(other().join().unwrap());
     }
 
     #[test]

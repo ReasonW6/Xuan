@@ -1,6 +1,8 @@
 //! Encryption of the history: AES-256-GCM with a random key that Windows protects for the
 //! current user account (DPAPI).
 
+use std::fs::File;
+use std::io::{ErrorKind::NotFound, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -8,7 +10,7 @@ use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::*;
 use windows::core::w;
 
-use crate::win::Result;
+use crate::win::{Result, persist};
 
 const KEY_LENGTH: usize = 32;
 const NONCE_LENGTH: usize = 12;
@@ -18,6 +20,9 @@ pub const OVERHEAD: usize = NONCE_LENGTH + TAG_LENGTH;
 
 /// What a key is encrypted as.
 const WRAPPED: &[u8] = b"history key";
+
+/// The error of a key that Windows does not decrypt for this account, or that is damaged.
+pub const FOREIGN: &str = "历史的密钥无法解密";
 
 /// Tells whether two copies are the same without revealing what they are.
 pub type Fingerprint = [u8; 32];
@@ -49,22 +54,31 @@ impl Key {
         Self::new(std::array::from_fn(|index| index as u8)).unwrap()
     }
 
-    /// Reads the protected key from `path`, creating it if the file does not exist yet.
+    /// Reads the protected key from `path`, creating it if the file does not exist yet. The error is
+    /// [`FOREIGN`] if the key is there but of no use.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let file = std::fs::read(path)?;
-            let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some((_, secret)) = last.as_ref().filter(|(known, _)| *known == file) {
-                return Self::new(*secret);
-            }
-            let secret = unprotect(&file)?;
-            let secret = secret.try_into().map_err(|_| "密钥长度不正确")?;
-            *last = Some((file, secret));
-            return Self::new(secret);
+        let file = match persist(|| std::fs::read(path), |error| error.kind() != NotFound) {
+            Ok(file) => file,
+            Err(error) if error.kind() == NotFound => return Self::create(path),
+            Err(error) => return Err(error.into()),
+        };
+        let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((_, secret)) = last.as_ref().filter(|(known, _)| *known == file) {
+            return Self::new(*secret);
         }
+        let secret = persist(|| unprotect(&file), |_| true).map_err(|_| FOREIGN)?;
+        let secret = secret.try_into().map_err(|_| FOREIGN)?;
+        *last = Some((file, secret));
+        Self::new(secret)
+    }
+
+    fn create(path: &Path) -> Result<Self> {
         let mut secret = [0; KEY_LENGTH];
         random(&mut secret)?;
-        std::fs::write(path, protect(&secret)?)?;
+        let protected = protect(&secret)?;
+        // Never in place of one that is there after all: nothing else opens the history.
+        let mut file = File::create_new(path)?;
+        file.write_all(&protected)?;
         Self::new(secret)
     }
 

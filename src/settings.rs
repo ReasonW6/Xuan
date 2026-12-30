@@ -1,9 +1,10 @@
 //! User settings and where the data lives.
 
+use std::io::ErrorKind::NotFound;
 use std::path::{Path, PathBuf};
 
 use crate::store::{self, Limit, Store};
-use crate::win::{Result, is_same_path};
+use crate::win::{self, Result, is_same_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
@@ -160,6 +161,21 @@ impl Settings {
                 return Ok(());
             }
             store.set_setting(name, &text)
+        })
+    }
+
+    /// Lets the first page ask again what Xuan may change in Windows, because uninstalling has undone
+    /// that while the history stays. Everything else is as before when Xuan is installed again.
+    pub fn begin_anew(&self, store: &Store) -> Result<()> {
+        store.together(|| {
+            // Without it, somebody who has never chosen one would get that of new users.
+            store.set_setting("material", &self.material.format())?;
+            let changed = Self {
+                take_win_v: false,
+                welcomed: false,
+                ..self.clone()
+            };
+            changed.save_changes(self, store)
         })
     }
 
@@ -338,7 +354,10 @@ const POINTER: &str = "data-path.txt";
 impl Home {
     /// `install` is the folder the program was installed to.
     pub fn new(install: &Path) -> Self {
-        if !is_system_folder(install) && is_writable(install) {
+        // A folder that is gone, maybe with its drive, says nothing about where the data is. Taking
+        // another one for it would begin a second history.
+        let is_usable = || is_writable(install) || !install.exists();
+        if !is_system_folder(install) && is_usable() {
             return Self {
                 base: install.to_owned(),
                 default_data: install.join("data"),
@@ -354,11 +373,23 @@ impl Home {
     }
 
     pub fn data(&self) -> PathBuf {
-        std::fs::read_to_string(self.base.join(POINTER))
-            .ok()
-            .map(|text| PathBuf::from(text.trim()))
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| self.default_data.clone())
+        let pointer = self.base.join(POINTER);
+        let read = || std::fs::read_to_string(&pointer);
+        match win::persist(read, |error| error.kind() != NotFound) {
+            Ok(text) => Some(PathBuf::from(text.trim()))
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| self.default_data.clone()),
+            Err(error) if error.kind() == NotFound => self.default_data.clone(),
+            // The data is somewhere else, but nobody can tell where. There can be no folder in place of
+            // this file, so opening the history fails, instead of beginning a second one.
+            Err(_) => pointer,
+        }
+    }
+
+    /// Whether the data was moved to a folder that is not there now, maybe with its drive.
+    pub fn is_out_of_reach(&self) -> bool {
+        let data = self.data();
+        data != self.default_data && !data.is_dir()
     }
 
     pub fn set_data(&self, path: &Path) -> Result<()> {
@@ -372,9 +403,13 @@ impl Home {
     pub fn delete_data(&self) {
         let data = self.data();
         store::remove_files(&data);
+        // Those that were set aside do not move with the data.
+        store::remove_unreadable(&data);
+        store::remove_unreadable(&self.default_data);
         let _ = std::fs::remove_file(self.base.join(POINTER));
         // These fail for folders that are still in use, as intended.
         let _ = std::fs::remove_dir(data);
+        let _ = std::fs::remove_dir(&self.default_data);
         let _ = std::fs::remove_dir(&self.base);
     }
 }
@@ -503,5 +538,40 @@ mod tests {
         let protected = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Xuan");
         assert!(is_system_folder(&protected));
         assert!(!is_system_folder(&install));
+
+        // Nobody can tell where the data is while this file cannot be read.
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        let busy = options.read(true).share_mode(0);
+        let busy = busy.open(install.join(POINTER)).unwrap();
+        let home = Home::new(&install);
+        assert!(Store::open(&home.data()).is_err());
+        assert!(home.is_out_of_reach());
+        drop(busy);
+        assert!(!install.join("data").exists());
+
+        // Its drive may come later. Until then there is no history, instead of a second one.
+        let gone = install.join("gone");
+        assert_eq!(Home::new(&gone).data(), gone.join("data"));
+    }
+
+    #[test]
+    fn a_history_that_outlives_xuan_asks_again_what_may_be_changed_in_windows() {
+        let store = Store::open(&test_dir("settings-anew")).unwrap();
+        // An earlier version has stored nothing about the material.
+        for name in ["welcomed", "take_win_v", "paused"] {
+            store.set_setting(name, "1").unwrap();
+        }
+        let before = Settings::load(&store).unwrap();
+        assert!(before.welcomed && before.take_win_v);
+        before.begin_anew(&store).unwrap();
+        let after = Settings::load(&store).unwrap();
+        let expected = Settings {
+            welcomed: false,
+            take_win_v: false,
+            ..before
+        };
+        assert_eq!(after, expected);
+        assert_eq!(after.material, Material::Mica);
     }
 }

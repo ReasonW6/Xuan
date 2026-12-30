@@ -4,6 +4,7 @@ use std::path::Path;
 
 use super::canvas::{Color, Ink};
 use super::table::{self, Table};
+use crate::clipboard::split_scheme;
 use crate::image;
 use crate::store::{Entry, Kind, PREVIEW_LENGTH};
 
@@ -384,7 +385,7 @@ fn tidy_code(text: &str, count: usize) -> String {
 /// The site and what follows it, without the scheme.
 pub fn split_link(link: &str) -> (&str, &str) {
     let link = link.trim();
-    let address = link.split_once("://").map_or(link, |(_, address)| address);
+    let (_, address) = split_scheme(link);
     let address = address.strip_prefix("www.").unwrap_or(address);
     let end = address.find(['/', '?', '#']).unwrap_or(address.len());
     let (site, rest) = address.split_at(end);
@@ -1016,6 +1017,11 @@ mod tests {
             ("example.com", "/a?b=1")
         );
         assert_eq!(split_link("example.com/"), ("example.com", ""));
+        // It leads to the first site, whatever that does with the other one.
+        assert_eq!(
+            split_link("www.example.com/?to=https://other.com/a"),
+            ("example.com", "/?to=https://other.com/a")
+        );
     }
 
     #[test]

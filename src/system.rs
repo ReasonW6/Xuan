@@ -76,6 +76,17 @@ pub fn daemon_window() -> Option<HWND> {
     unsafe { FindWindowW(DAEMON_CLASS, None).ok() }
 }
 
+/// Lets the background process open the panel. The user has just started this program, so it may
+/// take the focus. The background process may not, unless it is given that right.
+pub fn ask_for_panel() {
+    if let Some(window) = daemon_window() {
+        unsafe {
+            let _ = AllowSetForegroundWindow(process_id(window));
+        }
+        tell_daemon(SHOW_PANEL, 0, 0);
+    }
+}
+
 pub fn tell_daemon(message: u32, wparam: usize, lparam: isize) {
     if let Some(window) = daemon_window() {
         unsafe {
@@ -228,11 +239,24 @@ fn protected_program(install: &Path) -> PathBuf {
     }
 }
 
-/// Whether the protected copy is the same program as this one.
+/// Tells beside the protected program for which folder the task was made. The task itself cannot be
+/// read reliably, because its description arrives in the code page of the console.
+fn task_folder(program: &Path) -> PathBuf {
+    program.with_file_name("task-folder.txt")
+}
+
+/// Whether the protected copy is the same program as this one, and was made for the same folder. The
+/// task would look in vain for a folder that was moved.
 pub fn protected_program_is_current(install: &Path) -> bool {
+    let program = protected_program(install);
     let content = |path: &Path| std::fs::read(path).ok();
     let ours = content(&install.join("xuan.exe"));
-    ours.is_some() && ours == content(&protected_program(install))
+    ours.is_some() && ours == content(&program) && is_task_for(&program, install)
+}
+
+fn is_task_for(program: &Path, install: &Path) -> bool {
+    let folder = std::fs::read_to_string(task_folder(program));
+    folder.is_ok_and(|folder| is_same_path(Path::new(&folder), install))
 }
 
 fn task_scheduler(arguments: &[&str]) -> bool {
@@ -258,12 +282,7 @@ pub fn install_admin_mode(install: &Path, user: &str, autostart: bool) -> Result
     let source = program()?;
     if source != target {
         std::fs::create_dir_all(target.parent().ok_or("路径无效")?)?;
-        // A running program cannot be overwritten, but it can be renamed.
-        let old = target.with_extension("old");
-        let _ = std::fs::remove_file(&old);
-        let _ = std::fs::rename(&target, &old);
-        std::fs::copy(&source, &target)?;
-        let _ = std::fs::remove_file(&old);
+        replace_program(&source, &target)?;
     }
     let description = task_description(&target, install, user, autostart);
     let file = target.with_file_name("task.xml");
@@ -283,16 +302,33 @@ pub fn install_admin_mode(install: &Path, user: &str, autostart: bool) -> Result
     ]);
     let _ = std::fs::remove_file(&file);
     if created {
+        std::fs::write(task_folder(&target), install.to_string_lossy().as_bytes())?;
         Ok(())
     } else {
         Err("无法创建计划任务".into())
     }
 }
 
+fn replace_program(source: &Path, target: &Path) -> Result<()> {
+    // A running program cannot be overwritten, but it can be renamed.
+    let old = target.with_extension("old");
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::rename(target, &old);
+    if let Err(error) = std::fs::copy(source, target) {
+        // The task still starts this one.
+        let _ = std::fs::remove_file(target);
+        let _ = std::fs::rename(&old, target);
+        return Err(error.into());
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
 /// Undoes [`install_admin_mode`]. Needs administrator rights.
 pub fn remove_admin_mode(install: &Path) {
     task_scheduler(&["/delete", "/f", "/tn", NAME]);
     let program = protected_program(install);
+    let _ = std::fs::remove_file(task_folder(&program));
     if let Some(folder) = program.parent()
         && folder != install
     {
@@ -410,6 +446,30 @@ mod tests {
     fn only_v_is_changed_in_the_disabled_keys() {
         assert_eq!(without_v("SVq"), "Sq");
         assert_eq!(without_v("v"), "");
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_replaced_stays() {
+        let folder = test_dir("system-replace");
+        let (new, target) = (folder.join("new.exe"), folder.join("xuan.exe"));
+        std::fs::write(&target, "before").unwrap();
+        assert!(replace_program(&new, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        std::fs::write(&new, "after").unwrap();
+        replace_program(&new, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"after");
+        assert!(!target.with_extension("old").exists());
+    }
+
+    #[test]
+    fn a_task_does_not_count_for_a_folder_that_was_moved() {
+        let program = test_dir("system-task").join("xuan.exe");
+        let install = Path::new("D:\\软件\\Xuan");
+        assert!(!is_task_for(&program, install));
+        std::fs::write(task_folder(&program), install.to_string_lossy().as_bytes()).unwrap();
+        assert!(is_task_for(&program, install));
+        assert!(is_task_for(&program, Path::new("d:\\软件\\xuan")));
+        assert!(!is_task_for(&program, Path::new("E:\\Xuan")));
     }
 
     #[test]

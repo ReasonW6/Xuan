@@ -23,6 +23,8 @@ pub enum Hint {
     /// The target runs as administrator, so the user has to paste.
     PasteManually,
     FilesMissing,
+    /// Another program keeps the clipboard open, so nothing was pasted.
+    Busy,
 }
 
 impl Hint {
@@ -31,12 +33,14 @@ impl Hint {
             Self::Progress(position, length) => (position, length as isize),
             Self::PasteManually => (0, 1),
             Self::FilesMissing => (0, 2),
+            Self::Busy => (0, 3),
         }
     }
 
     pub fn decode(wparam: usize, lparam: isize) -> Self {
         match (wparam, lparam) {
             (0, 2) => Self::FilesMissing,
+            (0, 3) => Self::Busy,
             (0, _) => Self::PasteManually,
             (position, length) => Self::Progress(position, length as usize),
         }
@@ -47,6 +51,7 @@ impl Hint {
             Self::Progress(position, length) => format!("{position} / {length}"),
             Self::PasteManually => "已复制好，按 Ctrl+V 粘贴".to_owned(),
             Self::FilesMissing => "原文件已移动或删除".to_owned(),
+            Self::Busy => "剪贴板正被占用，请再按一次".to_owned(),
         }
     }
 }
@@ -372,7 +377,7 @@ fn shade(
             paint(ACCENT, covered(x.hypot(y) - 7.5));
             paint(INK, covered(mark - 0.85));
         }
-        Hint::FilesMissing => {
+        Hint::FilesMissing | Hint::Busy => {
             let mark = line((x, y), (0.0, -3.4), (0.0, 0.6)).min(x.hypot(y - 3.4) - 0.1);
             paint(WARNING, covered(x.hypot(y) - 7.5));
             paint(INK, covered(mark - 0.9));
@@ -409,6 +414,7 @@ mod tests {
             Hint::Progress(2, 3),
             Hint::PasteManually,
             Hint::FilesMissing,
+            Hint::Busy,
         ] {
             let (wparam, lparam) = hint.encode();
             assert_eq!(Hint::decode(wparam, lparam), hint);

@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1151,8 +1151,10 @@ pub fn is_too_large((width, height): (u32, u32)) -> bool {
     width as u64 * height as u64 > MAX_PIXELS
 }
 
+const DRIVE_NO_ROOT_DIR: u32 = 1;
+const DRIVE_REMOTE: u32 = 4;
+
 pub fn is_on_network(path: &Path) -> bool {
-    const DRIVE_REMOTE: u32 = 4;
     let root = path.ancestors().last().unwrap_or(path);
     let root = HSTRING::from(root.as_os_str());
     root.starts_with(&[b'\\' as u16; 2]) || unsafe { GetDriveTypeW(&root) } == DRIVE_REMOTE
@@ -1191,7 +1193,51 @@ fn finished(path: &Path) -> Option<Stamp> {
 }
 
 pub fn exists(file: &Path) -> bool {
-    std::fs::symlink_metadata(file).is_ok()
+    std::fs::symlink_metadata(file).is_ok() || is_out_of_sight(file)
+}
+
+/// Whether a file is on a network drive that only programs without administrator rights have: Windows
+/// keeps the letters of these drives apart. The program that the file is pasted into can open it.
+pub fn is_out_of_sight(file: &Path) -> bool {
+    let Some(letter) = drive_letter(file).filter(|_| win::is_elevated()) else {
+        return false;
+    };
+    // Unknown here, but known to the user, who has the same settings with and without these rights.
+    let root = HSTRING::from(format!("{letter}:\\"));
+    let is_unknown = unsafe { GetDriveTypeW(&root) } == DRIVE_NO_ROOT_DIR;
+    is_unknown && win::read_registry_string(&format!("Network\\{letter}"), "RemotePath").is_some()
+}
+
+fn drive_letter(file: &Path) -> Option<char> {
+    match file.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) => Some(letter.to_ascii_uppercase() as char),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The scheme of a link and what follows it. Without a scheme, there may still be one later, as in
+/// `www.a.com/?to=https://b.com`.
+pub fn split_scheme(link: &str) -> (Option<&str>, &str) {
+    let is_scheme = |text: &str| {
+        text.chars()
+            .all(|it| it.is_ascii_alphanumeric() || it == '+')
+    };
+    match link.split_once("://") {
+        Some((scheme, rest)) if is_scheme(scheme) => (Some(scheme), rest),
+        _ => (None, link),
+    }
+}
+
+/// A link as it can be opened.
+pub fn complete_link(link: &str) -> String {
+    let link = link.trim();
+    match split_scheme(link) {
+        (Some(_), _) => link.to_owned(),
+        (None, _) => format!("https://{link}"),
+    }
 }
 
 fn is_link(text: &str) -> bool {
@@ -1210,6 +1256,34 @@ fn is_link(text: &str) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn links_have_a_scheme_only_at_their_beginning() {
+        for (link, expected) in [
+            ("https://a.com/b", "https://a.com/b"),
+            ("ftp://a.com", "ftp://a.com"),
+            (" www.a.com ", "https://www.a.com"),
+            (
+                "www.a.com/?to=https://b.com",
+                "https://www.a.com/?to=https://b.com",
+            ),
+        ] {
+            assert_eq!(complete_link(link), expected);
+        }
+    }
+
+    #[test]
+    fn only_files_on_drives_have_a_letter() {
+        for (file, letter) in [
+            ("z:\\a.txt", Some('Z')),
+            ("C:\\", Some('C')),
+            ("\\\\server\\share\\a.txt", None),
+            ("a.txt", None),
+        ] {
+            assert_eq!(drive_letter(Path::new(file)), letter, "{file}");
+        }
+        assert!(!exists(Path::new("C:\\nothing\\here.txt")));
+    }
     use crate::win::{initialize_com, test_dir, with_private_clipboard};
     use windows::Win32::Graphics::Imaging::GUID_ContainerFormatGif;
 

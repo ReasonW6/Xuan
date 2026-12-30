@@ -8,18 +8,22 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 pub mod backup;
 
-use crate::crypt::{Fingerprint, Key, OVERHEAD};
+use crate::crypt::{FOREIGN, Fingerprint, Key, OVERHEAD};
 use crate::win::{Result, now_ms};
 
 const DATABASE: &str = "history.db";
 const KEY: &str = "key";
 const FILES: [&str; 4] = [DATABASE, "history.db-wal", "history.db-shm", KEY];
+/// What the folders of histories that were set aside begin with.
+const UNREADABLE: &str = "unreadable-";
 /// Characters of text kept with each entry for the list; longer text is read on demand.
 pub const PREVIEW_LENGTH: usize = 400;
 /// Longer data is encrypted and stored in parts of this length, so that it never has to be in
 /// memory as a whole more than once, and its beginning can be read without the rest.
 const PART: usize = 1 << 20;
 const DAMAGED: &str = "历史中的数据不完整";
+/// Takes the place of a name that cannot be read.
+const NAMELESS: &str = "名称已损坏";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -281,12 +285,18 @@ impl Store {
     /// The key of the history in `directory`, which other threads can use as well.
     pub fn key_of(directory: &Path) -> Result<Key> {
         std::fs::create_dir_all(directory)?;
-        match Key::load_or_create(&directory.join(KEY)) {
-            Err(_) if directory.join(KEY).exists() => {
+        let path = directory.join(KEY);
+        // A new key would be of no use for what is there already.
+        if exists(directory) && !path.try_exists()? {
+            set_aside(directory)?;
+        }
+        match Key::load_or_create(&path) {
+            Err(error) if error.to_string() == FOREIGN => {
                 // Another account or a reinstalled Windows: keep the unreadable history, start over.
                 set_aside(directory)?;
-                Key::load_or_create(&directory.join(KEY))
+                Key::load_or_create(&path)
             }
+            // Anything else may pass, and then the history can be read again.
             key => key,
         }
     }
@@ -550,7 +560,9 @@ impl Store {
             transaction.execute("DELETE FROM entry WHERE id = ?1 AND time = ?2", [id, time])?;
         }
         transaction.commit()?;
-        self.release_space()
+        // They are gone, even if the file can only get smaller later.
+        let _ = self.release_space();
+        Ok(())
     }
 
     /// Deletes everything except favorites, pinned and grouped entries. The icons of sites would
@@ -573,7 +585,8 @@ impl Store {
     pub fn entries(&self) -> Result<Vec<Entry>> {
         let mut entries = Vec::new();
         self.visit_entries(|entry| {
-            entries.push(entry?);
+            // One that is damaged must not keep all others from being shown.
+            entries.extend(entry.ok());
             Ok(())
         })?;
         Ok(entries)
@@ -638,6 +651,12 @@ impl Store {
     fn text(&self, row: &rusqlite::Row, column: usize) -> Result<String> {
         let sealed: Vec<u8> = row.get(column)?;
         Ok(String::from_utf8_lossy(&self.key.decrypt(&sealed)?).into_owned())
+    }
+
+    /// A name that is only shown. What it belongs to works without it.
+    fn name(&self, row: &rusqlite::Row, column: usize) -> String {
+        self.text(row, column)
+            .unwrap_or_else(|_| NAMELESS.to_owned())
     }
 
     pub fn payload(&self, entry: i64, format: Format) -> Result<Option<Vec<u8>>> {
@@ -790,7 +809,8 @@ impl Store {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        Ok(Some((self.text(row, 0)?.into(), self.text(row, 1)?)))
+        let path = self.text(row, 0).ok();
+        Ok(path.map(|path| (path.into(), self.name(row, 1))))
     }
 
     pub fn sources(&self) -> Result<HashMap<i64, Source>> {
@@ -801,8 +821,8 @@ impl Store {
         let mut sources = HashMap::new();
         while let Some(row) = rows.next()? {
             let source = Source {
-                path: PathBuf::from(self.text(row, 1)?),
-                name: self.text(row, 2)?,
+                path: PathBuf::from(self.text(row, 1).unwrap_or_default()),
+                name: self.name(row, 2),
                 icon: row.get(3)?,
             };
             sources.insert(row.get(0)?, source);
@@ -905,7 +925,7 @@ impl Store {
         while let Some(row) = rows.next()? {
             groups.push(Group {
                 id: row.get(0)?,
-                name: self.text(row, 1)?,
+                name: self.name(row, 1),
             });
         }
         Ok(groups)
@@ -956,7 +976,7 @@ impl Store {
             let hue: i64 = row.get(2)?;
             tags.push(Tag {
                 id: row.get(0)?,
-                name: self.text(row, 1)?,
+                name: self.name(row, 1),
                 // A later version may know more of them.
                 hue: Hue::ALL.get(hue as usize).copied().unwrap_or(Hue::Sage),
             });
@@ -1265,8 +1285,19 @@ pub fn remove_files(directory: &Path) {
     }
 }
 
+/// Deletes the histories that were set aside.
+pub fn remove_unreadable(directory: &Path) {
+    let items = std::fs::read_dir(directory).into_iter().flatten().flatten();
+    for item in items {
+        if item.file_name().to_string_lossy().starts_with(UNREADABLE) {
+            remove_files(&item.path());
+            let _ = std::fs::remove_dir(item.path());
+        }
+    }
+}
+
 fn set_aside(directory: &Path) -> Result<()> {
-    let target = directory.join(format!("unreadable-{}", crate::win::now_ms()));
+    let target = directory.join(format!("{UNREADABLE}{}", crate::win::now_ms()));
     std::fs::create_dir_all(&target)?;
     for name in FILES {
         if directory.join(name).exists() {
@@ -2021,6 +2052,67 @@ mod tests {
             .flatten()
             .find(|item| item.path().is_dir());
         assert!(kept.unwrap().path().join(DATABASE).exists());
+    }
+
+    #[test]
+    fn a_history_whose_key_cannot_be_read_for_a_moment_stays() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_dir("store-busy-key");
+        let mut store = Store::open(&dir).unwrap();
+        store.add(&text("kept"), None, 1, LIMIT).unwrap();
+        drop(store);
+        let options = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join(KEY))
+            .unwrap();
+        assert!(Store::open(&dir).is_err());
+        drop(options);
+        assert_eq!(previews(&Store::open(&dir).unwrap()), ["kept"]);
+    }
+
+    #[test]
+    fn a_history_without_its_key_is_set_aside() {
+        let dir = test_dir("store-lost-key");
+        let mut store = Store::open(&dir).unwrap();
+        store.add(&text("old"), None, 1, LIMIT).unwrap();
+        drop(store);
+        std::fs::remove_file(dir.join(KEY)).unwrap();
+        let mut store = Store::open(&dir).unwrap();
+        store.add(&text("new"), None, 2, LIMIT).unwrap();
+        assert_eq!(previews(&store), ["new"]);
+        let items = std::fs::read_dir(&dir).unwrap().flatten();
+        let mut folders = items.map(|item| item.path()).filter(|path| path.is_dir());
+        let folder = folders.next().unwrap();
+        assert!(folder.join(DATABASE).exists());
+        remove_unreadable(&dir);
+        assert!(!folder.exists() && exists(&dir));
+    }
+
+    #[test]
+    fn what_is_damaged_does_not_hide_the_rest() {
+        let mut store = Store::open(&test_dir("store-damaged")).unwrap();
+        let source = Some((Path::new("C:\\a.exe"), "A"));
+        for (index, content) in ["damaged", "whole"].into_iter().enumerate() {
+            let time = index as i64 + 1;
+            store.add(&text(content), source, time, LIMIT).unwrap();
+        }
+        store.add_group("group").unwrap();
+        store.add_tag("tag").unwrap();
+        for change in [
+            "UPDATE entry SET preview = zeroblob(100) WHERE id = 1",
+            "UPDATE source SET name = zeroblob(100)",
+            "UPDATE category SET name = zeroblob(100)",
+            "UPDATE tag SET name = zeroblob(100)",
+        ] {
+            store.database.execute(change, []).unwrap();
+        }
+        assert_eq!(previews(&store), ["whole"]);
+        let source = store.sources().unwrap().into_values().next().unwrap();
+        assert_eq!(source.path, Path::new("C:\\a.exe"));
+        assert_eq!(source.name, NAMELESS);
+        assert_eq!(store.groups().unwrap()[0].name, NAMELESS);
+        assert_eq!(store.tags().unwrap()[0].name, NAMELESS);
     }
 
     #[test]

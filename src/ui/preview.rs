@@ -19,7 +19,7 @@ use super::look::{Look, has_files, is_code, is_cut, split_link};
 use super::motion::{FAST, SMOOTH};
 use super::table::{self, Grid, Table};
 use super::widgets::{BUTTON, Button, MARGIN, draw_dot};
-use crate::clipboard::is_on_network;
+use crate::clipboard::{is_on_network, is_out_of_sight};
 use crate::image::{self, Pixels};
 use crate::store::{Entry, Format, Kind, Store};
 use crate::win::{Result, now_ms};
@@ -492,7 +492,8 @@ fn describe_files<'a>(files: impl Iterator<Item = (&'a Path, Option<Metadata>)>)
         .map(|(path, metadata)| {
             let size = metadata.as_ref().filter(|file| file.is_file());
             total = total.zip(size).map(|(total, file)| total + file.len());
-            ListedFile::new(path, metadata.is_some(), metadata)
+            let exists = metadata.is_some() || is_out_of_sight(path);
+            ListedFile::new(path, exists, metadata)
         })
         .collect();
     let missing = files.iter().filter(|file| !file.exists).count();

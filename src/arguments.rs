@@ -13,12 +13,14 @@ pub enum Action {
     #[default]
     Start,
     Panel,
-    /// The next three are used by Xuan itself and by the installer.
+    /// The next ones are used by Xuan itself and by the installer.
     InstallAdmin,
     RemoveAdmin,
     Quit,
     /// Undo all changes to Windows before the files are removed.
     Uninstall,
+    /// The rest of that, if the user goes on although something could not be undone.
+    DeleteHistory,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -63,6 +65,7 @@ impl Arguments {
                 "--remove-admin" => result.action = Action::RemoveAdmin,
                 "--quit" => result.action = Action::Quit,
                 "--uninstall" => result.action = Action::Uninstall,
+                "--delete-history" => result.action = Action::DeleteHistory,
                 "--install" => result.install = value.into(),
                 "--autostart" => result.autostart = true,
                 "--from-task" => result.from_task = true,

@@ -992,7 +992,10 @@ impl App {
             }
             Choice::Welcome(take) => {
                 self.settings.welcomed = true;
-                let _ = system::set_autostart(&self.arguments.install, self.settings.autostart);
+                // In administrator mode the task does that, unless the user did not permit to make it.
+                let has_task = self.settings.run_as_admin && system::admin_task_exists();
+                let registry = self.settings.autostart && !has_task;
+                let _ = system::set_autostart(&self.arguments.install, registry);
                 self.save_settings();
                 if take {
                     self.switch_win_v(true);
@@ -1044,6 +1047,10 @@ impl App {
             if held {
                 modifiers |= modifier;
             }
+        }
+        if key == VK_V && modifiers == MOD_CONTROL {
+            // Xuan presses it itself, and would call itself again and again.
+            return self.notify("Ctrl+V 用来粘贴，请换一个");
         }
         let shortcut = Shortcut {
             modifiers: modifiers.0,
@@ -1231,7 +1238,9 @@ impl App {
 
     pub fn back_up(&mut self, password: String) {
         // What was deleted a moment ago should not come back with it.
-        self.delete_for_good();
+        if !self.delete_for_good() {
+            return;
+        }
         self.begin_work(Work::BackUp);
         let (archive, file) = (self.loader.archive.clone(), self.options.backup.clone());
         self.loader.request(Request::Task(Box::new(move || {
