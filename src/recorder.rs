@@ -209,14 +209,19 @@ impl Recorder {
     /// Lets the threads do what is left and end.
     pub fn stop(self) {
         self.send(Job::Stop);
-        await_end(&self.threads, &self.records, ENDING);
+        await_end(&self.threads, &self.records, &self.unsaved, ENDING);
     }
 }
 
 /// Waits for the threads, but no longer than `limit` for a program that does not hand over what it
 /// has copied. They end with the process then. What they have read already gets into the history,
-/// however long that takes.
-fn await_end(threads: &[JoinHandle<()>], records: &AtomicBool, limit: Duration) {
+/// however long that takes. A pause waits behind a clipboard that is in use.
+fn await_end(
+    threads: &[JoinHandle<()>],
+    records: &AtomicBool,
+    unsaved: &AtomicU64,
+    limit: Duration,
+) {
     /// Longer than from one task to the next.
     const PAUSE: Duration = Duration::from_millis(100);
     let start = Instant::now();
@@ -225,6 +230,8 @@ fn await_end(threads: &[JoinHandle<()>], records: &AtomicBool, limit: Duration) 
         if records.load(Ordering::Acquire) {
             recorded = Instant::now();
         }
+        let is_unsaved = unsaved.load(Ordering::Acquire) != 0;
+        let limit = if is_unsaved { limit + PATIENCE } else { limit };
         if start.elapsed() > limit && recorded.elapsed() > PAUSE {
             return;
         }
@@ -2291,16 +2298,19 @@ mod tests {
     #[test]
     fn what_was_read_is_recorded_before_the_end_however_long_that_takes() {
         let limit = Duration::from_millis(20);
-        for is_recording in [true, false] {
+        // A pause that waits behind something else counts as well.
+        for (is_recording, pauses) in [(true, 0), (false, 1), (false, 0)] {
             let records = Arc::new(AtomicBool::new(is_recording));
-            let recording = records.clone();
+            let unsaved = Arc::new(AtomicU64::new(pauses));
+            let (recording, saving) = (records.clone(), unsaved.clone());
             let worker = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(500));
                 recording.store(false, Ordering::Release);
+                saving.store(0, Ordering::Release);
             });
             let threads = [worker];
-            await_end(&threads, &records, limit);
-            assert_eq!(threads[0].is_finished(), is_recording);
+            await_end(&threads, &records, &unsaved, limit);
+            assert_eq!(threads[0].is_finished(), is_recording || pauses > 0);
         }
     }
 

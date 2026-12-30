@@ -37,8 +37,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Messages other Xuan processes send to the background window.
 pub const SHOW_PANEL: u32 = WM_APP + 1;
-/// Settings changed. The first parameter tells whether the user has just chosen there to pause or
-/// continue recording. The answer has bit 1 set if the panel shortcut works, bit 2 for Win+V and bit 4
+/// Settings changed. The first parameter is 1 if the user has just chosen there to continue recording,
+/// and 2 to pause it. The answer has bit 1 set if the panel shortcut works, bit 2 for Win+V and bit 4
 /// for sequential paste.
 pub const RELOAD: u32 = WM_APP + 2;
 pub const QUIT: u32 = WM_APP + 3;
@@ -131,22 +131,22 @@ pub fn complete_last_copy() {
 
 /// Asks the background process to read the settings again and returns its answer.
 pub fn reload_daemon() -> Option<usize> {
-    send_reload(false)
+    send_reload(None)
 }
 
 /// The same after the user has chosen whether recording is paused.
-pub fn reload_pause() -> Option<usize> {
-    send_reload(true)
+pub fn reload_pause(paused: bool) -> Option<usize> {
+    send_reload(Some(paused))
 }
 
-fn send_reload(chose_pause: bool) -> Option<usize> {
+fn send_reload(paused: Option<bool>) -> Option<usize> {
     let window = daemon_window()?;
     let mut answer = 0;
     let result = unsafe {
         SendMessageTimeoutW(
             window,
             RELOAD,
-            WPARAM(chose_pause.into()),
+            WPARAM(paused.map_or(0, |paused| 1 + usize::from(paused))),
             LPARAM(0),
             SMTO_ABORTIFHUNG,
             3000,

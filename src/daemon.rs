@@ -201,7 +201,8 @@ extern "system" fn window_proc(
             with(|daemon| daemon.recorder.send(Job::Written(marks)));
         }
         RELOAD => {
-            let working = with(|daemon| daemon.reload(wparam.0 != 0));
+            let chosen = [None, Some(false), Some(true)].get(wparam.0).copied();
+            let working = with(|daemon| daemon.reload(chosen.flatten()));
             return LRESULT(working.unwrap_or_default() as isize);
         }
         READ_FORMATS => {
@@ -305,7 +306,10 @@ impl Daemon {
                 if !settings.run_as_admin {
                     return Err("不再需要".into());
                 }
-                set_admin_mode(&install, true, settings.autostart)?;
+                // The user may have permitted it in the settings since then.
+                if !protected_program_is_current(&install) {
+                    set_admin_mode(&install, true, settings.autostart)?;
+                }
                 // The task does it now.
                 let _ = set_autostart(&install, false);
                 await_no_panel();
@@ -349,8 +353,8 @@ impl Daemon {
         working
     }
 
-    /// `chose_pause` if the user has just paused or continued recording in the settings.
-    fn reload(&mut self, chose_pause: bool) -> usize {
+    /// `chosen` if the user has just paused or continued recording in the settings.
+    fn reload(&mut self, chosen: Option<bool>) -> usize {
         // Asked first: once it is stored, the settings that are read after that have it.
         let is_unsaved = self.recorder.has_unsaved_pause();
         let settings =
@@ -358,9 +362,10 @@ impl Daemon {
         if let Ok(settings) = settings {
             let paused = self.settings.paused;
             self.settings = settings;
-            if is_unsaved && chose_pause {
-                // What is stored later must not undo it.
-                self.recorder.pause(self.settings.paused);
+            if let Some(chosen) = chosen {
+                self.settings.paused = chosen;
+                // Again, because an earlier choice may have been stored since then or be stored later.
+                self.recorder.pause(chosen);
             } else if is_unsaved {
                 self.settings.paused = paused;
             }

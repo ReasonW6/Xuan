@@ -817,7 +817,7 @@ impl App {
             return self.notify(format!("无法保存设置：{error}"));
         }
         if chose_pause {
-            system::reload_pause();
+            system::reload_pause(self.settings.paused);
         } else {
             system::reload_daemon();
         }
