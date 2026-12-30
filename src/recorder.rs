@@ -158,6 +158,8 @@ impl Recorder {
                 incomplete: is_incomplete,
                 records: is_recording,
                 unsaved: is_unsaved,
+                unstored: 0,
+                retry: None,
             }
             .run(&work);
         });
@@ -537,6 +539,9 @@ struct Worker {
     incomplete: Arc<AtomicU64>,
     records: Arc<AtomicBool>,
     unsaved: Arc<AtomicU64>,
+    /// How many of those have failed, and when to store the pause again.
+    unstored: u64,
+    retry: Option<Instant>,
 }
 
 /// How much may stay in the history. New settings can wait behind something that takes long, and with
@@ -548,13 +553,17 @@ fn limit_of(store: &Store) -> Result<Limit> {
 impl Worker {
     fn run(mut self, queue: &Receiver<Task>) {
         loop {
-            let task = match &self.pending {
-                Some(pending) => {
-                    match queue.recv_timeout(pending.due.saturating_duration_since(Instant::now()))
-                    {
+            let returns = self.pending.as_ref().map(|pending| pending.due);
+            let task = match returns.into_iter().chain(self.retry).min() {
+                Some(due) => {
+                    match queue.recv_timeout(due.saturating_duration_since(Instant::now())) {
                         Ok(task) => task,
                         Err(RecvTimeoutError::Timeout) => {
-                            self.restore();
+                            if returns == Some(due) {
+                                self.restore();
+                            } else {
+                                self.store_pause();
+                            }
                             release_memory();
                             continue;
                         }
@@ -591,11 +600,15 @@ impl Worker {
                 }
                 Task::Settings(settings) => self.apply(settings),
                 Task::Pause(paused) => {
-                    let result = self.store_pause(paused);
-                    self.unsaved.fetch_sub(1, Ordering::AcqRel);
-                    result
+                    self.settings.paused = paused;
+                    self.unstored += 1;
+                    self.store_pause();
+                    Ok(())
                 }
                 Task::Stop => {
+                    if self.retry.is_some() {
+                        self.store_pause();
+                    }
                     self.restore();
                     return;
                 }
@@ -620,12 +633,24 @@ impl Worker {
         store.enforce(limit_of(&store)?)
     }
 
-    fn store_pause(&mut self, paused: bool) -> Result<()> {
-        self.settings.paused = paused;
+    /// Stores whether recording is paused, or does so later if that fails. Until then the stored
+    /// settings must not decide about it, or what the user wants to hide would be recorded.
+    fn store_pause(&mut self) {
+        const LATER: Duration = Duration::from_secs(10);
+        self.retry = if self.try_to_store_pause().is_ok() {
+            let stored = std::mem::take(&mut self.unstored);
+            self.unsaved.fetch_sub(stored, Ordering::AcqRel);
+            None
+        } else {
+            Some(Instant::now() + LATER)
+        };
+    }
+
+    fn try_to_store_pause(&self) -> Result<()> {
         let (_lock, store) = self.open()?;
         let before = Settings::load(&store)?;
         let now = Settings {
-            paused,
+            paused: self.settings.paused,
             ..before.clone()
         };
         now.save_changes(&before, &store)?;
@@ -923,6 +948,8 @@ mod tests {
             incomplete: Arc::default(),
             records: Arc::default(),
             unsaved: Arc::default(),
+            unstored: 0,
+            retry: None,
         }
     }
 
@@ -1556,6 +1583,30 @@ mod tests {
             assert_eq!(store.entries().unwrap()[0].preview, "meanwhile");
             assert!(Settings::load(&store).unwrap().paused);
             assert!(!crate::store::exists(&old));
+        });
+    }
+
+    #[test]
+    fn a_pause_that_cannot_be_stored_counts_until_it_is() {
+        with_private_clipboard(|window| {
+            let mut worker = worker("recorder-pause-later", window);
+            let data = worker.home.data();
+            // Nothing can be opened below a file.
+            std::fs::write(&data, "in the way").unwrap();
+            worker.settings.paused = true;
+            for unsaved in 1..=2 {
+                worker.unsaved.fetch_add(1, Ordering::AcqRel);
+                worker.unstored += 1;
+                worker.store_pause();
+                assert_eq!(worker.unsaved.load(Ordering::Acquire), unsaved);
+                assert!(worker.retry.is_some());
+            }
+            std::fs::remove_file(&data).unwrap();
+            worker.store_pause();
+            assert_eq!(worker.unsaved.load(Ordering::Acquire), 0);
+            assert!(worker.retry.is_none());
+            let store = Store::open(&data).unwrap();
+            assert!(Settings::load(&store).unwrap().paused);
         });
     }
 

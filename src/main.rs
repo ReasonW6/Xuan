@@ -82,15 +82,21 @@ fn run(arguments: Arguments) -> Result<()> {
 /// Explorer takes Win+V back only when it starts. Until then nothing at all would happen when the user
 /// presses it after Xuan is gone.
 fn return_win_v() -> Result<()> {
-    if system::win_v() != WinV::Waits {
-        return Ok(());
-    }
-    let text = w!(
-        "系统剪贴板的 Win+V 要重启资源管理器才能恢复。现在重启吗？\n\n\
-         任务栏会闪一下，打开的文件夹窗口会关闭。选择“否”，就在下次登录后恢复。"
-    );
+    let text = match system::win_v() {
+        WinV::Works => return Ok(()),
+        WinV::Waits => w!(
+            "系统剪贴板的 Win+V 要重启资源管理器才能恢复。现在重启吗？\n\n\
+             任务栏会闪一下，打开的文件夹窗口会关闭。选择“否”，就在下次登录后恢复。"
+        ),
+        // Nobody knows who has done that: a Xuan whose history is gone, or another program.
+        WinV::IsLost => w!(
+            "系统剪贴板的 Win+V 被关闭了，现在按下去没有反应。要恢复吗？\n\n\
+             需要重启资源管理器：任务栏会闪一下，打开的文件夹窗口会关闭。选择“否”，就一直没有反应。"
+        ),
+    };
     let style = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
     if unsafe { MessageBoxW(None, text, w!("Xuan"), style) } == IDYES {
+        system::release_win_v(false)?;
         system::restart_explorer()?;
     }
     Ok(())
@@ -119,7 +125,7 @@ fn start(arguments: Arguments) -> Result<()> {
             return Ok(());
         }
         // After an update the task still starts the copy of the version before. Whether or not the user
-        // lets the new one replace it, the new one is what runs.
+        // lets the new one replace it, the new one is what runs, unless it cannot.
         if arguments.from_task
             && system::is_outdated_copy(&arguments.install)
             && system::start_installed(&arguments.install).is_ok()
@@ -136,16 +142,15 @@ fn start(arguments: Arguments) -> Result<()> {
         return Ok(());
     }
     let settings = Settings::load(&Store::open(&arguments.home().data())?)?;
+    let mut needs_permission = false;
     if settings.run_as_admin && !arguments.from_task && !win::is_elevated() {
-        let install = &arguments.install;
-        let ready = system::protected_program_is_current(install)
-            || system::set_admin_mode(install, true, settings.autostart).is_ok();
-        // Without permission Xuan still works, just not in windows of administrators.
-        if ready && system::run_admin_task() {
+        if !system::protected_program_is_current(&arguments.install) {
+            needs_permission = true;
+        } else if system::run_admin_task() {
             return Ok(());
         }
     }
-    daemon::run(arguments, settings, starting.ok())
+    daemon::run(arguments, settings, starting.ok(), needs_permission)
 }
 
 fn uninstall(arguments: &Arguments) -> Result<()> {

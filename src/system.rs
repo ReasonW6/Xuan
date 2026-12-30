@@ -1,11 +1,14 @@
 //! Integration with Windows: the Win+V key, starting with Windows and running as administrator.
 
+use std::os::windows::io::IntoRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_SERVICE_DISABLED, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
     TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE,
@@ -310,18 +313,36 @@ fn differs(program: &Path, installed: &Path) -> bool {
 }
 
 /// Starts the installed program from the protected copy, but without its administrator rights:
-/// everybody could have put another program in that place.
+/// everybody could have put another program in that place. Fails if it does not run then, because it
+/// is damaged or not allowed to, so that this one can go on.
 pub fn start_installed(install: &Path) -> Result<()> {
+    // It may have to wait a minute for the drive with its data.
+    const LONGEST: Duration = Duration::from_secs(90);
     let program = install.join("xuan.exe");
-    if !is_elevated() {
-        Command::new(program).arg("--autostart").spawn()?;
-        return Ok(());
-    }
-    let token = desktop_token()?;
-    if start_with(&token, &program).is_err() {
-        // The service that this takes can be turned off. Explorer does it as well, but does not tell
-        // whether it worked.
-        open(&program.to_string_lossy());
+    let process = if is_elevated() {
+        match start_with(&desktop_token()?, &program) {
+            Ok(process) => Some(process),
+            // Explorer does it without the service that this takes, but tells nothing about it.
+            Err(error) if error.code() == ERROR_SERVICE_DISABLED.to_hresult() => {
+                open(&program.to_string_lossy());
+                None
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        let process = Command::new(program).arg("--autostart").spawn()?;
+        Some(Handle(HANDLE(process.into_raw_handle())))
+    };
+    let start = Instant::now();
+    // Often, because the task cannot be started again before this process has ended.
+    while daemon_window().is_none() {
+        let has_ended = process
+            .as_ref()
+            .is_some_and(|process| unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0);
+        if has_ended || start.elapsed() > LONGEST {
+            return Err("新版本没有启动".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     Ok(())
 }
@@ -366,9 +387,10 @@ fn desktop_token() -> Result<Handle> {
     }
 }
 
-fn start_with(token: &Handle, program: &Path) -> Result<()> {
+fn start_with(token: &Handle, program: &Path) -> windows::core::Result<Handle> {
     let file = HSTRING::from(program.as_os_str());
-    let folder = HSTRING::from(program.parent().ok_or("路径无效")?.as_os_str());
+    let folder = program.parent().unwrap_or(program);
+    let folder = HSTRING::from(folder.as_os_str());
     let mut command = wide(&format!("\"{}\" --autostart", program.display()));
     let start = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -388,8 +410,8 @@ fn start_with(token: &Handle, program: &Path) -> Result<()> {
             &mut started,
         )?;
     }
-    drop((Handle(started.hThread), Handle(started.hProcess)));
-    Ok(())
+    drop(Handle(started.hThread));
+    Ok(Handle(started.hProcess))
 }
 
 fn is_task_for(program: &Path, install: &Path) -> bool {
@@ -467,19 +489,28 @@ pub fn remove_admin_mode(install: &Path) {
     task_scheduler(&["/delete", "/f", "/tn", NAME]);
     let program = protected_program(install);
     let _ = std::fs::remove_file(task_folder(&program));
-    if let Some(folder) = program.parent()
-        && folder != install
-    {
-        // This program may be running from there, so the folder goes a few seconds later.
-        let _ = Command::new("cmd.exe")
-            .raw_arg(format!(
-                "/c ping -n 5 127.0.0.1 >nul & rd /s /q \"{}\"",
-                folder.display()
-            ))
-            .current_dir("C:\\")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+    if program.parent() != Some(install) {
+        delete_later(&program, 4);
     }
+}
+
+/// Deletes a program that may still be running, and its folder, after some seconds. By then there may
+/// be a new one in its place, which has to stay.
+fn delete_later(program: &Path, seconds: u32) {
+    let old = program.with_extension("removed");
+    let (Some(folder), Ok(())) = (program.parent(), std::fs::rename(program, &old)) else {
+        return;
+    };
+    let _ = Command::new("cmd.exe")
+        .raw_arg(format!(
+            "/c ping -n {} 127.0.0.1 >nul & del /f /q \"{}\" & rd \"{}\"",
+            seconds + 1,
+            old.display(),
+            folder.display()
+        ))
+        .current_dir("C:\\")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 fn task_description(program: &Path, install: &Path, user: &str, autostart: bool) -> String {
@@ -606,6 +637,26 @@ mod tests {
         std::fs::write(&installed, "after!").unwrap();
         assert!(differs(&copy, &installed));
         assert!(!differs(&installed, &installed));
+    }
+
+    #[test]
+    fn what_is_installed_again_stays_when_the_old_program_is_deleted() {
+        let folder = test_dir("system-delete-later");
+        let programs = ["gone", "again"].map(|name| folder.join(name).join("xuan.exe"));
+        for program in &programs {
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(program, "before").unwrap();
+            delete_later(program, 1);
+            assert!(!program.exists());
+        }
+        let [gone, again] = &programs;
+        std::fs::write(again, "after").unwrap();
+        let start = Instant::now();
+        while gone.parent().unwrap().exists() || again.with_extension("removed").exists() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read(again).unwrap(), b"after");
     }
 
     #[test]

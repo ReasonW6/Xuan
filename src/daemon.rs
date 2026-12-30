@@ -66,8 +66,14 @@ fn with<T>(action: impl FnOnce(&mut Daemon) -> T) -> Option<T> {
     DAEMON.with(|daemon| daemon.try_borrow_mut().ok()?.as_mut().map(action))
 }
 
-/// `starting` keeps a second start waiting until this process can be found.
-pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> Result<()> {
+/// `starting` keeps a second start waiting until this process can be found. If it `needs_permission`
+/// for administrator mode, it asks for that while it already works without.
+pub fn run(
+    arguments: Arguments,
+    settings: Settings,
+    starting: Option<Lock>,
+    needs_permission: bool,
+) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -122,6 +128,9 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
         }
         clean_lent_files(window);
         win::trim_memory();
+        if needs_permission {
+            with(|daemon| daemon.ask_for_permission());
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -268,6 +277,20 @@ fn clean_lent_files(window: HWND) {
 }
 
 impl Daemon {
+    /// After an update, the copy for administrator mode is replaced. Right after logging on, Windows
+    /// asks for that with nothing but a button in the taskbar, which may stay unanswered for long.
+    fn ask_for_permission(&self) {
+        let (install, autostart) = (self.arguments.install.clone(), self.settings.autostart);
+        std::thread::spawn(move || {
+            if set_admin_mode(&install, true, autostart).is_ok() {
+                tell_daemon(RESTART, 0, 0);
+            } else {
+                // Xuan still works, just not in windows of administrators.
+                win::trim_memory();
+            }
+        });
+    }
+
     fn register_shortcuts(&self) -> usize {
         let shortcuts = [
             (KEY_PANEL, self.settings.panel_shortcut),

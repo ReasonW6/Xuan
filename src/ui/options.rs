@@ -1004,12 +1004,17 @@ impl App {
                     self.leave_welcome();
                     // It was taken before, by a Xuan that was removed or had another history, or by
                     // another program that is gone.
-                    if system::win_v() != WinV::Works {
-                        let title = "恢复系统的 Win+V？";
-                        let message = "现在按下去没有反应。恢复需要重启资源管理器：任务栏会闪一下，打开的文件夹窗口会关闭。";
-                        let kind = DialogKind::RestartExplorer(false);
-                        self.open_dialog(Dialog::confirm(kind, title, message, "重启"));
-                    }
+                    let otherwise = match system::win_v() {
+                        WinV::Works => return,
+                        WinV::Waits => "下次登录后才会恢复",
+                        WinV::IsLost => "以后也一样",
+                    };
+                    let title = "恢复系统的 Win+V？";
+                    let message = format!(
+                        "现在按下去没有反应，{otherwise}。恢复需要重启资源管理器：任务栏会闪一下，打开的文件夹窗口会关闭。"
+                    );
+                    let kind = DialogKind::RestartExplorer(false);
+                    self.open_dialog(Dialog::confirm(kind, title, &message, "重启"));
                 }
             }
         }

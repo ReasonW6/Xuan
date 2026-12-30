@@ -38,7 +38,7 @@ VIAddVersionKey "LegalCopyright" ""
 ; The window of the Xuan that was running before, or 0.
 Var Before
 
-!macro LaunchFunctions un
+!macro SharedFunctions un
 ; Through Explorer, so that Xuan never inherits administrator rights from the installer.
 Function ${un}Launch
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\xuan.exe"'
@@ -52,9 +52,23 @@ Function ${un}LaunchAgain
     Call ${un}Launch
   ${EndIf}
 FunctionEnd
+
+; Sets the error flag if not.
+Function ${un}CanWrite
+  ClearErrors
+  FileOpen $1 "$INSTDIR\write-test.tmp" w
+  ${If} ${Errors}
+    ; To ask for it has cleared it.
+    SetErrors
+  ${Else}
+    FileClose $1
+    Delete "$INSTDIR\write-test.tmp"
+    ClearErrors
+  ${EndIf}
+FunctionEnd
 !macroend
-!insertmacro LaunchFunctions ""
-!insertmacro LaunchFunctions "un."
+!insertmacro SharedFunctions ""
+!insertmacro SharedFunctions "un."
 
 ; The last page does not offer what has been done.
 Function HideRun
@@ -65,40 +79,69 @@ Function HideRun
 FunctionEnd
 
 Function CheckDirectory
-  ClearErrors
   CreateDirectory "$INSTDIR"
-  FileOpen $0 "$INSTDIR\write-test.tmp" w
+  Call CanWrite
   ${If} ${Errors}
-    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "安装到这个位置需要管理员权限。" IDOK elevate
+    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "安装到这个位置需要管理员权限，开始安装后会请求一次。" IDOK continue
     Abort
-    elevate:
-    ClearErrors
-    ExecShell "runas" "$EXEPATH" "/D=$INSTDIR"
-    ${If} ${Errors}
-      Abort
+    continue:
+  ${EndIf}
+FunctionEnd
+
+; Only administrators can write to Program Files. Everything else belongs to this user, and the
+; administrator may be somebody else, so just this part runs with those rights. It creates the file that
+; is named behind /files if it worked.
+Function .onInit
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/files=" $1
+  ${IfNot} ${Errors}
+    Call WriteFiles
+    ${IfNot} ${Errors}
+      FileOpen $0 $1 w
+      FileClose $0
     ${EndIf}
     Quit
   ${EndIf}
-  FileClose $0
-  Delete "$INSTDIR\write-test.tmp"
+FunctionEnd
+
+Function WriteFiles
+  ClearErrors
+  SetOutPath "$INSTDIR"
+  ; NSIS would offer to go on without a file that is in use, and does so by itself in a silent update.
+  SetOverwrite try
+  File "..\target\release\xuan.exe"
+  ${If} ${Errors}
+    ; The uninstaller of this version would ask the program of the last one for what it does not know.
+    SetErrors
+    Return
+  ${EndIf}
+  File "..\LICENSE"
+  File "..\LICENSES.md"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
 FunctionEnd
 
 Section
-  SetOutPath "$INSTDIR"
-  File "..\LICENSE"
-  File "..\LICENSES.md"
   FindWindow $Before "XuanDaemon"
   ${If} ${FileExists} "$INSTDIR\xuan.exe"
     ExecWait '"$INSTDIR\xuan.exe" --quit'
   ${EndIf}
-  ; NSIS would offer to go on without the new program, and does so by itself in a silent update.
-  replace:
-  ClearErrors
-  SetOverwrite try
-  File "..\target\release\xuan.exe"
-  SetOverwrite on
+  files:
+  CreateDirectory "$INSTDIR"
+  Call CanWrite
   ${If} ${Errors}
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法写入 $INSTDIR\xuan.exe，它可能正被其他程序使用。" /SD IDCANCEL IDRETRY replace
+    InitPluginsDir
+    Delete "$PLUGINSDIR\done"
+    ExecShellWait "runas" "$EXEPATH" '/files="$PLUGINSDIR\done" /D=$INSTDIR'
+    ClearErrors
+    ${IfNot} ${FileExists} "$PLUGINSDIR\done"
+      SetErrors
+    ${EndIf}
+  ${Else}
+    Call WriteFiles
+  ${EndIf}
+  ${If} ${Errors}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法写入 $INSTDIR 中的程序文件。可能没有获得管理员权限，或者它们正被其他程序使用。" /SD IDCANCEL IDRETRY files
     Call LaunchAgain
     Abort
   ${EndIf}
@@ -107,7 +150,8 @@ Section
   ${If} $0 <> 0
     ExecWait '"$INSTDIR\xuan.exe" --quit'
   ${EndIf}
-  WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; The shortcut starts in this folder.
+  SetOutPath "$INSTDIR"
   CreateShortcut "$SMPROGRAMS\Xuan.lnk" "$INSTDIR\xuan.exe"
   ; Explorer remembers icons, so it has to be told that they may have changed.
   System::Call 'shell32::SHChangeNotify(i 0x2000, i 5, w "$INSTDIR\xuan.exe", p 0)'
@@ -128,8 +172,7 @@ Section
   Call LaunchAgain
 SectionEnd
 
-; Only administrators can delete files in Program Files. Everything else that is undone belongs to this
-; user, and the administrator may be somebody else, so just this part runs with those rights.
+; The same for deleting them.
 Function un.onInit
   ${GetParameters} $0
   ClearErrors
@@ -177,14 +220,11 @@ Section Uninstall
   ; The folder that a program works in cannot be deleted.
   SetOutPath "$TEMP"
   files:
-  ClearErrors
-  FileOpen $1 "$INSTDIR\write-test.tmp" w
+  Call un.CanWrite
   ${If} ${Errors}
     ClearErrors
     ExecShellWait "runas" "$EXEPATH" "/files _?=$INSTDIR"
   ${Else}
-    FileClose $1
-    Delete "$INSTDIR\write-test.tmp"
     Call un.DeleteFiles
     ClearErrors
   ${EndIf}

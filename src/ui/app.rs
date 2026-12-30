@@ -1477,7 +1477,12 @@ impl App {
                 if self.options.recording.is_some() {
                     self.stop_recording();
                 }
-                if self.is_left() && matches!(self.view, View::List | View::Preview) {
+                // This is asked only once.
+                let asks = |dialog: &Dialog| matches!(dialog.kind, DialogKind::RestartExplorer(_));
+                if self.is_left()
+                    && matches!(self.view, View::List | View::Preview)
+                    && !self.dialog.as_ref().is_some_and(asks)
+                {
                     self.close();
                 }
             }
