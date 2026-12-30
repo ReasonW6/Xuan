@@ -37,8 +37,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Messages other Xuan processes send to the background window.
 pub const SHOW_PANEL: u32 = WM_APP + 1;
-/// Settings changed. The answer has bit 1 set if the panel shortcut works, bit 2 for Win+V and
-/// bit 4 for sequential paste.
+/// Settings changed. The first parameter tells whether the user has just chosen there to pause or
+/// continue recording. The answer has bit 1 set if the panel shortcut works, bit 2 for Win+V and bit 4
+/// for sequential paste.
 pub const RELOAD: u32 = WM_APP + 2;
 pub const QUIT: u32 = WM_APP + 3;
 /// Start again, with or without administrator rights as the settings say.
@@ -130,13 +131,22 @@ pub fn complete_last_copy() {
 
 /// Asks the background process to read the settings again and returns its answer.
 pub fn reload_daemon() -> Option<usize> {
+    send_reload(false)
+}
+
+/// The same after the user has chosen whether recording is paused.
+pub fn reload_pause() -> Option<usize> {
+    send_reload(true)
+}
+
+fn send_reload(chose_pause: bool) -> Option<usize> {
     let window = daemon_window()?;
     let mut answer = 0;
     let result = unsafe {
         SendMessageTimeoutW(
             window,
             RELOAD,
-            WPARAM(0),
+            WPARAM(chose_pause.into()),
             LPARAM(0),
             SMTO_ABORTIFHUNG,
             3000,
@@ -497,14 +507,17 @@ pub fn remove_admin_mode(install: &Path) {
 /// Deletes a program that may still be running, and its folder, after some seconds. By then there may
 /// be a new one in its place, which has to stay.
 fn delete_later(program: &Path, seconds: u32) {
-    let old = program.with_extension("removed");
-    let (Some(folder), Ok(())) = (program.parent(), std::fs::rename(program, &old)) else {
+    let removed = program.with_extension("removed");
+    let (Some(folder), Ok(())) = (program.parent(), std::fs::rename(program, &removed)) else {
         return;
     };
+    // `replace_program` leaves one that was still running then.
+    let old = program.with_extension("old");
     let _ = Command::new("cmd.exe")
         .raw_arg(format!(
-            "/c ping -n {} 127.0.0.1 >nul & del /f /q \"{}\" & rd \"{}\"",
+            "/c ping -n {} 127.0.0.1 >nul & del /f /q \"{}\" \"{}\" & rd \"{}\"",
             seconds + 1,
+            removed.display(),
             old.display(),
             folder.display()
         ))
@@ -590,6 +603,10 @@ pub fn set_admin_mode(install: &Path, enabled: bool, autostart: bool) -> Result<
         remove_admin_mode(install);
         return Ok(());
     }
+    // Windows may ask with nothing but a button in the taskbar. If it asked twice, the last answer
+    // would decide, whatever the user has chosen last.
+    let _asking = Lock::if_free("Local\\XuanPermission")
+        .ok_or("Windows 还在等你答复上一个权限请求，请看看任务栏")?;
     let action = match (enabled, autostart) {
         (false, _) => "--remove-admin",
         (true, false) => "--install-admin",
@@ -646,6 +663,7 @@ mod tests {
         for program in &programs {
             std::fs::create_dir_all(program.parent().unwrap()).unwrap();
             std::fs::write(program, "before").unwrap();
+            std::fs::write(program.with_extension("old"), "even before").unwrap();
             delete_later(program, 1);
             assert!(!program.exists());
         }

@@ -55,6 +55,8 @@ struct Daemon {
     taskbar_created: u32,
     tray_retry: Duration,
     restart: bool,
+    /// Whether the copy for administrator mode has to be replaced, which the user has to permit.
+    needs_permission: bool,
 }
 
 thread_local! {
@@ -110,6 +112,7 @@ pub fn run(
             taskbar_created,
             tray_retry: TRAY_RETRY,
             restart: false,
+            needs_permission,
         }));
         allow_dark_menus();
         with(|daemon| {
@@ -128,9 +131,7 @@ pub fn run(
         }
         clean_lent_files(window);
         win::trim_memory();
-        if needs_permission {
-            with(|daemon| daemon.ask_for_permission());
-        }
+        with(Daemon::ask_for_permission);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -199,7 +200,10 @@ extern "system" fn window_proc(
             let marks = Marks::decode(wparam.0, lparam.0);
             with(|daemon| daemon.recorder.send(Job::Written(marks)));
         }
-        RELOAD => return LRESULT(with(Daemon::reload).unwrap_or_default() as isize),
+        RELOAD => {
+            let working = with(|daemon| daemon.reload(wparam.0 != 0));
+            return LRESULT(working.unwrap_or_default() as isize);
+        }
         READ_FORMATS => {
             let is_missing = with(|daemon| daemon.recorder.completes_last_copy());
             return LRESULT(is_missing.unwrap_or_default() as isize);
@@ -276,13 +280,38 @@ fn clean_lent_files(window: HWND) {
     }
 }
 
+/// A restart closes the panel, which must not happen while the user is busy with it.
+fn await_no_panel() {
+    while panel_window().is_some() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 impl Daemon {
     /// After an update, the copy for administrator mode is replaced. Right after logging on, Windows
     /// asks for that with nothing but a button in the taskbar, which may stay unanswered for long.
-    fn ask_for_permission(&self) {
-        let (install, autostart) = (self.arguments.install.clone(), self.settings.autostart);
+    fn ask_for_permission(&mut self) {
+        // The first page comes first. Its answer brings `RELOAD`.
+        if !self.needs_permission || !self.settings.welcomed {
+            return;
+        }
+        self.needs_permission = false;
+        let (install, home) = (self.arguments.install.clone(), self.arguments.home());
         std::thread::spawn(move || {
-            if set_admin_mode(&install, true, autostart).is_ok() {
+            let replace_copy = || -> Result<()> {
+                await_no_panel();
+                // They may have changed until now.
+                let settings = Settings::load(&Store::open(&home.data())?)?;
+                if !settings.run_as_admin {
+                    return Err("不再需要".into());
+                }
+                set_admin_mode(&install, true, settings.autostart)?;
+                // The task does it now.
+                let _ = set_autostart(&install, false);
+                await_no_panel();
+                Ok(())
+            };
+            if replace_copy().is_ok() {
                 tell_daemon(RESTART, 0, 0);
             } else {
                 // Xuan still works, just not in windows of administrators.
@@ -320,7 +349,8 @@ impl Daemon {
         working
     }
 
-    fn reload(&mut self) -> usize {
+    /// `chose_pause` if the user has just paused or continued recording in the settings.
+    fn reload(&mut self, chose_pause: bool) -> usize {
         // Asked first: once it is stored, the settings that are read after that have it.
         let is_unsaved = self.recorder.has_unsaved_pause();
         let settings =
@@ -328,11 +358,15 @@ impl Daemon {
         if let Ok(settings) = settings {
             let paused = self.settings.paused;
             self.settings = settings;
-            if is_unsaved {
+            if is_unsaved && chose_pause {
+                // What is stored later must not undo it.
+                self.recorder.pause(self.settings.paused);
+            } else if is_unsaved {
                 self.settings.paused = paused;
             }
             self.recorder.send(Job::Settings(self.settings.clone()));
             self.update_tray();
+            self.ask_for_permission();
         }
         self.register_shortcuts()
     }

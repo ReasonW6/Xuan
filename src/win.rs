@@ -391,6 +391,11 @@ impl Lock {
         Self::within(name, 10_000)
     }
 
+    /// Does not wait at all.
+    pub fn if_free(name: &str) -> Option<Self> {
+        Self::within(name, 0).ok()
+    }
+
     /// Waits as long as it takes, for what must not get lost.
     pub fn wait(name: &str) -> Result<Self> {
         Self::within(name, INFINITE)

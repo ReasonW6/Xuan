@@ -637,6 +637,8 @@ impl Worker {
     /// settings must not decide about it, or what the user wants to hide would be recorded.
     fn store_pause(&mut self) {
         const LATER: Duration = Duration::from_secs(10);
+        // Xuan does not end before that.
+        self.records.store(true, Ordering::Release);
         self.retry = if self.try_to_store_pause().is_ok() {
             let stored = std::mem::take(&mut self.unstored);
             self.unsaved.fetch_sub(stored, Ordering::AcqRel);
@@ -644,6 +646,7 @@ impl Worker {
         } else {
             Some(Instant::now() + LATER)
         };
+        self.records.store(false, Ordering::Release);
     }
 
     fn try_to_store_pause(&self) -> Result<()> {
@@ -1606,6 +1609,28 @@ mod tests {
             assert_eq!(worker.unsaved.load(Ordering::Acquire), 0);
             assert!(worker.retry.is_none());
             let store = Store::open(&data).unwrap();
+            assert!(Settings::load(&store).unwrap().paused);
+        });
+    }
+
+    #[test]
+    fn xuan_ends_only_when_a_pause_is_stored_that_has_failed_before() {
+        with_private_clipboard(|window| {
+            initialize_com();
+            let home = Home::new(&test_dir("recorder-pause-end"));
+            std::fs::write(home.data(), "in the way").unwrap();
+            let recorder = Recorder::start(home.clone(), Settings::default(), window);
+            recorder.pause(true);
+            std::thread::sleep(Duration::from_millis(500));
+            let lock = Lock::wait(STORE_LOCK).unwrap();
+            assert!(recorder.has_unsaved_pause());
+            std::fs::remove_file(home.data()).unwrap();
+            let ending = std::thread::spawn(move || recorder.stop());
+            std::thread::sleep(ENDING + Duration::from_millis(500));
+            assert!(!ending.is_finished());
+            drop(lock);
+            ending.join().unwrap();
+            let store = Store::open(&home.data()).unwrap();
             assert!(Settings::load(&store).unwrap().paused);
         });
     }

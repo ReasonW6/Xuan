@@ -118,6 +118,8 @@ Function WriteFiles
   ${EndIf}
   File "..\LICENSE"
   File "..\LICENSES.md"
+  ; Xuan works without the new ones, for example while they are read.
+  ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
 FunctionEnd
 

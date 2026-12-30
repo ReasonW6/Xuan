@@ -812,10 +812,15 @@ impl App {
     }
 
     pub fn save_settings(&mut self) {
+        let chose_pause = self.settings.paused != self.stored.paused;
         if let Err(error) = self.store_settings() {
             return self.notify(format!("无法保存设置：{error}"));
         }
-        system::reload_daemon();
+        if chose_pause {
+            system::reload_pause();
+        } else {
+            system::reload_daemon();
+        }
     }
 
     pub fn change_tint(&mut self, tint: f32) {
