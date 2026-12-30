@@ -967,7 +967,7 @@ impl App {
             let top = row.y - area.y + menu.scroll;
             let top = self.motion.follow(name, top, 1.4 * FAST);
             let highlight = rect(row.x, area.y + top - menu.scroll, row.width, row.height);
-            let color = if item.danger {
+            let color = if item.danger && !theme.fluent {
                 theme.danger.alpha(0.12)
             } else {
                 theme.subtle
@@ -1356,7 +1356,13 @@ impl App {
                 self.hover(canvas, ("welcome", take), card)
             };
             let fill = theme.sheet.mix(theme.sheet_hover, hover);
-            let line = theme.outline.fade(1.5).mix(theme.primary, hover);
+            // In Windows the mouse alone never brings the accent color.
+            let lit = if theme.fluent {
+                theme.outline.fade(3.0)
+            } else {
+                theme.primary
+            };
+            let line = theme.outline.fade(1.5).mix(lit, hover);
             canvas.fill(card, theme.slip, fill);
             canvas.stroke(card, theme.slip, line, 1.0);
             let inner = rect(LEFT, card.y, space, card.height);
@@ -1368,7 +1374,8 @@ impl App {
             canvas.icon(Icon::Next, 18.0, arrow, color);
             if take {
                 let mark = rect(inner.x + width + 10.0, middle - 10.0, 40.0, 20.0);
-                canvas.fill(mark, 10.0, theme.tinted);
+                let round = if theme.fluent { theme.round } else { 10.0 };
+                canvas.fill(mark, round, theme.tinted);
                 canvas.text("推荐", Style::Caption, mark, Align::Center, theme.accent);
             }
             for (index, text) in text.lines().enumerate() {

@@ -4,7 +4,7 @@
 //! mouse is on, links and the most important button, so that it always means something. Only tags
 //! have colors of their own, all of them equally bright and pale, so that none is louder than another.
 
-use super::canvas::{Color, INKS};
+use super::canvas::{Color, INKS, Ink};
 use super::fluent::Accent;
 use crate::settings::{Material, Settings, Theme as Choice};
 use crate::store::Hue;
@@ -88,8 +88,11 @@ pub struct Theme {
     pub corner: f32,
     pub slip: f32,
     pub inner: f32,
-    /// Icons of files and sites in the list.
+    /// Icons of files and sites in the list, and larger ones that stand alone on a page.
     pub tile: f32,
+    pub emblem: f32,
+    /// Pictures of choices in the settings.
+    pub card: f32,
     pub round: f32,
     /// Everything looks like it does in Windows itself, see [`fluent`](super::fluent).
     pub fluent: bool,
@@ -138,6 +141,15 @@ impl Theme {
         }
     }
 
+    /// How this material looks in the light or in the dark, whatever is chosen in the settings.
+    pub fn of(settings: &Settings, material: Material, dark: bool) -> Self {
+        Self::new(&Settings {
+            material,
+            theme: if dark { Choice::Dark } else { Choice::Light },
+            ..settings.clone()
+        })
+    }
+
     /// How round buttons that are only an icon are.
     pub fn round_icon(&self, is_small: bool) -> f32 {
         match (self.glass || self.fluent, is_small) {
@@ -161,11 +173,12 @@ impl Theme {
             // As far inside of the corner of the panel as they are away from it.
             slip: 14.0,
             inner: 9.0,
+            card: 9.0,
             // Controls end in half circles.
             round: 100.0,
             ..self
         };
-        if self.dark {
+        let mut theme = if self.dark {
             let (text, blue) = (Color::hex(0xf5f5f7), Color::hex(0x0091ff));
             let accent = Color::hex(0x6cb8ff);
             Self {
@@ -176,7 +189,7 @@ impl Theme {
                 icon: Color::hex(0xc4c6cc),
                 primary: blue,
                 on_primary: white,
-                tinted: white.alpha(0.13),
+                tinted: accent.alpha(0.24),
                 subtle: white.alpha(0.13),
                 lit: accent,
                 found: blue.alpha(0.46),
@@ -208,7 +221,7 @@ impl Theme {
                 icon: Color::hex(0x55585f),
                 primary: blue,
                 on_primary: white,
-                tinted: black.alpha(0.07),
+                tinted: blue.alpha(0.12),
                 subtle: black.alpha(0.07),
                 lit: accent,
                 found: blue.alpha(0.3),
@@ -228,7 +241,15 @@ impl Theme {
                 pane: Color::hex(0xf2f3f6),
                 ..shape
             }
-        }
+        };
+        theme.color_words();
+        theme
+    }
+
+    /// Links and what was found within texts have the colors of this material as well.
+    pub fn color_words(&mut self) {
+        self.inks[Ink::Link as usize] = self.accent;
+        self.inks[Ink::Found as usize] = self.text;
     }
 
     fn plain(settings: &Settings) -> Self {
@@ -289,6 +310,8 @@ impl Theme {
                 slip: 8.0,
                 inner: 4.0,
                 tile: 7.0,
+                emblem: 14.0,
+                card: 6.0,
                 round: 8.0,
                 fluent: false,
             }
@@ -342,6 +365,8 @@ impl Theme {
                 slip: 8.0,
                 inner: 4.0,
                 tile: 7.0,
+                emblem: 14.0,
+                card: 6.0,
                 round: 8.0,
                 fluent: false,
             }
@@ -352,6 +377,34 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_and_words_within_texts_have_the_colors_of_their_material() {
+        let settings = Settings::default();
+        for material in [
+            Material::Mica,
+            Material::MicaAlt,
+            Material::Acrylic,
+            Material::Glass,
+            Material::Fluent,
+        ] {
+            for dark in [false, true] {
+                let theme = Theme::of(&settings, material, dark);
+                assert_eq!(theme.dark, dark);
+                assert!(
+                    theme.inks[Ink::Link as usize] == theme.accent,
+                    "{material:?}"
+                );
+                assert!(
+                    theme.inks[Ink::Found as usize] == theme.text,
+                    "{material:?}"
+                );
+                // In the material of Windows it is the color that the user has chosen there.
+                let Color { r, b, .. } = theme.tinted;
+                assert!(theme.fluent || b > r + 0.2, "{material:?} marks in gray");
+            }
+        }
+    }
 
     #[test]
     fn names_of_tags_can_be_read_on_all_of_their_colors() {

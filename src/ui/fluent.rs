@@ -14,8 +14,9 @@ use super::widgets::{Button, Tab, draw_button_label, draw_tab_label};
 use crate::win::read_registry_bytes;
 
 const ACCENT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
-/// How round controls and menus are.
+/// How round controls are, and larger surfaces such as dialogs.
 const CONTROL: f32 = 4.0;
+const SURFACE: f32 = 8.0;
 /// The mark beside what is chosen: its width, and its length beside a single line.
 const PILL: (f32, f32) = (3.0, 16.0);
 
@@ -85,6 +86,8 @@ impl Theme {
             slip: CONTROL,
             inner: 3.0,
             tile: CONTROL,
+            emblem: SURFACE,
+            card: CONTROL,
             round: CONTROL,
             accent,
             primary,
@@ -169,8 +172,7 @@ impl Theme {
                 ..shape
             }
         };
-        // Links and what was found are texts as well.
-        (theme.inks[0], theme.inks[5]) = (accent, theme.text);
+        theme.color_words();
         theme
     }
 
@@ -271,21 +273,20 @@ pub fn draw_key(canvas: &mut Canvas, theme: &Theme, area: Rect) {
 
 /// A dialog, whose buttons lie on a part of their own that begins at `buttons`.
 pub fn draw_dialog_surface(canvas: &mut Canvas, theme: &Theme, area: Rect, buttons: f32) {
-    const ROUND: f32 = 8.0;
     let (page, bar) = if theme.dark {
         (Color::hex(0x2b2b2b), Color::hex(0x202020))
     } else {
         (WHITE, Color::hex(0xf3f3f3))
     };
-    canvas.shadow(area.offset(0.0, 16.0), ROUND, 36.0, theme.shade * 1.5);
+    canvas.shadow(area.offset(0.0, 16.0), SURFACE, 36.0, theme.shade * 1.5);
     let above = rect(area.x, area.y, area.width, buttons - area.y);
     let below = rect(area.x, buttons, area.width, area.bottom() - buttons);
     for (part, color) in [(above, page), (below, bar)] {
-        canvas.clip(part, |canvas| canvas.fill(area, ROUND, color));
+        canvas.clip(part, |canvas| canvas.fill(area, SURFACE, color));
     }
     let line = rect(area.x, buttons, area.width, canvas.crisp(1.0));
     canvas.fill(canvas.snap(line), 0.0, theme.divider);
-    canvas.stroke(area, ROUND, theme.rim, 1.0);
+    canvas.stroke(area, SURFACE, theme.rim, 1.0);
 }
 
 impl App {
@@ -572,6 +573,11 @@ mod tests {
                     let contrast = contrast(text, below);
                     assert!(contrast > 4.5, "{text:?} on {below:?}: {contrast}");
                 }
+            }
+            // Entries that are chosen together have their facts in the stronger color.
+            let marked = over(theme.tinted, sheet);
+            for text in [theme.text, theme.secondary] {
+                assert!(contrast(text, marked) > 4.5, "{text:?} on {marked:?}");
             }
             assert!(contrast(WHITE, theme.danger_fill) > 4.5);
         }

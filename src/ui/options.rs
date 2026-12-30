@@ -23,6 +23,7 @@ use super::motion::SMOOTH;
 use super::overlay::{Dialog, DialogKind, MenuItem};
 use super::preview::{format_size, shorten_path};
 use super::sample;
+use super::theme::Theme as Colors;
 use super::widgets::{Button, CARET, KNOB, MARGIN, Tab, keys_width};
 use super::{KeyPress, LOADED};
 use crate::settings::{Material, PanelSize, Settings, Shortcut, Theme};
@@ -376,7 +377,9 @@ impl App {
             };
             for (x, width, dark) in [(0.0, left, false), (left, right, true)] {
                 let part = rect(area.x + x, area.y, width, area.height);
-                canvas.clip(part, |canvas| draw_miniature(canvas, area, dark));
+                let blue = Colors::of(&self.settings, self.settings.material, dark).tinted;
+                let look = (dark, blue, theme.card);
+                canvas.clip(part, |canvas| draw_miniature(canvas, area, look));
             }
             let chosen = self.settings.theme == choice;
             self.draw_card(canvas, area, label, chosen, Choice::Theme(choice));
@@ -459,11 +462,11 @@ impl App {
         let target = rect(area.x, area.y, area.width, CARD + 30.0);
         let hover = self.hover(canvas, ("card", label), target);
         let chosen = self.motion.toggle(("card", label), chosen, SMOOTH);
-        canvas.stroke(area, 6.0, theme.outline.fade(1.2), 1.0);
-        let ring = area.inset(-3.0);
+        canvas.stroke(area, theme.card, theme.outline.fade(1.2), 1.0);
+        let (ring, round) = (area.inset(-3.0), theme.card + 3.0);
         let resting = theme.text.alpha(0.14 * hover * (1.0 - chosen));
-        canvas.stroke(ring, 9.0, resting, 1.5);
-        canvas.stroke(ring, 9.0, theme.primary.fade(chosen), 2.0);
+        canvas.stroke(ring, round, resting, 1.5);
+        canvas.stroke(ring, round, theme.primary.fade(chosen), 2.0);
         let color = theme
             .secondary
             .mix(theme.text, hover)
@@ -1380,10 +1383,10 @@ impl App {
 }
 
 /// A tiny panel in light or dark colors.
-fn draw_miniature(canvas: &mut Canvas, area: Rect, dark: bool) {
+/// `blue` is the one that stands for what is chosen, and `round` belongs to the corners.
+fn draw_miniature(canvas: &mut Canvas, area: Rect, (dark, blue, round): (bool, Color, f32)) {
     let (white, black) = (Color::hex(0xffffff), Color::hex(0x1d232b));
     let (back, slip, chosen, line) = if dark {
-        let blue = Color::hex(0x9cc1ee);
         (
             Color::hex(0x23272d),
             white.alpha(0.08),
@@ -1391,7 +1394,6 @@ fn draw_miniature(canvas: &mut Canvas, area: Rect, dark: bool) {
             white.alpha(0.34),
         )
     } else {
-        let blue = Color::hex(0x5b97e0);
         (
             Color::hex(0xe9edf2),
             white,
@@ -1399,7 +1401,7 @@ fn draw_miniature(canvas: &mut Canvas, area: Rect, dark: bool) {
             black.alpha(0.24),
         )
     };
-    canvas.fill(area, 6.0, back);
+    canvas.fill(area, round, back);
     let (x, width) = (area.x + 8.0, area.width - 16.0);
     canvas.fill(rect(x, area.y + 7.0, width, 8.0), 2.5, slip);
     for (y, height, fill) in [(19.0, 14.0, chosen), (36.0, 9.0, slip), (48.0, 9.0, slip)] {

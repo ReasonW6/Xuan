@@ -1299,10 +1299,11 @@ impl App {
                     let chosen = self.motion.toggle(("tool", icon), chosen, FAST);
                     let hover = self.hover(canvas, ("tool", icon), cell);
                     self.explain(canvas, cell, tip);
-                    let (lit, round) = if theme.fluent {
-                        (theme.subtle, theme.round)
+                    let round = theme.round_icon(false);
+                    let lit = if theme.fluent {
+                        theme.subtle
                     } else {
-                        (theme.control_hover, 6.0)
+                        theme.control_hover
                     };
                     canvas.fill(cell, round, lit.fade(hover * (1.0 - chosen)));
                     canvas.fill(cell, round, theme.tinted.fade(chosen));

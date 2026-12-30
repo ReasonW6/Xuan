@@ -755,7 +755,7 @@ impl App {
                 Filter::Source(_) => Icon::Copy,
             };
             let tile = rect(middle - 24.0, y - 64.0, 48.0, 48.0);
-            canvas.fill(tile, 14.0, theme.control);
+            canvas.fill(tile, theme.emblem, theme.control);
             canvas.icon(icon, 22.0, tile, theme.icon);
         }
         canvas.text(
@@ -828,7 +828,13 @@ impl App {
             let is_marked = self.mark_of(entry.id).is_some();
             let marked = self.motion.toggle(("marked", entry.id), is_marked, FAST);
             if marked > 0.0 {
-                canvas.fill(*area, theme.slip, theme.chosen.fade(marked));
+                // White on white would leave it to the line alone.
+                let color = if theme.fluent {
+                    theme.tinted
+                } else {
+                    theme.chosen
+                };
+                canvas.fill(*area, theme.slip, color.fade(marked));
                 canvas.stroke(*area, theme.slip, theme.ring.fade(marked), 1.0);
             }
         }
@@ -1038,7 +1044,12 @@ impl App {
                         Some(rest) if whole > place.width => rest,
                         _ => &rest,
                     };
-                    self.draw_found(canvas, &terms, rest, Style::Body, space, theme.tertiary);
+                    let faint = if self.mark_of(entry.id).is_some() {
+                        theme.secondary
+                    } else {
+                        theme.tertiary
+                    };
+                    self.draw_found(canvas, &terms, rest, Style::Body, space, faint);
                 }
                 line = beside_tile(details);
             }
@@ -1481,7 +1492,7 @@ impl App {
         let is_chosen = self
             .selected_entry()
             .is_some_and(|other| other.id == entry.id);
-        let faint = if is_chosen {
+        let faint = if is_chosen || self.mark_of(entry.id).is_some() {
             theme.secondary
         } else {
             theme.tertiary

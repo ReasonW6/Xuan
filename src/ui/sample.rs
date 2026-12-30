@@ -54,7 +54,9 @@ pub fn draw(
         *samples = Samples::new(canvas, theme.dark);
     }
     let Some(samples) = samples else { return };
-    canvas.cover(&samples.desktop, area, 6.0);
+    canvas.cover(&samples.desktop, area, theme.card);
+    // The panel on it has the colors of its own material, whichever one is chosen.
+    let theme = Theme::of(settings, material, theme.dark);
     // Wider cards show more of the desktop around the same panel, and narrow ones cut it off at the
     // right.
     let factor = area.height / HEIGHT;
@@ -74,8 +76,8 @@ pub fn draw(
         theme.shade.max(0.18) * 1.2,
     );
     canvas.cover(&samples.materials[material as usize], panel, round);
-    let tint = settings.tint_of(material);
-    canvas.fill(panel, round, theme.backdrop.alpha(tint));
+    let tint = tint_of(material, settings, &theme);
+    canvas.fill(panel, round, theme.pane.alpha(tint));
     if is_glass {
         let line = Color::hex(0xffffff).alpha(if theme.dark { 0.4 } else { 0.9 });
         canvas.stroke(panel, round, line, 1.0);
@@ -101,6 +103,15 @@ pub fn draw(
     }
 }
 
+/// How much of the color of a panel lies on its material. Glass never goes without.
+fn tint_of(material: Material, settings: &Settings, theme: &Theme) -> f32 {
+    let tint = settings.tint_of(material);
+    match material {
+        Material::Glass => theme.tint_of_panel(tint),
+        _ => tint,
+    }
+}
+
 /// What Windows does, in short: mica is the blurred wallpaper below a strong tint, its variant
 /// has a weaker one, and acrylic shows whatever is behind the window. Glass does that as well and
 /// bends it at its edge.
@@ -115,7 +126,7 @@ fn paint_material(material: Material, dark: bool, scale: f32) -> Pixels {
         (Material::Fluent, false) => (5.0, 0xf6f6f6, 0.62),
         (Material::Fluent, true) => (5.0, 0x2c2c2c, 0.68),
         (Material::Glass, false) => (1.3, 0xffffff, 0.0),
-        (Material::Glass, true) => (1.3, 0x141519, 0.1),
+        (Material::Glass, true) => (1.3, 0x141519, 0.0),
     };
     let shows_window = matches!(
         material,
@@ -271,6 +282,22 @@ mod tests {
             .map(|pixel| pixel[..3].iter().map(|channel| *channel as i32).sum());
         let light: Vec<i32> = light.collect();
         light.iter().max().unwrap() - light.iter().min().unwrap()
+    }
+
+    #[test]
+    fn the_sample_of_glass_is_as_clear_as_the_panel() {
+        let area = rect(0.0, 0.0, 380.0, 560.0);
+        for dark in [false, true] {
+            for tint in [0.0, 0.3, 0.6, 1.0] {
+                let settings = Settings {
+                    glass_tint: tint,
+                    ..Default::default()
+                };
+                let theme = Theme::of(&settings, Material::Glass, dark);
+                let shown = tint_of(Material::Glass, &settings, &theme);
+                assert_eq!(shown, theme.panel(area, tint).tint);
+            }
+        }
     }
 
     #[test]

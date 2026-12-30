@@ -639,7 +639,7 @@ impl App {
                         let (site, _) = split_link(&entry.preview);
                         let middle = sheet.x + sheet.width / 2.0;
                         let tile = rect(middle - 28.0, y, 56.0, 56.0);
-                        self.draw_site(canvas, &entry.preview, tile, (14.0, Style::Title));
+                        self.draw_site(canvas, &entry.preview, tile, (theme.emblem, Style::Title));
                         let line = rect(x, tile.bottom() + 16.0, width, 24.0);
                         canvas.text(site, Style::Heading, line, Align::Center, theme.text);
                     }
@@ -915,7 +915,7 @@ impl App {
                 let line = rect(inner.x, row.y - 1.0, inner.width, 1.0);
                 canvas.fill(line, 0.0, theme.divider);
             }
-            canvas.fill(row, 4.0, theme.subtle.fade(hover));
+            canvas.fill(row, theme.inner, theme.subtle.fade(hover));
             let label = row.offset(inner.x - row.x, 0.0);
             let color = theme.tertiary.mix(theme.text, hover);
             canvas.text(name, Style::Label, label, Align::Start, color);

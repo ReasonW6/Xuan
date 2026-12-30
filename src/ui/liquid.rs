@@ -245,6 +245,15 @@ impl Theme {
         }
     }
 
+    /// How strongly the panel is tinted if the settings say `tint`. Some of it always stays, because
+    /// titles and tabs lie on the panel itself and vanish on a desktop as dark or bright as they are.
+    pub fn tint_of_panel(&self, tint: f32) -> f32 {
+        const LEAST: f32 = 0.45;
+        // In the light it rises late, so that little changes from the usual tint on.
+        let part = if self.dark { tint } else { tint * tint };
+        LEAST + (1.0 - LEAST) * part
+    }
+
     /// The panel itself, which lies on the desktop.
     pub fn panel(&self, area: Rect, tint: f32) -> Lens {
         Lens {
@@ -252,8 +261,7 @@ impl Theme {
             radial: (94.0, 58.0),
             // Writing on the desktop would compete with that on the panel.
             frost_mix: 1.0,
-            // White text needs more help on a bright desktop than black text on a dark one.
-            tint: 1.0 - (1.0 - tint) * if self.dark { 0.55 } else { 0.9 },
+            tint: self.tint_of_panel(tint),
             color: self.pane,
             color_edge: self.pane,
             ..self.floating(area, self.corner, area)
@@ -950,6 +958,18 @@ mod tests {
     use crate::settings::{Material, Settings, Theme as Choice};
     use crate::ui::canvas::Tools;
     use crate::win::with_private_clipboard;
+
+    #[test]
+    fn a_panel_of_glass_keeps_enough_tint_to_be_read() {
+        for dark in [false, true] {
+            let theme = Theme::of(&Settings::default(), Material::Glass, dark);
+            let tints: Vec<f32> = (0..=100)
+                .map(|percent| theme.tint_of_panel(percent as f32 / 100.0))
+                .collect();
+            assert!(tints[0] >= 0.45 && tints[100] == 1.0, "{dark}");
+            assert!(tints.is_sorted_by(|a, b| a < b), "{dark}");
+        }
+    }
 
     #[test]
     fn the_light_on_the_chosen_entry_turns_to_the_mouse_in_a_scrolled_list() {
