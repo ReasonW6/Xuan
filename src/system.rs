@@ -5,14 +5,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Security::{
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE,
+    TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull, TokenPrimary,
+};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    CREATE_PROCESS_LOGON_FLAGS, CreateProcessWithTokenW, GetExitCodeProcess, INFINITE, OpenProcess,
+    OpenProcessToken, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTUPINFOW,
     TerminateProcess, WaitForSingleObject,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_NOREPEAT, MOD_WIN, RegisterHotKey, UnregisterHotKey, VK_V,
 };
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::win::*;
 
@@ -183,6 +193,38 @@ pub fn release_win_v(release: bool) -> Result<()> {
     write_registry_string(ADVANCED, DISABLED_KEYS, (!keys.is_empty()).then_some(&keys))
 }
 
+/// What happens to somebody who presses Win+V when Xuan does not have it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WinV {
+    /// Explorer or another program has it.
+    Works,
+    /// Nobody has it. Explorer will take it back the next time it starts.
+    Waits,
+    /// Nobody has it, and Explorer was told to leave it alone.
+    IsLost,
+}
+
+pub fn win_v() -> WinV {
+    const ANY: i32 = 1;
+    let is_free = unsafe {
+        let is_free = RegisterHotKey(None, ANY, MOD_WIN | MOD_NOREPEAT, VK_V.0.into()).is_ok();
+        if is_free {
+            let _ = UnregisterHotKey(None, ANY);
+        }
+        is_free
+    };
+    let keys = read_registry_string(ADVANCED, DISABLED_KEYS).unwrap_or_default();
+    win_v_with(is_free, &keys)
+}
+
+fn win_v_with(is_free: bool, disabled: &str) -> WinV {
+    match (is_free, without_v(disabled) == disabled) {
+        (false, _) => WinV::Works,
+        (true, true) => WinV::Waits,
+        (true, false) => WinV::IsLost,
+    }
+}
+
 /// Ends the desktop shell; Windows starts it again by itself.
 pub fn restart_explorer() -> Result<()> {
     unsafe {
@@ -252,6 +294,102 @@ pub fn protected_program_is_current(install: &Path) -> bool {
     let content = |path: &Path| std::fs::read(path).ok();
     let ours = content(&install.join("xuan.exe"));
     ours.is_some() && ours == content(&program) && is_task_for(&program, install)
+}
+
+/// Whether this program, which the task has started, was left behind by an update. To replace it takes
+/// permission, for which the installed one asks.
+pub fn is_outdated_copy(install: &Path) -> bool {
+    program().is_ok_and(|program| differs(&program, &install.join("xuan.exe")))
+}
+
+fn differs(program: &Path, installed: &Path) -> bool {
+    match (std::fs::read(program), std::fs::read(installed)) {
+        (Ok(program), Ok(installed)) => program != installed,
+        _ => false,
+    }
+}
+
+/// Starts the installed program from the protected copy, but without its administrator rights:
+/// everybody could have put another program in that place.
+pub fn start_installed(install: &Path) -> Result<()> {
+    let program = install.join("xuan.exe");
+    if !is_elevated() {
+        Command::new(program).arg("--autostart").spawn()?;
+        return Ok(());
+    }
+    let token = desktop_token()?;
+    if start_with(&token, &program).is_err() {
+        // The service that this takes can be turned off. Explorer does it as well, but does not tell
+        // whether it worked.
+        open(&program.to_string_lossy());
+    }
+    Ok(())
+}
+
+/// The rights of the desktop, which are those of the user without the ones of an administrator.
+fn desktop_token() -> Result<Handle> {
+    // The task can be faster than the desktop.
+    const LONGEST: Duration = Duration::from_secs(60);
+    let start = Instant::now();
+    let shell = loop {
+        let shell = unsafe { GetShellWindow() };
+        if !shell.is_invalid() {
+            break shell;
+        }
+        if start.elapsed() > LONGEST {
+            return Err("桌面没有启动".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    unsafe {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION;
+        let process = Handle(OpenProcess(access, false, process_id(shell))?);
+        let mut token = HANDLE::default();
+        OpenProcessToken(process.0, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token)?;
+        let token = Handle(token);
+        let mut kind = TOKEN_ELEVATION_TYPE::default();
+        let size = size_of::<TOKEN_ELEVATION_TYPE>() as u32;
+        let (result, mut length) = (Some((&raw mut kind).cast()), 0);
+        GetTokenInformation(token.0, TokenElevationType, result, size, &mut length)?;
+        // Without User Account Control there is only one kind of rights, and it is not this one.
+        if kind == TokenElevationTypeFull {
+            return Err("桌面以管理员身份运行".into());
+        }
+        let access = TOKEN_QUERY
+            | TOKEN_DUPLICATE
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID;
+        let (level, mut primary) = (SecurityImpersonation, HANDLE::default());
+        DuplicateTokenEx(token.0, access, None, level, TokenPrimary, &mut primary)?;
+        Ok(Handle(primary))
+    }
+}
+
+fn start_with(token: &Handle, program: &Path) -> Result<()> {
+    let file = HSTRING::from(program.as_os_str());
+    let folder = HSTRING::from(program.parent().ok_or("路径无效")?.as_os_str());
+    let mut command = wide(&format!("\"{}\" --autostart", program.display()));
+    let start = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut started = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessWithTokenW(
+            token.0,
+            CREATE_PROCESS_LOGON_FLAGS::default(),
+            &file,
+            Some(PWSTR(command.as_mut_ptr())),
+            PROCESS_CREATION_FLAGS::default(),
+            None,
+            &folder,
+            &start,
+            &mut started,
+        )?;
+    }
+    drop((Handle(started.hThread), Handle(started.hProcess)));
+    Ok(())
 }
 
 fn is_task_for(program: &Path, install: &Path) -> bool {
@@ -446,6 +584,28 @@ mod tests {
     fn only_v_is_changed_in_the_disabled_keys() {
         assert_eq!(without_v("SVq"), "Sq");
         assert_eq!(without_v("v"), "");
+    }
+
+    #[test]
+    fn win_v_waits_for_explorer_only_if_explorer_may_have_it() {
+        assert_eq!(win_v_with(false, "V"), WinV::Works);
+        assert_eq!(win_v_with(false, ""), WinV::Works);
+        assert_eq!(win_v_with(true, "S"), WinV::Waits);
+        assert_eq!(win_v_with(true, "SV"), WinV::IsLost);
+    }
+
+    #[test]
+    fn a_copy_is_outdated_only_if_the_installed_program_is_another_one() {
+        let folder = test_dir("system-outdated");
+        let (copy, installed) = (folder.join("copy.exe"), folder.join("xuan.exe"));
+        std::fs::write(&copy, "before").unwrap();
+        // Without the installed one there is nothing to start in its place.
+        assert!(!differs(&copy, &installed));
+        std::fs::write(&installed, "before").unwrap();
+        assert!(!differs(&copy, &installed));
+        std::fs::write(&installed, "after!").unwrap();
+        assert!(differs(&copy, &installed));
+        assert!(!differs(&installed, &installed));
     }
 
     #[test]

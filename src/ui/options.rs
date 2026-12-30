@@ -29,6 +29,7 @@ use super::{KeyPress, LOADED};
 use crate::settings::{Material, PanelSize, Settings, Shortcut, Theme};
 use crate::store::backup::{self, Restored};
 use crate::store::{self, Limit, Store};
+use crate::system::WinV;
 use crate::win::{self, Lock, Result};
 use crate::{recorder, system};
 
@@ -1001,6 +1002,14 @@ impl App {
                     self.switch_win_v(true);
                 } else {
                     self.leave_welcome();
+                    // It was taken before, by a Xuan that was removed or had another history, or by
+                    // another program that is gone.
+                    if system::win_v() != WinV::Works {
+                        let title = "恢复系统的 Win+V？";
+                        let message = "现在按下去没有反应。恢复需要重启资源管理器：任务栏会闪一下，打开的文件夹窗口会关闭。";
+                        let kind = DialogKind::RestartExplorer(false);
+                        self.open_dialog(Dialog::confirm(kind, title, message, "重启"));
+                    }
                 }
             }
         }

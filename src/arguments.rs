@@ -21,6 +21,8 @@ pub enum Action {
     Uninstall,
     /// The rest of that, if the user goes on although something could not be undone.
     DeleteHistory,
+    /// Offer to restart Explorer if Win+V does nothing until then.
+    ReturnWinV,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -66,6 +68,7 @@ impl Arguments {
                 "--quit" => result.action = Action::Quit,
                 "--uninstall" => result.action = Action::Uninstall,
                 "--delete-history" => result.action = Action::DeleteHistory,
+                "--return-win-v" => result.action = Action::ReturnWinV,
                 "--install" => result.install = value.into(),
                 "--autostart" => result.autostart = true,
                 "--from-task" => result.from_task = true,

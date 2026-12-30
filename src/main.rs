@@ -25,12 +25,15 @@ use std::time::{Duration, Instant};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
+};
 use windows::core::{HSTRING, w};
 
 use crate::arguments::{Action, Arguments};
 use crate::settings::Settings;
 use crate::store::Store;
+use crate::system::WinV;
 use crate::win::{Lock, Result};
 
 fn main() {
@@ -72,7 +75,25 @@ fn run(arguments: Arguments) -> Result<()> {
             arguments.home().delete_data();
             Ok(())
         }
+        Action::ReturnWinV => return_win_v(),
     }
+}
+
+/// Explorer takes Win+V back only when it starts. Until then nothing at all would happen when the user
+/// presses it after Xuan is gone.
+fn return_win_v() -> Result<()> {
+    if system::win_v() != WinV::Waits {
+        return Ok(());
+    }
+    let text = w!(
+        "系统剪贴板的 Win+V 要重启资源管理器才能恢复。现在重启吗？\n\n\
+         任务栏会闪一下，打开的文件夹窗口会关闭。选择“否”，就在下次登录后恢复。"
+    );
+    let style = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
+    if unsafe { MessageBoxW(None, text, w!("Xuan"), style) } == IDYES {
+        system::restart_explorer()?;
+    }
+    Ok(())
 }
 
 /// Right after logging on, other drives than that of Windows may not be there yet.
@@ -95,6 +116,14 @@ fn start(arguments: Arguments) -> Result<()> {
         await_drive(&arguments.install)?;
         // Without permission to delete it, the task of administrator mode outlives Xuan.
         if arguments.from_task && !arguments.install.join("xuan.exe").exists() {
+            return Ok(());
+        }
+        // After an update the task still starts the copy of the version before. Whether or not the user
+        // lets the new one replace it, the new one is what runs.
+        if arguments.from_task
+            && system::is_outdated_copy(&arguments.install)
+            && system::start_installed(&arguments.install).is_ok()
+        {
             return Ok(());
         }
         await_drive(&arguments.home().data())?;

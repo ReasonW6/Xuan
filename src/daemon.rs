@@ -107,6 +107,11 @@ pub fn run(arguments: Arguments, settings: Settings, starting: Option<Lock>) -> 
         }));
         allow_dark_menus();
         with(|daemon| {
+            if daemon.settings.take_win_v {
+                // Another program that is removed may have given it back to Explorer, which would then
+                // be the first to have it after logging on.
+                let _ = release_win_v(true);
+            }
             daemon.register_shortcuts();
             daemon.update_tray();
         });
