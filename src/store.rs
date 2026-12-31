@@ -157,6 +157,8 @@ pub struct Entry {
     pub width: u32,
     pub height: u32,
     pub rich: bool,
+    /// How much space all its formats take.
+    pub size: i64,
     /// Beginning of the text, or the file paths separated by line breaks. Pictures that were
     /// copied as a file as well have its path here.
     pub preview: String,
@@ -598,7 +600,7 @@ impl Store {
         let mut tags = self.by_entry("SELECT entry, tag FROM tagged ORDER BY tag")?;
         let mut statement = self.database.prepare(
             "SELECT id, kind, entry.time, source, favorite, length, width, height, rich, preview,
-                 pin.time IS NOT NULL
+                 pin.time IS NOT NULL, size
              FROM entry LEFT JOIN pin ON pin.entry = id
              ORDER BY pin.time DESC NULLS LAST, entry.time DESC",
         )?;
@@ -628,6 +630,7 @@ impl Store {
                 width: row.get(6)?,
                 height: row.get(7)?,
                 rich: row.get(8)?,
+                size: row.get(11)?,
                 preview,
                 groups: groups.remove(&id).unwrap_or_default(),
                 tags: tags.remove(&id).unwrap_or_default(),

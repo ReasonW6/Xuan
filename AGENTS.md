@@ -68,6 +68,7 @@ cargo fmt
 - 界面坐标是与缩放无关的像素。`scale` 只用于换算窗口大小、对齐到实际像素，以及按显示大小准备图片。
 - 界面线程处理一次输入不超过 16 毫秒，用 `src/ui/bench.rs` 中的基准测试检查。读取磁盘、网络路径、系统图标和很大的内容等慢操作交给 `loader.rs` 的线程，结果以 `Loaded` 返回。这些线程用 `Archive` 自己打开历史，搬动数据文件夹时要先等它们读完。返回时条目可能已被修改、删除或合并，使用前要检查；图片、文件图标和“已失效”的请求和结果带同一个编号（`App::ticket`），编号不再有人等待的结果直接丢弃。大图和长文本逐个读取，文件图标、访问网络驱动器和保存图片各用单独的线程，都不会让其他请求等待。
 - 预览中的长文本由 `flow.rs` 分块排版，只排到需要的地方，只画看得见的块。各种文字样式的行高固定，所以分块和整份排版逐像素相同；新增样式也要保持这一点。
+- 正文中的图片也是 `flow.rs` 的块（`Plate`），由 `figures.rs` 说明在哪里、怎样取得，在 `loader.rs` 的线程中查找和解码。高度要等找到才知道，这时 `Flow::settle` 重新排列，并返回看见的内容移动了多少，滚动位置随之调整。同一个条目重新载入时，文字、复制时间和大小都没变就沿用原来的 `Flow`；否则格式可能不同，用 `Flow::go_on_from` 只接过网页图片，本机文件和 RTF 里的重新查找。
 - 搜索分两步：预览文字在 `App::choose_shown` 中当场匹配；比预览长的文本由 `search.rs` 的线程查找，每帧最多等它 8 毫秒，没查完时先沿用上一次搜索的结果（`Hit::is_guess`）。
 - 拼音搜索在 `pinyin.rs`，字的读音由 `build.rs` 从 `pinyin` 库压成几张表，运行时不依赖它。用拼音找到的条目，在 `App::terms_in` 中换成内容里真正的文字，所以标记和定位的代码不用知道拼音。
 - 多选在 `several.rs`：`App::marked` 是已选的条目，单击的含义由 `App::meaning_of` 决定。要拖出或一起粘贴的内容先由 `App::bundle` 说明，再由 `Bundle::load` 读取，拖出时在 `loader.rs` 的线程中进行，读完时鼠标还按着才开始拖。`clipboard::drag` 会一直等到松开鼠标，期间的消息照常进队列。没有原文件的图片，以及和文件一起拖出的文本，由 `lend.rs` 写成临时文件，写了之后用 `LENT` 告诉后台到时删除；取消拖动或读取失败时由 `lend::Lent` 立即删除，其他情况都要调用 `Gathered::keep`，因为有些应用收下了也不说；面板结束前由 `lend::end` 删除还没有交出的。
@@ -78,7 +79,7 @@ cargo fmt
 - 条目看起来像什么（代码、表格、颜色、链接、图片等）由 `look.rs` 判断，比 `Kind` 更细。表格的识别和绘制在 `table.rs`，从 HTML 取出单元格在 `html.rs`。
 - WinUI 材质（`Material::Fluent`）的颜色和控件在 `fluent.rs`，数值取自 WinUI 3 的 `Common_themeresources_any.xaml`，主题色从注册表读取。它的图标来自系统字体，由 `Canvas::set_fluent` 切换，`icons.rs` 的 `symbols` 是对照表：新增图标时两边都要给出，没有合适的就返回 `None`，用自己画的。`Theme::subtle` 和 `Theme::lit` 是鼠标所在处的底色和图标颜色，不要用 `tinted` 和 `accent` 代替。
 - 设置只存改动过的项，所以改变默认值会影响没有改过它的老用户。材质的默认值只给初次使用的人，做法见 `Settings::load` 和 `save_changes`。
-- 只有 `sites.rs` 联网，只为获取网站图标，约束见 [ADR 0006](docs/adr/0006-site-icons-from-the-sites.md)。测试中不联网。只有面板用得到的系统库在 `build.rs` 中设为延迟加载。
+- 只有 `sites.rs` 联网，只为获取网站图标和预览中的网页图片，约束见 [ADR 0006](docs/adr/0006-site-icons-from-the-sites.md) 和 [ADR 0010](docs/adr/0010-pictures-in-a-copied-text.md)。测试中不联网。只有面板用得到的系统库在 `build.rs` 中设为延迟加载。
 
 ## 约定
 

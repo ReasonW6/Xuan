@@ -8,6 +8,7 @@ mod canvas;
 mod desktop;
 mod edit;
 mod field;
+mod figures;
 mod flow;
 mod fluent;
 mod frame;

@@ -198,6 +198,15 @@ impl Motion {
         value.current
     }
 
+    /// Moves a value without a transition, together with its target.
+    pub fn shift(&mut self, name: impl Hash, distance: f32) {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        if let Some(value) = self.values.get_mut(&hasher.finish()) {
+            value.current += distance;
+        }
+    }
+
     /// Like [`approach`](Self::approach), for values that appear without moving.
     pub fn follow(&mut self, name: impl Hash, target: f32, speed: f32) -> f32 {
         self.approach(name, target, target, speed)

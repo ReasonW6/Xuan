@@ -1626,6 +1626,11 @@ impl Canvas {
         self.transform = before;
     }
 
+    /// Device pixels for each pixel of the panel.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     /// Moves the edges of an area to whole device pixels, which keeps thin lines sharp.
     pub fn snap(&self, area: Rect) -> Rect {
         let (x, y) = self.offset;

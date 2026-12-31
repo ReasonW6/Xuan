@@ -79,6 +79,8 @@ pub struct Settings {
     pub theme: Theme,
     /// Links have the icons of their sites, for which the sites are asked.
     pub site_icons: bool,
+    /// The preview shows the pictures of web pages, for which their sites are asked.
+    pub web_pictures: bool,
     pub panel_size: PanelSize,
     /// The panel opens beside the caret if there is one, and not beside the mouse.
     pub at_caret: bool,
@@ -115,6 +117,7 @@ impl Default for Settings {
             fluent_tint: 0.0,
             theme: Theme::System,
             site_icons: true,
+            web_pictures: true,
             panel_size: PanelSize::default(),
             at_caret: false,
             autostart: true,
@@ -234,6 +237,7 @@ impl Settings {
         visit("fluent_tint", &mut self.fluent_tint)?;
         visit("theme", &mut self.theme)?;
         visit("site_icons", &mut self.site_icons)?;
+        visit("web_pictures", &mut self.web_pictures)?;
         visit("panel_size", &mut self.panel_size)?;
         visit("at_caret", &mut self.at_caret)?;
         visit("autostart", &mut self.autostart)?;
@@ -455,6 +459,7 @@ mod tests {
             material: Material::Acrylic,
             theme: Theme::Dark,
             site_icons: false,
+            web_pictures: false,
             panel_size: PanelSize {
                 width: 520,
                 height: 700,

@@ -1,6 +1,7 @@
-//! Reduces copied HTML to calm rich text: bold, italic, lists and links, nothing else. A copy that
-//! is only a table keeps its cells.
+//! Reduces copied HTML to calm rich text: bold, italic, lists, links and pictures, nothing else. A
+//! copy that is only a table keeps its cells.
 
+use super::figures::{self, Figure, Named};
 use super::table::{Cell, Table};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -18,6 +19,8 @@ pub type Runs = Vec<(usize, usize, Emphasis)>;
 pub struct Document {
     pub text: String,
     pub runs: Runs,
+    /// In the order of their places.
+    pub figures: Vec<Figure>,
 }
 
 /// Characters shown at most; longer texts would make the panel slow.
@@ -26,7 +29,22 @@ pub const MAX_LENGTH: usize = 40_000;
 /// Parses the clipboard's `HTML Format`: a header followed by the page.
 pub fn parse(data: &[u8]) -> Document {
     let source = String::from_utf8_lossy(page(data));
-    Parser::default().run(split(&source).1)
+    let parser = Parser {
+        page: origin(data),
+        ..Default::default()
+    };
+    parser.run(split(&source).1)
+}
+
+/// The address of the page, if the header tells it.
+fn origin(data: &[u8]) -> String {
+    let header = &data[..page_start(data)];
+    let mut lines = header.split(|byte| matches!(byte, b'\r' | b'\n'));
+    let address = lines.find_map(|line| {
+        let (name, value) = header_line(line)?;
+        (name == "sourceurl").then(|| String::from_utf8_lossy(value).trim().to_owned())
+    });
+    address.unwrap_or_default()
 }
 
 /// The page without the header, as a file has it. It keeps what surrounds the copied part, because
@@ -470,12 +488,23 @@ struct Element {
 #[derive(Default)]
 struct Parser {
     document: Document,
+    /// The address of the page.
+    page: String,
+    /// All that there were until now, also those that are not shown.
+    pictures: usize,
     units: usize,
     characters: usize,
     stack: Vec<Element>,
     /// A space that is only written if more text follows on the line.
     space: bool,
     preformatted: usize,
+    /// The sign in front of a list item, and the line ends behind it, as long as nothing else follows.
+    /// They are not in the text yet, because a picture would leave the sign alone.
+    sign: String,
+    /// The sign of an item that begins with a picture. It waits for words.
+    late_sign: Option<String>,
+    /// Nothing but a picture was on this line yet.
+    follows_picture: bool,
 }
 
 impl Parser {
@@ -506,16 +535,23 @@ impl Parser {
             // Their content is not text.
             if matches!(
                 name.as_str(),
-                "style" | "script" | "head" | "title" | "template"
+                "style" | "script" | "noscript" | "head" | "title" | "template"
             ) {
                 html = skip_past(html, &name);
                 continue;
             }
             self.open(&name, tag);
         }
-        self.document
-            .text
-            .truncate(self.document.text.trim_end().len());
+        self.place_sign();
+        let length = self.document.text.trim_end().len();
+        self.document.text.truncate(length);
+        // They are told apart by their number, so those that are not shown count as well.
+        let is_picture = |tag: &&[u8]| tag.eq_ignore_ascii_case(b"<img");
+        let rest = html.as_bytes().windows(4).filter(is_picture).count();
+        for figure in &mut self.document.figures {
+            figure.place = figure.place.min(length);
+            figure.number.1 = self.pictures + rest;
+        }
         self.document
     }
 
@@ -530,7 +566,8 @@ impl Parser {
         let mut emphasis = self.emphasis();
         match name {
             "br" => return self.line_break(),
-            "img" | "hr" | "meta" | "link" | "input" | "col" | "wbr" | "source" => return,
+            "img" => return self.picture(tag),
+            "hr" | "meta" | "link" | "input" | "col" | "wbr" | "source" => return,
             "b" | "strong" | "th" => emphasis.bold = true,
             "i" | "em" | "cite" => emphasis.italic = true,
             "a" => emphasis.link = attribute(tag, "href").is_some(),
@@ -569,8 +606,10 @@ impl Parser {
                 }
                 _ => "•  ".to_owned(),
             };
-            self.write(&"    ".repeat(depth.saturating_sub(1)), Emphasis::default());
-            self.write(&marker, Emphasis::default());
+            self.place_sign();
+            self.sign = "    ".repeat(depth.saturating_sub(1)) + &marker;
+            self.characters += self.sign.chars().count();
+            self.late_sign = None;
         }
         // Cells of a row stay apart.
         if matches!(name, "td" | "th") && !self.at_line_start() {
@@ -588,8 +627,13 @@ impl Parser {
             return;
         };
         for element in self.stack.split_off(index) {
-            if element.name == "pre" {
-                self.preformatted -= 1;
+            match element.name.as_str() {
+                "pre" => self.preformatted -= 1,
+                "li" => {
+                    self.place_sign();
+                    self.late_sign = None;
+                }
+                _ => {}
             }
         }
         if is_block(name) {
@@ -602,40 +646,102 @@ impl Parser {
         }
     }
 
+    fn picture(&mut self, tag: &str) {
+        self.pictures += 1;
+        match Named::read(tag, &self.page) {
+            Named::Figure(figure) if self.document.figures.len() < figures::MOST => {
+                if !self.sign.is_empty() {
+                    let sign = std::mem::take(&mut self.sign);
+                    self.late_sign = Some(sign.trim_end_matches('\n').to_owned());
+                }
+                self.start_line();
+                self.document.figures.push(Figure {
+                    place: self.document.text.len(),
+                    number: (self.pictures - 1, 0),
+                    ..figure
+                });
+                self.follows_picture = true;
+            }
+            Named::Words(words) => self.put(&words),
+            Named::Figure(_) | Named::Nothing => {}
+        }
+    }
+
+    /// The end of all that there is until now.
+    fn ending(&self) -> &str {
+        match self.sign.as_str() {
+            "" => &self.document.text,
+            sign => sign,
+        }
+    }
+
     fn at_line_start(&self) -> bool {
-        self.document.text.is_empty() || self.document.text.ends_with('\n')
+        self.ending().is_empty() || self.ending().ends_with('\n')
+    }
+
+    fn end_line(&mut self) {
+        if self.sign.is_empty() {
+            self.write("\n", Emphasis::default());
+        } else {
+            self.sign.push('\n');
+            self.characters += 1;
+        }
+    }
+
+    fn place_sign(&mut self) {
+        self.units += self.sign.encode_utf16().count();
+        self.document.text.push_str(&self.sign);
+        self.sign.clear();
     }
 
     fn start_line(&mut self) {
-        self.space = false;
+        (self.space, self.follows_picture) = (false, false);
         if !self.at_line_start() {
-            self.write("\n", Emphasis::default());
+            self.end_line();
         }
     }
 
     fn line_break(&mut self) {
         self.space = false;
-        if !self.document.text.is_empty() && !self.document.text.ends_with("\n\n") {
-            self.write("\n", Emphasis::default());
+        // A picture has its line for itself, so that is already over.
+        let is_over = std::mem::take(&mut self.follows_picture);
+        if !is_over {
+            self.paragraph_gap();
         }
     }
 
     fn paragraph_gap(&mut self) {
-        if !self.document.text.is_empty() && !self.document.text.ends_with("\n\n") {
-            self.write("\n", Emphasis::default());
+        if !self.ending().is_empty() && !self.ending().ends_with("\n\n") {
+            self.end_line();
         }
     }
 
     fn text(&mut self, raw: &str) {
-        let text = unescape(raw);
+        self.put(&unescape(raw));
+    }
+
+    fn put(&mut self, text: &str) {
         if self.preformatted > 0 {
-            return self.write(&text.replace('\r', ""), self.emphasis());
+            return self.put_as_it_is(&text.replace('\r', ""));
         }
         let emphasis = self.emphasis();
         let collapsible = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
         self.space |= text.starts_with(collapsible);
+        let mut text = text;
+        if self.follows_picture {
+            // The space between a picture and the words behind it would indent their line.
+            text = text.trim_start_matches(|c| collapsible(c) || c == '\u{a0}');
+            self.follows_picture = text.is_empty();
+        }
+        if !text.trim_matches(collapsible).is_empty()
+            && let Some(sign) = self.late_sign.take()
+        {
+            self.write(&sign, Emphasis::default());
+            self.space = false;
+        }
         for word in text.split(collapsible).filter(|word| !word.is_empty()) {
             if self.space && !self.at_line_start() {
+                self.place_sign();
                 // The space before an emphasized part does not belong to it.
                 let continues = matches!(self.document.runs.last(), Some((start, length, last))
                     if start + length == self.units && *last == emphasis);
@@ -658,11 +764,32 @@ impl Parser {
         };
     }
 
+    fn put_as_it_is(&mut self, mut text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.follows_picture) {
+            // The line of the picture is already over.
+            text = text.strip_prefix('\n').unwrap_or(text);
+        }
+        let emphasis = self.emphasis();
+        if !text.trim().is_empty()
+            && let Some(sign) = self.late_sign.take()
+        {
+            let words = text.trim_start_matches('\n');
+            self.write(&text[..text.len() - words.len()], emphasis);
+            self.write(&sign, Emphasis::default());
+            text = words;
+        }
+        self.write(text, emphasis);
+    }
+
     fn write(&mut self, text: &str, emphasis: Emphasis) {
         let length = text.encode_utf16().count();
         if length == 0 {
             return;
         }
+        self.place_sign();
         if emphasis != Emphasis::default() {
             match self.document.runs.last_mut() {
                 Some((start, run, last)) if *start + *run == self.units && *last == emphasis => {
@@ -702,6 +829,8 @@ fn is_block(name: &str) -> bool {
             | "article"
             | "header"
             | "footer"
+            | "figure"
+            | "figcaption"
             | "h1"
             | "h2"
             | "h3"
@@ -714,7 +843,7 @@ fn is_block(name: &str) -> bool {
 }
 
 /// Index of the `>` that ends the tag at the start of `html`, ignoring quoted ones.
-fn tag_end(html: &str) -> usize {
+pub fn tag_end(html: &str) -> usize {
     let mut quote = None;
     for (index, byte) in html.bytes().enumerate() {
         match (quote, byte) {
@@ -741,6 +870,35 @@ fn skip_past<'a>(html: &'a str, name: &str) -> &'a str {
     end.map_or("", |end| &html[start + end + 1..])
 }
 
+/// Names and values of all attributes. Tags of pictures can be so long that they should be read only
+/// once.
+pub fn attributes(tag: &str) -> Vec<(&str, &str)> {
+    let is_space = |sign: char| sign.is_whitespace() || sign == '/';
+    let mut attributes = Vec::new();
+    let mut rest = tag.find(is_space).map_or("", |end| &tag[end..]);
+    loop {
+        rest = rest.trim_start_matches(is_space);
+        if rest.is_empty() {
+            return attributes;
+        }
+        let end = rest.find(|sign: char| sign.is_whitespace() || sign == '=');
+        let (name, after) = rest.split_at(end.unwrap_or(rest.len()));
+        let mut value = "";
+        rest = after;
+        if let Some(after) = after.trim_start().strip_prefix('=') {
+            let after = after.trim_start();
+            (value, rest) = match after.chars().next() {
+                Some(quote @ ('"' | '\'')) => {
+                    let inner = &after[1..];
+                    inner.split_once(quote).unwrap_or((inner, ""))
+                }
+                _ => after.split_at(after.find(char::is_whitespace).unwrap_or(after.len())),
+            };
+        }
+        attributes.push((name, value));
+    }
+}
+
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let mut from = 0;
     loop {
@@ -764,14 +922,14 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-fn declaration<'a>(style: &'a str, name: &str) -> Option<&'a str> {
+pub fn declaration<'a>(style: &'a str, name: &str) -> Option<&'a str> {
     style.split(';').find_map(|part| {
         let (key, value) = part.split_once(':')?;
         (key.trim() == name).then(|| value.trim())
     })
 }
 
-fn unescape(text: &str) -> String {
+pub fn unescape(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('&') {
@@ -991,6 +1149,121 @@ mod tests {
             parse(b"<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>").text,
             "1    2\n3"
         );
+    }
+
+    #[test]
+    fn pictures_keep_their_place_in_the_text() {
+        let html = "Version:0.9\r\nStartHTML:00\r\nSourceURL:https://a.example/b\r\n<html><body>\
+            <img src=https://a.example/no><!--StartFragment--><p>one <img src=https://a.example/1>&nbsp;two\
+            </p><!-- <img src=https://a.example/no> --><noscript><img src=https://a.example/no>\
+            </noscript><img width=1 src=https://a.example/no><figure><img src=https://a.example/2>\
+            <figcaption>three <img alt=🎉 src=https://a.example/no></figcaption></figure>four\
+            <img src=https://a.example/3> <!--EndFragment--></body></html>";
+        let document = parse(html.as_bytes());
+        assert_eq!(document.text, "one\ntwo\n\nthree 🎉\nfour");
+        let figures = document.figures.iter().map(|figure| {
+            let figures::Source::Web { address, page } = &figure.source else {
+                panic!("{figure:?}");
+            };
+            assert_eq!(page, "https://a.example/b");
+            let (before, after) = document.text.split_at(figure.place);
+            let name = address.rsplit('/').next().unwrap();
+            (
+                name,
+                before.lines().last(),
+                after.lines().next(),
+                figure.number,
+            )
+        });
+        let expected = [
+            ("1", Some("one"), Some("two"), (0, 5)),
+            ("2", Some(""), Some("three 🎉"), (2, 5)),
+            ("3", Some("four"), None, (4, 5)),
+        ];
+        assert_eq!(figures.collect::<Vec<_>>(), expected);
+        // Only the space beside a picture is dropped, not that in front of a paragraph.
+        for (html, expected) in [
+            (
+                "<p><img src=//a.example/1></p><p>&nbsp;&nbsp;a</p>",
+                "\u{a0}\u{a0}a",
+            ),
+            ("<img src=//a.example/1> <b>&nbsp;a</b>", "a"),
+            ("<i>a<img src=//a.example/1><br>&nbsp;b", "a\n\u{a0}b"),
+            ("<i>a<img src=//a.example/1><br><br>b", "a\n\nb"),
+        ] {
+            assert_eq!(parse(html.as_bytes()).text, expected, "{html}");
+        }
+        // They are counted to the end, also where the text is not shown any more.
+        let long = format!(
+            "<img src=//a.example/1>{}<IMG><img>",
+            "长".repeat(MAX_LENGTH + 1)
+        );
+        assert_eq!(parse(long.as_bytes()).figures[0].number, (0, 3));
+        let many = "<img src=//a.example/1>".repeat(figures::MOST + 1);
+        assert_eq!(parse(many.as_bytes()).figures.len(), figures::MOST);
+    }
+
+    #[test]
+    fn a_picture_does_not_leave_the_sign_of_its_list_item_alone() {
+        let picture = "<img src=//a.example/1>";
+        let list = format!(
+            "<ol><li>one{picture}</li><li>{picture}<b>two</b></li><li><p>{picture}{picture}</p>\
+            <ul><li>{picture}</li><li>three</li></ul></li></ol>end"
+        );
+        let document = parse(list.as_bytes());
+        assert_eq!(document.text, "1. one\n2. two\n\n    •  three\n\nend");
+        let places = document.figures.iter().map(|figure| figure.place);
+        assert_eq!(places.collect::<Vec<_>>(), [7, 7, 14, 14, 15]);
+        assert_eq!(emphasized(&document)[0].0, "two");
+        for (html, expected) in [
+            ("<ul><li>PIC</ul><p>text</p>", "text"),
+            // The sign of an item without anything stays where it is.
+            ("<ul><li></li></ul><div>PIC</div><p>text</p>", "•  \n\ntext"),
+            ("<ol><li>PIC<li><p>PIC</p><p>text</p></ol>", "2. text"),
+            (
+                "<ul><li>PIC<pre>\n\ncode</pre>text</li></ul>",
+                "\n\n•  code\ntext",
+            ),
+            ("<pre>PIC\none<br>two<br>three</pre>", "one\ntwo\nthree"),
+            ("<pre>PIC<br>one</pre>", "one"),
+        ] {
+            let html = html.replace("PIC", picture);
+            assert_eq!(parse(html.as_bytes()).text, expected, "{html}");
+        }
+        // Emphasis stays with the words that it belongs to.
+        let spaces = "<p><b>&nbsp;</b></p>";
+        let list = format!(
+            "<ul><li>{spaces}{spaces}<p>{picture}</p><p><b>a</b></p></li><li><p>b</p></li></ul><p>c</p>"
+        );
+        let document = parse(list.as_bytes());
+        let emphasized = emphasized(&document);
+        assert_eq!(emphasized.last().unwrap().0, "a");
+        let list = format!("<ul><li><a href=x>&nbsp;{picture}</a>text</li></ul>");
+        let document = parse(list.as_bytes());
+        assert!(
+            document
+                .runs
+                .iter()
+                .all(|(start, length, _)| start + length <= 4)
+        );
+    }
+
+    #[test]
+    fn attributes_are_read_as_they_are_written() {
+        let read = |tag| attributes(tag);
+        assert_eq!(
+            read("img  a=1 B = \"x y\"c='<\"' d e=/f/ g=\"open"),
+            [
+                ("a", "1"),
+                ("B", "x y"),
+                ("c", "<\""),
+                ("d", ""),
+                ("e", "/f/"),
+                ("g", "open")
+            ]
+        );
+        assert_eq!(read("img = == /"), [("", "=="),]);
+        assert!(read("img").is_empty() && read("").is_empty());
     }
 
     #[test]

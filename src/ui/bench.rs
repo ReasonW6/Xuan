@@ -11,6 +11,7 @@ use super::canvas::Canvas;
 use super::field::Key;
 use super::frame::Frame;
 use super::live::Painter;
+use super::preview::Preview;
 use crate::bench::{Meter, long_text, processor_time, put, screenshot, wide};
 use crate::clipboard::{Content, picture_from_pixels};
 use crate::crypt;
@@ -18,7 +19,7 @@ use crate::image::{self, Pixels, encode_png};
 use crate::recorder::{Job, Recorder, Source};
 use crate::settings::{Home, Settings};
 use crate::store::{Limit, SiteIcon};
-use crate::win::{initialize_com, test_dir, with_private_clipboard};
+use crate::win::{initialize_com, now_ms, test_dir, with_private_clipboard};
 
 const LIMIT: Limit = Limit {
     count: 500,
@@ -72,7 +73,9 @@ fn preview(name: &'static str, content: impl FnOnce() -> Content + Send + 'stati
     with_private_clipboard(move |window: HWND| {
         let mut app = plain_app(&format!("bench-{name}"), window);
         let entry = content().into_entry(app.store.key()).unwrap().unwrap();
-        let id = app.store.add(&entry, None, 2, LIMIT).unwrap().unwrap();
+        // Temporary files that are newer than the copy are not shown.
+        let id = app.store.add(&entry, None, now_ms(), LIMIT);
+        let id = id.unwrap().unwrap();
         drop(entry);
         app.load().unwrap();
         let mut canvas = hidden_canvas();
@@ -95,9 +98,14 @@ fn preview(name: &'static str, content: impl FnOnce() -> Content + Send + 'stati
             &mut steps,
             Duration::from_millis(900),
         );
+        let plates = app.preview.as_ref().map(Preview::shown_plates);
+        let plates = plates.unwrap_or_default();
+        let shown = plates.iter().filter(|(_, is_seen)| *is_seen).count();
+        assert!(plates.is_empty() || shown > 0);
         let mut scroll = Steps::default();
         for _ in 0..100 {
             scroll.step(|| {
+                app.handle(Event::Loaded);
                 app.handle(Event::Wheel(-3.0));
                 draw(&mut app, &mut canvas);
             });
@@ -195,6 +203,25 @@ fn bench_preview_html() {
             html: Some(html.into_bytes()),
             ..text("一段加粗的文字 and more\r\n\r\n".repeat(60_000))
         }
+    });
+}
+
+#[test]
+#[ignore]
+fn bench_preview_illustrated() {
+    initialize_com();
+    let folder = test_dir("bench-illustrated-files");
+    let picture = encode_png(&screenshot(1920, 1080)).unwrap();
+    let page = (0..30).map(|index| {
+        let file = folder.join(format!("{index}.png"));
+        std::fs::write(&file, &picture).unwrap();
+        let words = long_text(300);
+        format!("<p>{words}</p><img src=\"{}\">", file.display())
+    });
+    let page: String = page.collect();
+    preview("illustrated", || Content {
+        html: Some(page.into_bytes()),
+        ..text(long_text(9000))
     });
 }
 

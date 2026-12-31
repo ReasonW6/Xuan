@@ -1,4 +1,4 @@
-//! Icons of the sites that links lead to.
+//! Icons of the sites that links lead to, and pictures of pages that a text was copied from.
 //!
 //! Each site is asked itself, so no service learns what was copied, and the site only learns that
 //! someone wants its icon: the address of the page, which may contain secrets, is never sent.
@@ -42,6 +42,9 @@ const MOST_TRIES: usize = 3;
 /// For each step of a request, and for all requests to one site.
 const STEP: i32 = 4000;
 const PATIENCE: Duration = Duration::from_secs(12);
+/// The same for a picture, which is larger.
+const PATIENCE_FOR_PICTURE: Duration = Duration::from_secs(30);
+const LONGEST_PICTURE: usize = 16 << 20;
 
 /// An icon that can be drawn.
 #[derive(Clone)]
@@ -124,12 +127,36 @@ pub fn ask(link: &str, order: &Order) -> SiteIcon {
     }
 }
 
+/// The file of a picture that this page shows. The address of the page can be empty.
+pub fn picture(address: &str, page: &str, order: &Order) -> Result<Vec<u8>> {
+    // Tests do not go online.
+    if cfg!(test) {
+        return Err("没有联网".into());
+    }
+    load_picture(address, page, order)
+}
+
+fn load_picture(address: &str, page: &str, order: &Order) -> Result<Vec<u8>> {
+    const NOTHING: &str = "没有找到图片";
+    let page = Address::parse(page);
+    let mut address = Address::parse(address).ok_or(NOTHING)?;
+    // Browsers do the same on a page that is encrypted.
+    if page.as_ref().is_some_and(|page| page.is_secure) {
+        address = address.secured();
+    }
+    let session = Session::open(order, PATIENCE_FOR_PICTURE)?;
+    match session.get(address, page.as_ref(), LONGEST_PICTURE)? {
+        Answer::Found(_, file) if file.len() <= LONGEST_PICTURE => Ok(file),
+        _ => Err(NOTHING.into()),
+    }
+}
+
 /// The icon of a site, and when to ask again.
 fn find(link: &str, order: &Order) -> (Option<Vec<u8>>, i64) {
     let Some(site) = Address::of_link(link) else {
         return (None, NOT_FOUND);
     };
-    let Ok(session) = Session::open(order) else {
+    let Ok(session) = Session::open(order, PATIENCE) else {
         return (None, NO_ANSWER);
     };
     let mut best: Option<(u32, Vec<u8>)> = None;
@@ -225,6 +252,18 @@ impl Address {
         Self {
             path: path.to_owned(),
             ..self.clone()
+        }
+    }
+
+    /// The same place with encryption, unless it has a port of its own.
+    fn secured(self) -> Self {
+        if self.is_secure || self.port != 80 {
+            return self;
+        }
+        Self {
+            is_secure: true,
+            port: 443,
+            ..self
         }
     }
 
@@ -417,7 +456,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn open(order: &'a Order) -> Result<Self> {
+    fn open(order: &'a Order, patience: Duration) -> Result<Self> {
         unsafe {
             // Some sites do not answer programs that they do not know.
             let agent = w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
@@ -435,7 +474,7 @@ impl<'a> Session<'a> {
             );
             Ok(Self {
                 handle,
-                until: Instant::now() + PATIENCE,
+                until: Instant::now() + patience,
                 order,
                 proxy: Proxy::of_user(),
             })
@@ -472,7 +511,7 @@ impl<'a> Session<'a> {
 
     fn go_on(&self) -> Result<()> {
         if !self.order.is_wanted() {
-            return Err("不再需要这个图标".into());
+            return Err("不再需要这张图片".into());
         }
         if Instant::now() > self.until {
             return Err("网站太久没有响应".into());
@@ -675,7 +714,7 @@ mod tests {
         interest.end();
         assert!(!order.is_wanted() && interest.order().is_wanted());
         // It does not even open a connection.
-        let session = Session::open(&order).unwrap();
+        let session = Session::open(&order, PATIENCE).unwrap();
         let address = Address::parse("https://a.example/").unwrap();
         assert!(session.get(address, None, 1).is_err());
     }
@@ -705,6 +744,32 @@ mod tests {
         assert_eq!(join("https://192.168.1.1/restart"), None);
         assert_eq!(join("http://example.com/icon.png"), None);
         assert_eq!(join("data:image/png;base64,AAAA"), None);
+    }
+
+    #[test]
+    fn pictures_are_asked_for_with_encryption_where_a_browser_does_so() {
+        let secured = |link| {
+            let address = Address::parse(link).unwrap().secured();
+            format!("{}{}", address.root(), address.path)
+        };
+        assert_eq!(secured("http://a.example/b?c"), "https://a.example/b?c");
+        assert_eq!(secured("https://a.example/b"), "https://a.example/b");
+        assert_eq!(secured("http://a.example:81/"), "http://a.example:81/");
+        assert_eq!(secured("https://a.example:444/"), "https://a.example:444/");
+    }
+
+    /// Asks a real site: `cargo test real_picture -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn a_real_picture_is_loaded() {
+        crate::win::initialize_com();
+        let picture = "https://github.githubassets.com/favicons/favicon.png";
+        let picture = std::env::var("PICTURE").unwrap_or(picture.into());
+        let page = std::env::var("PAGE").unwrap_or_default();
+        let start = Instant::now();
+        let file = load_picture(&picture, &page, &Interest::default().order());
+        let file = file.map(|file| (image::size_of(&file).unwrap(), file.len()));
+        println!("{picture} {:?} {file:?}", start.elapsed());
     }
 
     /// Asks real sites: `cargo test real_sites -- --ignored --nocapture`.

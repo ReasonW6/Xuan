@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
 use super::LOADED;
+use super::figures::{Found, Search, Source};
 use super::preview::Text;
 use super::several::Gathered;
 use super::sites::{self, Order};
@@ -77,7 +78,7 @@ impl Archive {
 /// Where a complete picture is.
 #[derive(Clone)]
 pub enum Original {
-    Data(Vec<u8>),
+    Data(Arc<Vec<u8>>),
     /// In the history, as this entry.
     Stored(i64),
     File(PathBuf),
@@ -90,7 +91,7 @@ impl Original {
             return Ok(self);
         };
         let file = archive.read(|store| store.picture(id))?;
-        Ok(Self::Data(file.ok_or("这个条目已经不在了")?))
+        Ok(Self::Data(Arc::new(file.ok_or("这个条目已经不在了")?)))
     }
 }
 
@@ -134,6 +135,8 @@ pub enum Request {
     PictureFile(u64, i64, PathBuf, Limit),
     /// A text for the preview.
     Text(u64, Entry),
+    /// A picture in a text for the preview.
+    Figure(u64, Box<Search>),
     /// A picture for the preview.
     View {
         ticket: u64,
@@ -260,6 +263,7 @@ pub enum Loaded {
     Picture(u64, Option<Pixels>),
     PictureFile(u64, i64, PictureFile),
     Text(u64, Result<Text>),
+    Figure(u64, Option<Found>),
     View(u64, Option<View>),
     Open(u64, std::result::Result<Pixels, &'static str>),
     Saved(u64, Result<NewEntry>),
@@ -281,7 +285,8 @@ enum Lane {
     Quick,
     /// Icons of files. Making a small version of a film can take seconds.
     Icons,
-    /// Icons of sites. Several are asked at the same time, because one may not answer for long.
+    /// Icons and pictures on the web. Several sites are asked at the same time, because one may not
+    /// answer for long.
     Sites,
     /// Whole texts and pictures. They need a lot of memory, so there is only one at a time.
     Large,
@@ -301,6 +306,10 @@ impl Request {
             | Self::FileIcon(_, path)
             | Self::SourceIcon(_, path) => slice::from_ref(path),
             Self::MissingFiles(_, _, files) | Self::Files(_, files) => files,
+            Self::Figure(_, search) => match &search.figure.source {
+                Source::File(path) => slice::from_ref(path),
+                _ => &[],
+            },
             _ => &[],
         };
         match self {
@@ -310,6 +319,10 @@ impl Request {
             Self::Save(..) | Self::Task(_) => Lane::Separate,
             Self::FileIcon(..) => Lane::Icons,
             Self::SiteIcon { .. } => Lane::Sites,
+            Self::Figure(_, search) if matches!(search.figure.source, Source::Web { .. }) => {
+                Lane::Sites
+            }
+            Self::Figure(..) => Lane::Large,
             Self::Text(..) | Self::View { .. } | Self::Open(..) | Self::Picture { .. } => {
                 Lane::Large
             }
@@ -380,6 +393,7 @@ impl Request {
             Self::Text(ticket, entry) => {
                 Loaded::Text(ticket, archive.read(|store| Text::read(store, &entry)))
             }
+            Self::Figure(ticket, search) => Loaded::Figure(ticket, search.perform(archive)),
             Self::PictureFile(ticket, id, path, limit) => {
                 Loaded::PictureFile(ticket, id, PictureFile::read(path, limit, key))
             }
@@ -522,6 +536,7 @@ fn shell_image(path: &Path, length: i32, flags: SIIGBF) -> Result<(Pixels, Vec<u
 
 #[cfg(test)]
 mod tests {
+    use super::super::figures::{Album, Figure};
     use super::*;
     use crate::win::test_dir;
 
@@ -532,7 +547,10 @@ mod tests {
         let open = |path| Request::Open(1, Original::File(path));
         assert_eq!(open(share()).lane(), Lane::Separate);
         assert_eq!(open(local()).lane(), Lane::Large);
-        assert_eq!(Request::Open(1, Original::Data(vec![])).lane(), Lane::Large);
+        assert_eq!(
+            Request::Open(1, Original::Data(Arc::default())).lane(),
+            Lane::Large
+        );
         let missing = |files| Request::MissingFiles(1, 1, files).lane();
         assert_eq!(missing(vec![local(), share()]), Lane::Separate);
         assert_eq!(missing(vec![local()]), Lane::Quick);
@@ -549,6 +567,22 @@ mod tests {
             data: vec![0; 4],
         };
         assert_eq!(Request::Save(1, pixels).lane(), Lane::Separate);
+        // Pictures of a text.
+        let figure = |source| {
+            let figure = Figure::new(source, String::new());
+            let search = Search {
+                figure,
+                entry: 1,
+                time: 1,
+                order: None,
+                album: Album::default(),
+            };
+            Request::Figure(1, Box::new(search)).lane()
+        };
+        assert_eq!(figure(Source::File(share())), Lane::Separate);
+        assert_eq!(figure(Source::File(local())), Lane::Large);
+        let (address, page) = (String::new(), String::new());
+        assert_eq!(figure(Source::Web { address, page }), Lane::Sites);
     }
 
     #[test]

@@ -553,8 +553,8 @@ impl App {
 
     /// A file may be back or have changed since the last copy.
     fn forget_copied_again(&mut self, before: &[Entry]) {
-        // Its formatting can follow later.
-        let state = |entry: &Entry| (entry.time, entry.rich);
+        // Its formatting can follow later, one format after the other.
+        let state = |entry: &Entry| (entry.time, entry.rich, entry.size);
         let before: HashMap<_, _> = before
             .iter()
             .map(|entry| (entry.id, state(entry)))
@@ -1059,6 +1059,10 @@ impl App {
     }
 
     pub fn draw(&mut self, canvas: &mut Canvas) -> win::Result<()> {
+        if self.view != View::Preview {
+            // What it was waiting for is not loaded any more.
+            self.preview = None;
+        }
         self.keep_time(self.has_focus());
         self.dirty = false;
         canvas.resize(self.size, self.scale)?;
@@ -2981,6 +2985,11 @@ impl App {
                 };
                 self.report(result);
             }
+            Loaded::Figure(ticket, found) => {
+                if let Some(preview) = &mut self.preview {
+                    preview.figure_found(ticket, found);
+                }
+            }
             Loaded::View(ticket, view) => {
                 if let Some(preview) = &mut self.preview {
                     preview.picture_loaded(ticket, view);
@@ -4309,6 +4318,250 @@ pub mod tests {
                 app.handle(Event::Loaded);
             }
             assert!(app.preview.as_ref().unwrap().shows_picture());
+        });
+    }
+
+    #[test]
+    fn the_preview_shows_the_pictures_of_a_text() {
+        // Much formatting is read by the loader.
+        for formatting in [0, 200_000] {
+            shows_pictures_of_a_text(formatting);
+        }
+    }
+
+    fn shows_pictures_of_a_text(formatting: usize) {
+        with_private_clipboard(move |window| {
+            let mut app = app("app-figures", window, None);
+            let mut canvas = hidden_canvas();
+            let picture = |width: u32, height: u32| {
+                let data = vec![200; (width * height * 4) as usize];
+                image::encode_png(&Pixels {
+                    width,
+                    height,
+                    data,
+                })
+                .unwrap()
+            };
+            let hex = |file: Vec<u8>| -> String {
+                file.iter().map(|byte| format!("{byte:02x}")).collect()
+            };
+            let file = test_dir("app-figures-files").join("Temp").join("a.png");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, picture(90, 90)).unwrap();
+            // The first two are in the other format as well. That of the first one counts, because
+            // its file may be from another copy. The third one cannot be found.
+            let html = format!(
+                "<!-- {} --><p>first</p><img src=\"file:///{}\"><p>second</p><img \
+                src=\"file:///C:/gone/Temp/b.png\" width=100 height=50><p>third</p><img \
+                src=\"https://a.example/c.png\">",
+                " ".repeat(formatting),
+                file.display().to_string().replace('\\', "/"),
+            );
+            let key = app.store.key().clone();
+            let copy = |first: Vec<u8>| {
+                let pictures = [first, picture(200, 100)];
+                let pictures = pictures.map(|file| format!("{{\\pict\\pngblip {}}}", hex(file)));
+                let content = Content {
+                    text: Some("first\r\nsecond\r\nthird".to_owned()),
+                    html: Some(html.clone().into_bytes()),
+                    rtf: Some(format!("{{\\rtf1 {}{{\\pict 0}}}}", pictures.concat()).into_bytes()),
+                    ..Default::default()
+                };
+                content.into_entry(&key).unwrap().unwrap()
+            };
+            let entry = copy(picture(600, 300));
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            app.perform(Action::OpenPreview(id));
+            let shown = |app: &App| app.preview.as_ref().unwrap().shown_plates();
+            let mut wait = |app: &mut App, expected: &[bool]| {
+                let start = Instant::now();
+                loop {
+                    app.draw(&mut canvas).unwrap();
+                    let seen: Vec<_> = shown(app).iter().map(|(_, is_seen)| *is_seen).collect();
+                    if seen == expected {
+                        return;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(10), "{seen:?}");
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.handle(Event::Loaded);
+                }
+            };
+            wait(&mut app, &[true, true, false]);
+            let sizes: Vec<_> = shown(&app).iter().map(|(size, _)| *size).collect();
+            let width = sizes[0][0];
+            assert!(width > 200.0 && sizes[0] == [width, (width / 2.0).round()]);
+            assert_eq!(sizes[1], [100.0, 50.0]);
+
+            // They stay when something else is copied, but not when it is this text again.
+            add_text(&mut app, "other", 3);
+            assert!(shown(&app)[0].1 && shown(&app)[1].1);
+            let entry = copy(picture(600, 600));
+            app.store.add(&entry, None, 4, limit).unwrap();
+            app.load().unwrap();
+            // The old ones may stay until the new text was read.
+            wait_until(&mut app, |app| !shown(app)[0].1);
+            wait(&mut app, &[true, true, false]);
+            assert_eq!(shown(&app)[0].0, [width, width]);
+        });
+    }
+
+    #[test]
+    fn a_line_with_a_picture_stays_in_place_when_it_is_copied_again() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-short-figures", window, None);
+            let mut canvas = hidden_canvas();
+            let html = format!(
+                "<!-- {} -->{}<img src=https://a.example/1>",
+                " ".repeat(200_000),
+                "<p>line</p>".repeat(100)
+            );
+            let mut copy = |app: &mut App, time| {
+                let content = Content {
+                    text: Some("line".to_owned()),
+                    html: Some(html.clone().into_bytes()),
+                    ..Default::default()
+                };
+                let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+                let limit = app.settings.limit();
+                let id = app.store.add(&entry, None, time, limit).unwrap().unwrap();
+                app.load().unwrap();
+                if app.view == View::List {
+                    app.perform(Action::OpenPreview(id));
+                }
+                for _ in 0..40 {
+                    app.draw(&mut canvas).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.handle(Event::Loaded);
+                }
+                assert_eq!(app.preview.as_ref().unwrap().shown_plates().len(), 1);
+            };
+            copy(&mut app, 2);
+            app.set_scroll(100.0);
+            let before = app.current_scroll();
+            assert_eq!(before, 100.0);
+            copy(&mut app, 3);
+            assert_eq!(app.current_scroll(), before);
+        });
+    }
+
+    /// A text with a picture that is only in its other format, which can come later.
+    fn illustrated(name: &str, (width, height): (u32, u32)) -> (Content, Vec<u8>) {
+        let picture = image::encode_png(&Pixels {
+            width,
+            height,
+            data: vec![200; (width * height * 4) as usize],
+        });
+        let picture: String = (picture.unwrap().iter())
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let page = "<p>text</p><img src=\"file:///C:/gone/Temp/a.png\">";
+        let content = Content {
+            text: Some(name.to_owned()),
+            html: Some(
+                page.repeat(2)
+                    .replacen("</p><img", "</p><p>and</p><img", 1)
+                    .into_bytes(),
+            ),
+            ..Default::default()
+        };
+        let pictures = format!("{{\\pict\\pngblip {picture}}}").repeat(2);
+        (content, format!("{{\\rtf1 {pictures}}}").into_bytes())
+    }
+
+    #[test]
+    fn pictures_appear_when_the_format_with_them_comes_later() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-late-figures", window, None);
+            let mut canvas = hidden_canvas();
+            let mut copy = |app: &mut App, size, time| {
+                let (content, rtf) = illustrated("late", size);
+                let mut entry = content.into_entry(app.store.key()).unwrap().unwrap();
+                // The history keeps that of the last copy until then.
+                entry.later = vec![Format::Rtf];
+                let limit = app.settings.limit();
+                let id = app.store.add(&entry, None, time, limit).unwrap().unwrap();
+                app.load().unwrap();
+                if app.view == View::List {
+                    app.perform(Action::OpenPreview(id));
+                }
+                for _ in 0..20 {
+                    app.draw(&mut canvas).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.handle(Event::Loaded);
+                }
+                let limit = app.settings.limit();
+                let place = (id, &entry.fingerprint);
+                app.store.attach(place, (Format::Rtf, &rtf), limit).unwrap();
+                app.load().unwrap();
+                let start = Instant::now();
+                let height = size.1 as f32;
+                while app.preview.as_ref().unwrap().shown_plates()[0].0[1] != height {
+                    assert!(start.elapsed() < Duration::from_secs(10), "{size:?}");
+                    app.draw(&mut canvas).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.handle(Event::Loaded);
+                }
+            };
+            copy(&mut app, (300, 200), 2);
+            // The same text once more with another picture.
+            copy(&mut app, (120, 160), 3);
+        });
+    }
+
+    #[test]
+    fn pictures_are_not_loaded_any_more_after_the_preview_was_left() {
+        with_private_clipboard(|window| {
+            for leave in [Action::Back, Action::OpenSettings, Action::Delete(0)] {
+                let mut app = app("app-left-figures", window, None);
+                let mut canvas = hidden_canvas();
+                let id = add_text(&mut app, "![a](https://a.example/1)", 2);
+                app.perform(Action::OpenPreview(id));
+                app.draw(&mut canvas).unwrap();
+                let order = app.preview.as_ref().unwrap().order();
+                assert!(order.is_wanted());
+                app.perform(match leave {
+                    Action::Delete(_) => Action::Delete(id),
+                    other => other,
+                });
+                app.draw(&mut canvas).unwrap();
+                assert!(!order.is_wanted() && app.preview.is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn a_dragged_scrollbar_stays_below_the_mouse_when_pictures_arrive() {
+        with_private_clipboard(|window| {
+            let mut app = app("app-dragged-figures", window, None);
+            let mut canvas = hidden_canvas();
+            let pages = "<p>text</p>".repeat(60) + "<img src=https://a.example/1>";
+            let content = Content {
+                text: Some("dragged".to_owned()),
+                html: Some((pages.repeat(3) + &"<p>text</p>".repeat(60)).into_bytes()),
+                ..Default::default()
+            };
+            let entry = content.into_entry(app.store.key()).unwrap().unwrap();
+            let limit = app.settings.limit();
+            let id = app.store.add(&entry, None, 2, limit).unwrap().unwrap();
+            app.load().unwrap();
+            app.perform(Action::OpenPreview(id));
+            for _ in 0..5 {
+                app.draw(&mut canvas).unwrap();
+            }
+            let thumb = app.anchor_of(&Action::Scrollbar);
+            let (x, y) = (thumb.x + 2.0, thumb.y + 2.0);
+            app.handle(Event::MouseDown(x, y));
+            app.handle(Event::MouseMove(x, y + 200.0));
+            app.draw(&mut canvas).unwrap();
+            let before = app.current_scroll();
+            app.preview.as_mut().unwrap().find_plates(900);
+            app.draw(&mut canvas).unwrap();
+            let after = app.current_scroll();
+            app.handle(Event::MouseMove(x, y + 200.0));
+            assert!(before > 500.0 && after > before);
+            assert_eq!(app.current_scroll(), after);
         });
     }
 

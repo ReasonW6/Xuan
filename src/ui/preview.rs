@@ -3,11 +3,13 @@
 use std::fs::{Metadata, symlink_metadata};
 use std::mem::discriminant;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::app::{Action, App, Drag, Focus};
 use super::canvas::{Align, Bitmap, Canvas, Color, Layout, Rect, Style, rect};
 use super::edit::can_change;
+use super::figures::{self, Found, Search};
 use super::flow::{Flow, Script};
 use super::html::{self, Document, MAX_LENGTH};
 use super::icons::Icon;
@@ -37,7 +39,9 @@ const FILE_IN_FOLDER: f32 = 70.0;
 /// The folder above files that share it.
 const FOLDER_ROW: f32 = 40.0;
 /// Direct2D draws nothing larger.
-const MAX_PICTURE: f32 = 16_000.0;
+pub const MAX_PICTURE: f32 = 16_000.0;
+/// Pictures in a text are kept ready up to that many heights of the page away from what is visible.
+const KEPT_PAGES: f32 = 4.0;
 /// What takes longer to read than a frame may take: bytes of text and pixels of a picture. The
 /// loader does that, and meanwhile the page shows the beginning or the small version.
 const LONG: usize = 1 << 20;
@@ -152,13 +156,24 @@ impl Text {
             return Self { page, details };
         }
         // Some programs provide HTML that contains nothing readable.
-        let document = html.map(|html| html::parse(&html));
-        let document = document.filter(|document| !document.text.trim().is_empty());
-        let document = document.unwrap_or_else(|| Document {
-            text: plain.chars().take(MAX_LENGTH).collect(),
-            runs: Vec::new(),
-        });
+        let mut document = html.map_or_else(Document::default, |html| html::parse(&html));
+        if document.text.trim().is_empty() {
+            document.text = plain.chars().take(MAX_LENGTH).collect();
+            document.runs.clear();
+            let end = document.text.len();
+            let figures = document.figures.iter_mut();
+            figures.for_each(|figure| figure.place = end);
+        }
+        // Those of the beginning would only be looked for twice.
+        if document.figures.is_empty() && !is_cut {
+            document.figures = figures::in_markdown(&document.text);
+        }
+        let mut pictures = document.figures.iter().filter(|figure| !figure.is_extra);
+        if pictures.next().is_some() {
+            details += &format!(" · {} 张图片", 1 + pictures.count());
+        }
         let is_short = document.runs.is_empty()
+            && document.figures.is_empty()
             && entry.length <= SHORT
             && !document.text.trim().contains('\n');
         let page = if is_short {
@@ -206,12 +221,12 @@ impl ListedFile {
     }
 }
 
-struct Picture {
+pub struct Picture {
     /// `None` if it cannot be read.
     original: Option<Original>,
-    size: (u32, u32),
+    pub size: (u32, u32),
     /// Decoded for the size of the panel.
-    bitmap: Option<Bitmap>,
+    pub bitmap: Option<Bitmap>,
     /// The bitmap was made before the file was copied again.
     is_old: bool,
     /// The small version as a file, which tells whether it still is the same picture.
@@ -221,11 +236,11 @@ struct Picture {
     /// The size that the loader was asked for, and the ticket of that request.
     asked: Option<([u32; 2], u64)>,
     /// It has not answered yet.
-    is_awaited: bool,
+    pub is_awaited: bool,
 }
 
 impl Picture {
-    fn new(original: Option<Original>, size: (u32, u32), loaded: Option<Pixels>) -> Self {
+    pub fn new(original: Option<Original>, size: (u32, u32), loaded: Option<Pixels>) -> Self {
         Self {
             original,
             size,
@@ -237,10 +252,35 @@ impl Picture {
             is_awaited: false,
         }
     }
+
+    /// Whether it was asked for with this ticket.
+    pub fn awaits(&self, ticket: u64) -> bool {
+        self.asked.is_some_and(|(_, asked)| asked == ticket)
+    }
+
+    /// The loader has read it, or could not. What is there stays then.
+    pub fn take(&mut self, view: Option<View>) {
+        self.is_awaited = false;
+        let Some(view) = view else { return };
+        if view.pixels.is_none() {
+            // The file was changed since it was copied, so the next frame asks once more.
+            (self.size, self.bitmap, self.asked) = (view.size, None, None);
+            self.is_old = false;
+        }
+        self.loaded = view.pixels;
+    }
+
+    /// Leaves only what is needed to read it again.
+    fn release(&mut self) {
+        (self.bitmap, self.loaded, self.asked) = (None, None, None);
+        self.is_awaited = false;
+    }
 }
 
 pub struct Preview {
     pub entry: i64,
+    /// When that was copied, and how much there is of it. Formats can come later than the text.
+    copy: (i64, i64),
     pub scroll: f32,
     pub height: f32,
     /// How far a wide table is moved to the left, and how much further than the page it reaches.
@@ -253,6 +293,8 @@ pub struct Preview {
     is_waiting: bool,
     /// The ticket of the request for that.
     asked: Option<u64>,
+    /// Meanwhile the text of an earlier copy is shown, whose pictures may be other ones.
+    is_earlier: bool,
 }
 
 impl Preview {
@@ -277,7 +319,7 @@ impl Preview {
                 small,
                 ..Picture::new(Some(original), size, pixels)
             };
-            return Ok(Self::new(entry.id, Body::Image(picture), dimensions));
+            return Ok(Self::new(entry, Body::Image(picture), dimensions));
         }
         let (body, details) = match entry.kind {
             Kind::Text | Kind::Link => {
@@ -291,7 +333,7 @@ impl Preview {
                 };
                 return Ok(Self {
                     is_waiting: is_long,
-                    ..Self::new(entry.id, text.page.into(), text.details)
+                    ..Self::new(entry, text.page.into(), text.details)
                 });
             }
             Kind::Image => {
@@ -309,7 +351,10 @@ impl Preview {
                 let pixels = pixels.and_then(|file| image::decode_premultiplied(file).ok());
                 let original = match &small {
                     Some(_) => Some(Original::Stored(entry.id)),
-                    None => store.picture(entry.id)?.map(Original::Data),
+                    None => {
+                        let file = store.picture(entry.id)?;
+                        file.map(|file| Original::Data(Arc::new(file)))
+                    }
                 };
                 let picture = Picture {
                     small,
@@ -327,33 +372,37 @@ impl Preview {
                     let body = list_files(files.collect());
                     return Ok(Self {
                         is_waiting: entry.length > 1,
-                        ..Self::new(entry.id, body, String::new())
+                        ..Self::new(entry, body, String::new())
                     });
                 }
                 describe_files(paths().map(|path| (path, symlink_metadata(path).ok())))
             }
         };
-        Ok(Self::new(entry.id, body, details))
+        Ok(Self::new(entry, body, details))
     }
 
     /// The loader has read the picture file, or could not. The small version stays then.
     pub fn picture_loaded(&mut self, ticket: u64, view: Option<View>) {
-        let Body::Image(picture) = &mut self.body else {
-            return;
+        let picture = match &mut self.body {
+            Body::Image(picture) => picture,
+            Body::Text(flow) => return flow.picture_loaded(ticket, view),
+            _ => return,
         };
-        if picture.asked.is_none_or(|(_, asked)| asked != ticket) {
+        if !picture.awaits(ticket) {
             return;
         }
-        picture.is_awaited = false;
-        let Some(view) = view else { return };
-        let (width, height) = view.size;
-        self.details = format!("{width}×{height} · {}", format_size(view.length as i64));
-        if view.pixels.is_none() {
-            // The file was changed since it was copied, so the next frame asks once more.
-            (picture.size, picture.bitmap, picture.asked) = (view.size, None, None);
-            picture.is_old = false;
+        if let Some(view) = &view {
+            let (width, height) = view.size;
+            self.details = format!("{width}×{height} · {}", format_size(view.length as i64));
         }
-        picture.loaded = view.pixels;
+        picture.take(view);
+    }
+
+    /// The loader has looked for a picture of the text.
+    pub fn figure_found(&mut self, ticket: u64, found: Option<Found>) {
+        if let Body::Text(flow) = &mut self.body {
+            flow.figure_found(ticket, found);
+        }
     }
 
     /// What the loader has to find out for this preview of an entry.
@@ -375,7 +424,14 @@ impl Preview {
     pub fn text_loaded(&mut self, ticket: u64, text: Result<Text>) -> Result<()> {
         if self.asked == Some(ticket) {
             let text = text?;
-            (self.body, self.details) = (text.page.into(), text.details);
+            let body = text.page.into();
+            if std::mem::take(&mut self.is_earlier) || !shows_same(&self.body, &body) {
+                let before = std::mem::replace(&mut self.body, body);
+                if let (Body::Text(flow), Body::Text(before)) = (&mut self.body, before) {
+                    flow.go_on_from(before);
+                }
+            }
+            self.details = text.details;
         }
         Ok(())
     }
@@ -421,6 +477,31 @@ impl Preview {
         }
     }
 
+    /// Whether the pictures of the text are still wanted, now and later.
+    #[cfg(test)]
+    pub fn order(&self) -> super::sites::Order {
+        match &self.body {
+            Body::Text(flow) => flow.order(),
+            _ => panic!("no text"),
+        }
+    }
+
+    /// The size of each picture in the text, and whether it can be seen.
+    #[cfg(test)]
+    pub fn shown_plates(&self) -> Vec<([f32; 2], bool)> {
+        match &self.body {
+            Body::Text(flow) => flow.shown_plates(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn find_plates(&mut self, side: u32) {
+        if let Body::Text(flow) = &mut self.body {
+            flow.find_plates(side);
+        }
+    }
+
     #[cfg(test)]
     pub fn shown_table(&self) -> Option<&Table> {
         match &self.body {
@@ -435,6 +516,11 @@ impl Preview {
             (self.scroll, self.height) = (before.scroll, before.height);
             (self.across, self.beyond) = (before.across, before.beyond);
         }
+        if shows_same(&self.body, &before.body) && self.copy == before.copy {
+            // With the pictures that it has already.
+            self.body = before.body;
+            return;
+        }
         match (&mut self.body, before.body) {
             (Body::Image(picture), Body::Image(old))
                 if picture.small.is_some()
@@ -448,12 +534,14 @@ impl Preview {
             }
             // The same for the beginning of a text.
             (
-                Body::Text(_) | Body::Code(_) | Body::Table(_),
+                Body::Text(_) | Body::Code(_) | Body::Table(_) | Body::Short(..),
                 old @ (Body::Text(_) | Body::Code(_) | Body::Table(_)),
             ) if self.is_waiting => {
+                self.is_earlier = before.is_earlier || self.copy != before.copy;
                 (self.body, self.details) = (old, before.details);
                 (self.scroll, self.height) = (before.scroll, before.height);
             }
+            (Body::Text(flow), Body::Text(old)) => flow.go_on_from(old),
             (Body::Files(files, _), Body::Files(old, folder))
                 if self.is_waiting
                     && files
@@ -469,9 +557,10 @@ impl Preview {
         }
     }
 
-    fn new(entry: i64, body: Body, details: String) -> Self {
+    fn new(entry: &Entry, body: Body, details: String) -> Self {
         Self {
-            entry,
+            entry: entry.id,
+            copy: (entry.time, entry.size),
             scroll: 0.0,
             height: 0.0,
             across: 0.0,
@@ -480,8 +569,14 @@ impl Preview {
             details,
             is_waiting: false,
             asked: None,
+            is_earlier: false,
         }
     }
+}
+
+/// Whether both are the same text with pictures.
+fn shows_same(one: &Body, other: &Body) -> bool {
+    matches!((one, other), (Body::Text(one), Body::Text(other)) if one.shows_same(other))
 }
 
 /// Files that exist have metadata.
@@ -549,11 +644,26 @@ impl App {
             return;
         };
 
+        // Something else begins at its top.
+        let name = ("preview", entry.id, discriminant(&preview.body));
+        let mut is_settled = true;
+        if let Body::Text(flow) = &mut preview.body
+            && let Some(shift) = flow.settle(canvas, preview.scroll - PADDING)
+        {
+            preview.scroll += shift;
+            preview.height = flow.height() + 2.0 * PADDING;
+            self.motion.shift(name, shift);
+            is_settled = false;
+        }
         let limit = (preview.height - self.frame.sheet().height).max(0.0);
         let to_end = preview.scroll > limit;
         preview.scroll = preview.scroll.clamp(0.0, limit);
-        // Something else begins at its top.
-        let name = ("preview", entry.id, discriminant(&preview.body));
+        if let (Some(Drag::Scrollbar(from, scroll)), Some((_, y))) = (&mut self.drag, self.mouse)
+            && !is_settled
+        {
+            // The same distance of the mouse is another one of the page now.
+            (*from, *scroll) = (y, preview.scroll);
+        }
         let scroll = self.motion.approach(name, 0.0, preview.scroll, SMOOTH);
         let clip = self.clip;
         self.clip = clip.intersect(&self.frame.sheet());
@@ -582,8 +692,10 @@ impl App {
                     self.redraw();
                 }
                 preview.height = flow.height() + 2.0 * PADDING;
+                self.prepare_plates(canvas, flow, &entry, scroll - PADDING);
+                let moving = self.drag.is_some();
                 canvas.clip(visible, |canvas| {
-                    flow.draw(canvas, (x, y), visible, theme.text);
+                    flow.draw(canvas, (x, y), visible, &theme, moving);
                 });
             }
             Body::Table(grid) => {
@@ -655,41 +767,7 @@ impl App {
                 let stage = self.frame.sheet().inset(AROUND);
                 let size = self.picture_size(picture.size, 1.0, stage);
                 let pixels = size.map(|length| (length * self.scale).round() as u32);
-                // Decoding takes too long for every step while the panel changes its size.
-                let bitmap = |pixels: Pixels| canvas.create_bitmap(&pixels);
-                if let Some(Ok(loaded)) = picture.loaded.take().map(bitmap) {
-                    (picture.bitmap, picture.is_old) = (Some(loaded), false);
-                }
-                let fits = picture.bitmap.as_ref().is_some_and(|bitmap| {
-                    let size = unsafe { bitmap.GetPixelSize() };
-                    let is_right = [size.width, size.height] == pixels && !picture.is_old;
-                    is_right || self.drag.is_some()
-                });
-                let [width, height] = pixels;
-                match &picture.original {
-                    Some(Original::Data(file)) if !fits => {
-                        let all = (0, 0, width, height);
-                        let resized = image::resize(file, (width, height), all);
-                        picture.bitmap = resized.and_then(bitmap).ok();
-                        if picture.bitmap.is_none() {
-                            // It would fail again with every frame.
-                            picture.original = None;
-                        }
-                    }
-                    Some(original)
-                        if !fits && picture.asked.is_none_or(|(asked, _)| asked != pixels) =>
-                    {
-                        let ticket = self.ticket();
-                        (picture.asked, picture.is_awaited) = (Some((pixels, ticket)), true);
-                        self.loader.request(Request::View {
-                            ticket,
-                            original: original.clone(),
-                            expected: picture.size,
-                            size: (width, height),
-                        });
-                    }
-                    _ => {}
-                }
+                self.prepare_picture(canvas, picture, pixels, true);
                 preview.height = size[1] + 2.0 * AROUND;
                 let snap = |value: f32| (value * self.scale).round() / self.scale;
                 let area = rect(
@@ -735,6 +813,84 @@ impl App {
             }
         }
         self.finish_preview(canvas, &entry, preview, scroll, clip);
+    }
+
+    /// Makes the bitmap of a picture for this size in device pixels. The loader reads the picture for
+    /// that, unless it is small and wanted `at_once`.
+    fn prepare_picture(
+        &mut self,
+        canvas: &Canvas,
+        picture: &mut Picture,
+        pixels: [u32; 2],
+        at_once: bool,
+    ) {
+        // Decoding takes too long for every step while the panel changes its size.
+        let bitmap = |pixels: Pixels| canvas.create_bitmap(&pixels);
+        if let Some(Ok(loaded)) = picture.loaded.take().map(bitmap) {
+            (picture.bitmap, picture.is_old) = (Some(loaded), false);
+        }
+        let fits = picture.bitmap.as_ref().is_some_and(|bitmap| {
+            let size = unsafe { bitmap.GetPixelSize() };
+            let is_right = [size.width, size.height] == pixels && !picture.is_old;
+            is_right || self.drag.is_some()
+        });
+        if fits {
+            return;
+        }
+        let [width, height] = pixels;
+        match &picture.original {
+            Some(Original::Data(file)) if at_once => {
+                let all = (0, 0, width, height);
+                let resized = image::resize(&**file, (width, height), all);
+                picture.bitmap = resized.and_then(bitmap).ok();
+                if picture.bitmap.is_none() {
+                    // It would fail again with every frame.
+                    picture.original = None;
+                }
+            }
+            Some(original) if picture.asked.is_none_or(|(asked, _)| asked != pixels) => {
+                let ticket = self.ticket();
+                (picture.asked, picture.is_awaited) = (Some((pixels, ticket)), true);
+                self.loader.request(Request::View {
+                    ticket,
+                    original: original.clone(),
+                    expected: picture.size,
+                    size: (width, height),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Has the pictures of a text loaded that are visible or nearly so. `top` is where the visible
+    /// part of the text begins.
+    fn prepare_plates(&mut self, canvas: &Canvas, flow: &mut Flow, entry: &Entry, top: f32) {
+        let page = self.frame.sheet().height;
+        let (order, album) = (flow.order(), flow.album());
+        for (plate, above, below) in flow.placed_plates() {
+            let distance = (top - below).max(above - top - page);
+            if distance > page {
+                if distance > KEPT_PAGES * page
+                    && let Some((picture, _)) = plate.picture(self.scale)
+                {
+                    picture.release();
+                }
+                continue;
+            }
+            if let Some((ticket, figure)) = plate.look_for(|| self.ticket()) {
+                let search = Search {
+                    figure,
+                    entry: entry.id,
+                    time: entry.time,
+                    order: self.settings.web_pictures.then(|| order.clone()),
+                    album: album.clone(),
+                };
+                let request = Request::Figure(ticket, Box::new(search));
+                self.loader.request(request);
+            } else if let Some((picture, pixels)) = plate.picture(self.scale) {
+                self.prepare_picture(canvas, picture, pixels, false);
+            }
+        }
     }
 
     /// Size of a picture that is as large as fits into `area`. It is enlarged up to `largest`

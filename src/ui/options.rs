@@ -98,6 +98,7 @@ pub enum Choice {
     ResetSize,
     AtCaret,
     SiteIcons,
+    WebPictures,
     ClearSiteIcons,
     Autostart,
     Admin,
@@ -651,11 +652,16 @@ impl App {
         let action = Action::Option(Choice::Pause);
         self.draw_switch(canvas, "pause", row, self.settings.paused, action);
 
-        let sheet = self.sheet(canvas, sheet.bottom() + GAP, ROW);
+        let sheet = self.sheet(canvas, sheet.bottom() + GAP, 2.0 * ROW);
         let details = "向网站本身获取，不发送完整网址";
         let row = self.row(canvas, sheet, 0, "链接显示网站图标", details);
         let action = Action::Option(Choice::SiteIcons);
         self.draw_switch(canvas, "site icons", row, self.settings.site_icons, action);
+        let details = "打开预览时向图片所在的网站获取";
+        let row = self.row(canvas, sheet, 1, "预览显示网页图片", details);
+        let action = Action::Option(Choice::WebPictures);
+        let is_on = self.settings.web_pictures;
+        self.draw_switch(canvas, "web pictures", row, is_on, action);
 
         let excluded = self.settings.excluded.clone();
         const PROGRAM: f32 = 40.0;
@@ -953,6 +959,10 @@ impl App {
                 self.settings.site_icons = !self.settings.site_icons;
                 // Sites are asked again that did not answer before.
                 self.forget_site_icons();
+                self.save_settings();
+            }
+            Choice::WebPictures => {
+                self.settings.web_pictures = !self.settings.web_pictures;
                 self.save_settings();
             }
             Choice::ClearSiteIcons => {

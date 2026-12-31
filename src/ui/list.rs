@@ -2150,6 +2150,7 @@ mod tests {
             width,
             height,
             rich: false,
+            size: 0,
             preview: String::new(),
             groups: Vec::new(),
             tags: Vec::new(),
